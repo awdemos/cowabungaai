@@ -1,21 +1,23 @@
-FROM cgr.dev/chainguard/bash:latest AS runtime
+FROM rust:1.85 AS builder
 
-ARG TARGETPLATFORM \
-    SUPABASE_CLI_VERSION="1.169.8" \
-    MIGRATIONS_DIR
+RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
 
-RUN test -n "$MIGRATIONS_DIR" || (echo "MIGRATIONS_DIR is required" && false)
+WORKDIR /cowabungaai
 
-# Download the supabase cli
-RUN mkdir -p /usr/local/bin && \
-    ARCH=$(echo $TARGETPLATFORM | cut -d "/" -f2) && \
-    curl -LO https://github.com/supabase/cli/releases/download/v${SUPABASE_CLI_VERSION}/supabase_linux_${ARCH}.tar.gz && \
-    tar -xzf supabase_linux_${ARCH}.tar.gz -C /usr/local/bin/ && \
-    rm supabase_linux_${ARCH}.tar.gz
+COPY rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml ./
+COPY rust/crates ./crates
+COPY rust/proto ./proto
+COPY rust/migrations ./migrations
+COPY rust/.cargo ./.cargo
+COPY rust/deny.toml ./
+
+RUN cargo build -p cowabunga-api --release --bin migrate
+
+FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
 
 # Add CowabungaAI labels
 LABEL org.opencontainers.image.title="CowabungaAI Database Migrations"
-LABEL org.opencontainers.image.description="Database migration scripts for CowabungaAI"
+LABEL org.opencontainers.image.description="Database migration runner for CowabungaAI"
 LABEL org.opencontainers.image.vendor="CowabungaAI"
 LABEL org.opencontainers.image.authors="CowabungaAI Team"
 LABEL org.opencontainers.image.source="https://github.com/awdemos/cowabungaai"
@@ -24,8 +26,9 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-# 65532 is the UID of the `nonroot` user in chainguard/static.  See: https://edu.chainguard.dev/chainguard/chainguard-images/reference/static/overview/#users
+COPY --from=builder /cowabungaai/target/release/migrate /usr/local/bin/migrate
+
+# 65532 is the UID of the `nonroot` user in chainguard/glibc-dynamic.
 USER 65532:65532
 
-# Download the migration scripts
-COPY --chown=65532:65532 ${MIGRATIONS_DIR}/*.sql /migrations/
+ENTRYPOINT ["/usr/local/bin/migrate"]
