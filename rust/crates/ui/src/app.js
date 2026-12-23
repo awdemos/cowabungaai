@@ -2442,6 +2442,10 @@ export function initBrowserApp(doc = document, win = window) {
     if (!text) return;
     submitPrompt(text);
   });
+  if (win.__cbComposerGuard) {
+    form.removeEventListener?.('submit', win.__cbComposerGuard);
+    try { delete win.__cbComposerGuard; } catch { win.__cbComposerGuard = undefined; }
+  }
 
   input.addEventListener('compositionstart', () => { isComposing = true; });
   input.addEventListener('compositionend', () => { isComposing = false; });
