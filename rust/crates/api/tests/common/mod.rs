@@ -252,3 +252,65 @@ pub fn sse_data_payloads(text: &str) -> Vec<String> {
         .map(|s| s.trim_start().to_string())
         .collect()
 }
+
+fn sdk_dir_has_4_58_2(dir: &std::path::Path) -> bool {
+    let pkg = dir.join("package.json");
+    let Ok(text) = std::fs::read_to_string(pkg) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    val.get("version").and_then(|v| v.as_str()) == Some("4.58.2")
+}
+
+pub async fn openai_sdk_4_58_module_dir() -> Option<std::path::PathBuf> {
+    for key in ["COWABUNGA_TEST_OPENAI_SDK_DIR", "OPENAI_JS_SDK_DIR"] {
+        if let Ok(p) = std::env::var(key) {
+            let dir = std::path::PathBuf::from(p);
+            if sdk_dir_has_4_58_2(&dir) {
+                return Some(dir);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let npx = std::path::PathBuf::from(home).join(".npm/_npx");
+        if let Ok(rd) = std::fs::read_dir(npx) {
+            for entry in rd.flatten() {
+                let cand = entry.path().join("node_modules/openai");
+                if sdk_dir_has_4_58_2(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let cache_dir = std::env::temp_dir().join("cowabunga-openai-sdk-4.58.2");
+    let mod_dir = cache_dir.join("node_modules/openai");
+    if sdk_dir_has_4_58_2(&mod_dir) {
+        return Some(mod_dir);
+    }
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let path_env = format!(
+        "/opt/homebrew/bin:/usr/local/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let install = tokio::process::Command::new("npm")
+        .arg("install")
+        .arg("--prefix")
+        .arg(&cache_dir)
+        .arg("--no-save")
+        .arg("--no-package-lock")
+        .arg("--no-audit")
+        .arg("--no-fund")
+        .arg("openai@4.58.2")
+        .env("PATH", path_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(90), install).await {
+        Ok(Ok(out)) if out.status.success() && sdk_dir_has_4_58_2(&mod_dir) => Some(mod_dir),
+        _ => None,
+    }
+}

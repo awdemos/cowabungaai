@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -614,8 +613,12 @@ async fn local_429s_use_rate_limit_error_type() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openai_js_sdk_4_58_error_and_developer_checks() {
-    let sdk_dir = find_openai_js_sdk_dir()
-        .expect("openai 4.58.2 JS SDK cached in ~/.npm/_npx is required for this test");
+    let Some(sdk_dir) = common::openai_sdk_4_58_module_dir().await else {
+        eprintln!(
+            "openai@4.58.2 npm SDK unavailable in this environment; skipping optional JS SDK smoke check"
+        );
+        return;
+    };
     let upstream = MockServer::start(|req| {
         let content = req.json()["messages"][0]["content"]
             .as_str()
@@ -719,13 +722,17 @@ const OpenAI = require(process.env.OPENAI_SDK_DIR);
 })().catch(err => { console.error('SDK script exception:', err); process.exit(99); });
 "#;
 
-    let output = tokio::process::Command::new("node")
+    let node_out = tokio::process::Command::new("node")
         .arg("-e")
         .arg(script)
         .env("OPENAI_SDK_DIR", &sdk_dir)
         .env("API_ADDR", addr.to_string())
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(60), node_out)
         .await
+        .expect("node OpenAI SDK test timed out")
         .expect("node binary available");
     server_handle.abort();
 
@@ -736,22 +743,6 @@ const OpenAI = require(process.env.OPENAI_SDK_DIR);
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("SDK_ASSERTIONS_PASSED"));
-}
-
-fn find_openai_js_sdk_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let npx_dir = PathBuf::from(home).join(".npm/_npx");
-    for entry in std::fs::read_dir(npx_dir).ok()?.flatten() {
-        let pkg = entry.path().join("node_modules/openai/package.json");
-        if let Ok(text) = std::fs::read_to_string(pkg) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if v["version"].as_str() == Some("4.58.2") {
-                    return Some(entry.path().join("node_modules/openai"));
-                }
-            }
-        }
-    }
-    None
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -37,6 +37,8 @@ jobs:
         working-directory: rust
         run: cargo +1.85 clippy -p cowabunga-api -p cowabunga-ui --all-targets
 
+      - name: Install PyYAML for chart render tests
+        run: python3 -m pip install pyyaml
       - name: Rust tests
         working-directory: rust
         run: cargo +1.85 test -p cowabunga-api -p cowabunga-ui
