@@ -201,6 +201,103 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
     vision-capable models (runtime-only base64, `imageNames` persisted), browser
     SpeechRecognition dictation and speechSynthesis read-aloud.
 
+- Feature Pack 3 (multi-model, RAG, tools, voice, automation, sync, PWA):
+  - Migration V4 (`webui_pack3`): tables `webui_kv` (per-user/kind/id JSON store, cap
+    2000 items per kind and 4MB per value), `webui_doc_embeddings`, `webui_comments`,
+    `api_usage_daily`, `api_key_quotas`; adds `live` and `thread_id` columns to
+    `webui_shares`. All storage access is scoped by `user_id` except the internal
+    scheduler method `list_kv_by_kind_all_users`.
+  - Extra OpenAI HTTP model backends: env `COWABUNGA_HTTP_MODELS` as comma-separated
+    `public_name=http://host:port/v1` or `name=base@upstream_id` entries registered
+    in `ModelRegistry` and `model_backends`. `COWABUNGA_VISION_MODELS` lists
+    vision-capable model IDs and `COWABUNGA_MODEL_CONTEXTS` (`name=tokens,...`)
+    overrides context windows; `/openai/v1/models` returns `context_window` and
+    `capabilities`. Mac Studio registers Mac Qwen4 (`ThinkingCap-Qwen4-35B-A3B-Q4_K_M`),
+    Spark vLLM (`ThinkingCap-Qwen4-35B-A3B-NVFP4` at `http://192.168.2.4:8320/v1`),
+    and local vision (`Qwen2.5-VL-3B-Instruct` at `http://127.0.0.1:8340/v1`).
+  - New API endpoints (under `auth_middleware` except noted): SSE `/api/v1/events`
+    (per-user events filtered by `userId`; `webui_chats` sync/delete and scheduler
+    emit `chats_changed`). Client-side model routing rules (KV kind
+    `routing_rule` cached in localStorage `cowabunga:routing-rules:v1`) and
+    fallback chain (`prefs.fallbackModels` or text models fallback default) run
+    through `Pack3Routing` in `pack3_admin.js` and `ChatRunController` `start`:
+    `pickModel` overrides the turn model before send, and pre-content upstream
+    429/5xx, network, or stream errors retry with the fallback chain up to 3
+    candidates without duplicating the user bubble (Arena/Eval `runCompletion`
+    stays pinned), `GET`/`PUT /api/v1/preferences`, `GET /api/v1/backup`,
+    `POST /api/v1/restore`, whitelisted `/api/v1/kv/{kind}[/{id}]` (`persona`,
+    `routing_rule`, `eval_suite`, `eval_run`), `/api/v1/feedback` (`/export`),
+    `/api/v1/admin/overview` and `POST /api/v1/admin/quotas` (daily per-key request/
+    token quotas enforced in chat route with 429 `quota_exceeded`; usage recorded
+    for unary and streamed responses), `/api/v1/schedules` CRUD plus `/{id}/run` and
+    background `spawn_scheduler` (5-field UTC cron or `intervalMinutes`; results
+    saved as new threads in `webui_chats` with optional SSRF-checked webhook),
+    `/api/v1/collections` CRUD, `/api/v1/mcp/servers` CRUD plus `/{id}/test`,
+    `/api/v1/mcp/tools/list` (OpenAI function names `mcp__...` <=64 chars) and
+    `/api/v1/mcp/call` (stdio newline JSON-RPC via `tokio::process::Command` with
+    `kill_on_drop` and streamable HTTP MCP with SSE parsing and `Mcp-Session-Id`),
+    OpenAPI `/api/v1/tools/openapi/import`, `/api/v1/tools/openapi` (`DELETE
+    /{name}`) and `/call` (`$ref` resolution, SSRF `validate_outbound_url`, redirect
+    policy none), `POST /api/v1/tools/run_code` (sandbox proxy), audio `POST
+    /openai/v1/audio/transcriptions` (base64 WAV/JSON -> manual CRLF multipart to
+    whisper-server `/v1/audio/transcriptions`) and `POST /openai/v1/audio/speech`
+    (JSON -> binary WAV passthrough). Per-key API usage and error ring buffer live
+    in `Pack3Runtime` (`src/pack3_runtime.rs`); SSRF and HTML text helpers in
+    `src/ssrf.rs`.
+  - RAG & web search: `upload_file` indexes document chunks into embeddings via
+    `COWABUNGA_EMBEDDINGS_BASE_URL` `/v1/embeddings` (best-effort; response adds
+    `embeddings: bool`) and `delete_webui_document` deletes stored embeddings.
+    `/api/v1/rag/query` accepts `collection_ids` and `use_embeddings` and returns
+    RRF hybrid BM25+vector retrieval (`method: "hybrid"`) or falls back to pure BM25
+    (`method: "bm25"`, `webui_pack2` assertions unchanged). `web_search` keeps
+    `max_results` 1..8 and adds `allowed_domains`, `blocked_domains`, `time_range`,
+    `redact_pii`, and `fetch_full` (full-page text capped and SSRF-checked).
+  - Shares: `POST /api/v1/shares` accepts `live` and `threadId`; `PUT
+    /api/v1/shares/{id}` updates owned active share payload; public `GET
+    /api/v1/shares/public/{token}` includes `live` and `comments`; public
+    rate-limited `POST /api/v1/shares/public/{token}/comments` adds comments.
+  - WebUI: scripts `/app.js` (core `ChatRunController` + `window.CowabungaCore`
+    bridge and `CowabungaPack3` hooks), `/pack3_logic.js` (pure functions exported
+    and on `globalThis.Pack3Logic`), `/pack3_chat.js` (`Pack3ChatImpl`,
+    `Pack3ChatPure`, and `CowabungaPack3` dispatcher), `/pack3_admin.js`
+    (`Pack3AdminImpl`, `Pack3AdminPure`) all without inter-module imports so
+    Prompt editor modal (`#prompt-editor-btn` in `.topbar .controls`, `Alt+P`,
+    `/prompteditor`, command palette, inline button beside `#system-prompt`)
+    edits chat `systemPrompt` via `updateThread` and template library via
+    `CowabungaCore.getLocalLibraryData`/`applyLocalLibraryData` (same store as
+    slash commands). Supports `{{var}}` fill fields, live preview + token
+    estimate, revision history in localStorage `cowabunga:prompt-editor-meta:v1`
+    (separate from prompt JSON because `sanitizePromptLibrary` keeps only
+    `{id,name,template}`), insert-to-composer, and Run now.
+    data-URL Node tests work. `/ui-api/*` proxies mirror the API endpoints plus
+    SSE `/ui-api/events` and binary `/ui-api/audio/speech`. Features: multi-candidate
+    compare, blind Model Arena leaderboard, Council synthesis, per-message stats/
+    model badges/quote/bookmarks/outline, personas synced via KV, JSON schema mode
+    with live badge and Repair JSON, thumbs feedback, context breakdown/compaction
+    branch, queue vs steer follow-ups, web search depth UI with citations drawer,
+    hybrid RAG collections and `@` mentions, MCP/OpenAPI/`run_code` tools with
+    Approve/Always/Deny modal and plot artifacts, schedules UI, live share
+    auto-push with public auto-polling and comments, SSE cross-device sync,
+    incognito memory-only threads, per-thread drafts, backup/restore and branch/
+    HTML/PDF exports, command palette (`Ctrl/Cmd+K`), `?` shortcuts and optional
+    Vim nav, admin dashboard, eval harness, PWA `/manifest.webmanifest`, `/sw.js`,
+    `/icon.svg`, and sidebar touch swipe. Keep UI concurrency defaults
+    `global_sem` 8, `per_caller_concurrency` 6, `chat_rate_limit` 90.
+  - macOS sidecars (`scripts/macos-sidecars/`): loopback-only LaunchAgents on Mac
+    Studio `8340` vision (`llama-server` Qwen2.5-VL-3B Q4_K_M + mmproj Q8_0, alias
+    `Qwen2.5-VL-3B-Instruct`), `8341` embeddings (`bge-small-en-v1.5` Q8_0), `8342`
+    sandbox (`sandbox_server.py` using `/usr/bin/sandbox-exec` seatbelt denying
+    network and sensitive file reads/writes plus matplotlib auto-save), `8343`
+    Whisper STT (Homebrew `whisper-server` with `--inference-path
+    /v1/audio/transcriptions`), and `8344` Kokoro TTS (`kokoro_server.py` OpenAI
+    `/v1/audio/speech`). Also `ai.cowabungaai.https` Python TLS reverse proxy on
+    `0.0.0.0:3443` forwarding to UI `127.0.0.1:3000` so browsers get a secure
+    context for mic and service workers over LAN. Sidecar service changes require
+    `bootout` plus `bootstrap` with retry (`bin/reload_agents.py` on Mac); bare
+    `kickstart -k` does not reload plist arguments or env. Spark Docker `DOCKER-USER`
+    chain needs rule allowing `192.168.2.9/32` tcp 8320 (persisted by Spark systemd
+    unit `mac-vllm-docker-allow.service`).
+
 - Model endpoints: bundles wire gRPC via Zarf var `GRPC_MODELS` (Helm
   `api.grpcModels`, env `COWABUNGA_GRPC_MODELS`) in format
   `name=http://host:port,...` (full `http://` or `https://` URIs required, never

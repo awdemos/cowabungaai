@@ -9,9 +9,15 @@ use tokio::sync::RwLock;
 
 use crate::error::StorageError;
 use crate::storage::{
-    ApiKeyRecord, ApiKeySummary, MAX_ACTIVE_KEYS_PER_USER, MAX_WEBUI_CHATS_RETURNED,
-    MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow, WebuiChatWrite, WebuiDocRow,
+    ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
+    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow,
+    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
 };
+
+const MAX_KV_PAYLOAD_BYTES: usize = 4_000_000;
+const MAX_KV_ROWS_PER_KIND: usize = 2000;
+const MAX_EMBEDDINGS_BYTES: usize = 12_000_000;
+const MAX_COMMENTS_PER_SHARE: usize = 500;
 
 #[derive(Debug)]
 struct StoredKeyMeta {
@@ -20,12 +26,50 @@ struct StoredKeyMeta {
     key_hash: String,
 }
 
+#[derive(Debug)]
+struct StoredUsage {
+    owner_user_id: String,
+    requests: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+#[derive(Debug)]
+struct StoredQuota {
+    owner_user_id: String,
+    daily_requests: i64,
+    daily_tokens: i64,
+}
+
 #[derive(Debug, Default)]
 struct WebuiMemoryData {
     chats: HashMap<(String, String), WebuiChatRow>,
     shares: HashMap<String, ShareRow>,
     share_token_hashes: HashMap<String, String>,
     docs: HashMap<String, WebuiDocRow>,
+    kv: HashMap<(String, String, String), WebuiKvRow>,
+    doc_embeddings: HashMap<(String, String), String>,
+    comments: Vec<WebuiCommentRow>,
+    usage_daily: HashMap<(String, String), StoredUsage>,
+    quotas: HashMap<String, StoredQuota>,
+}
+
+fn today_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// In-memory implementation of the storage seam.
@@ -250,6 +294,30 @@ impl Storage for MemoryStorage {
         payload_json: &str,
         created_at_ms: i64,
     ) -> Result<(), StorageError> {
+        self.insert_share_full(
+            user_id,
+            id,
+            token_hash,
+            title,
+            payload_json,
+            created_at_ms,
+            false,
+            None,
+        )
+        .await
+    }
+
+    async fn insert_share_full(
+        &self,
+        user_id: &str,
+        id: &str,
+        token_hash: &str,
+        title: &str,
+        payload_json: &str,
+        created_at_ms: i64,
+        live: bool,
+        thread_id: Option<String>,
+    ) -> Result<(), StorageError> {
         let mut data = self.webui.write().await;
         if data.shares.contains_key(id) || data.share_token_hashes.contains_key(token_hash) {
             return Err(StorageError::Conflict(
@@ -267,6 +335,8 @@ impl Storage for MemoryStorage {
                 payload_json: payload_json.to_string(),
                 created_at: created_at_ms,
                 is_active: true,
+                live,
+                thread_id,
             },
         );
         Ok(())
@@ -367,6 +437,305 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         data.docs.remove(id);
+        data.doc_embeddings
+            .remove(&(user_id.to_string(), id.to_string()));
         Ok(true)
+    }
+
+    async fn upsert_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+        payload_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        if payload_json.len() > MAX_KV_PAYLOAD_BYTES {
+            return Err(StorageError::Conflict("limit exceeded".to_string()));
+        }
+        let mut data = self.webui.write().await;
+        let key = (user_id.to_string(), kind.to_string(), id.to_string());
+        if !data.kv.contains_key(&key) {
+            let count = data
+                .kv
+                .keys()
+                .filter(|(uid, k, _)| uid == user_id && k == kind)
+                .count();
+            if count >= MAX_KV_ROWS_PER_KIND {
+                return Err(StorageError::Conflict("item limit exceeded".to_string()));
+            }
+        }
+        data.kv.insert(
+            key,
+            WebuiKvRow {
+                user_id: user_id.to_string(),
+                kind: kind.to_string(),
+                id: id.to_string(),
+                updated_at: updated_at_ms,
+                payload_json: payload_json.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn get_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<WebuiKvRow>, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data
+            .kv
+            .get(&(user_id.to_string(), kind.to_string(), id.to_string()))
+            .cloned())
+    }
+
+    async fn list_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+    ) -> Result<Vec<WebuiKvRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WebuiKvRow> = data
+            .kv
+            .values()
+            .filter(|r| r.user_id == user_id && r.kind == kind)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        out.truncate(MAX_KV_ROWS_PER_KIND);
+        Ok(out)
+    }
+
+    async fn delete_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        Ok(data
+            .kv
+            .remove(&(user_id.to_string(), kind.to_string(), id.to_string()))
+            .is_some())
+    }
+
+    async fn list_kv_by_kind_all_users(
+        &self,
+        kind: &str,
+        limit: i64,
+    ) -> Result<Vec<WebuiKvRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WebuiKvRow> = data
+            .kv
+            .values()
+            .filter(|r| r.kind == kind)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then(a.user_id.cmp(&b.user_id))
+                .then(a.id.cmp(&b.id))
+        });
+        let limit = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    async fn save_doc_embeddings(
+        &self,
+        user_id: &str,
+        doc_id: &str,
+        embeddings_json: &str,
+    ) -> Result<(), StorageError> {
+        if embeddings_json.len() > MAX_EMBEDDINGS_BYTES {
+            return Err(StorageError::Conflict("limit exceeded".to_string()));
+        }
+        let mut data = self.webui.write().await;
+        let owned = data.docs.get(doc_id).is_some_and(|d| d.user_id == user_id);
+        if !owned {
+            return Err(StorageError::NotFound);
+        }
+        data.doc_embeddings.insert(
+            (user_id.to_string(), doc_id.to_string()),
+            embeddings_json.to_string(),
+        );
+        Ok(())
+    }
+
+    async fn get_doc_embeddings(
+        &self,
+        user_id: &str,
+        doc_ids: &[String],
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        if doc_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data = self.webui.read().await;
+        let mut out = Vec::new();
+        for id in doc_ids {
+            if let Some(json) = data.doc_embeddings.get(&(user_id.to_string(), id.clone())) {
+                out.push((id.clone(), json.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn update_share_payload(
+        &self,
+        user_id: &str,
+        id: &str,
+        title: &str,
+        payload_json: &str,
+    ) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        match data
+            .shares
+            .get_mut(id)
+            .filter(|s| s.user_id == user_id && s.is_active)
+        {
+            Some(row) => {
+                row.title = title.to_string();
+                row.payload_json = payload_json.to_string();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn insert_webui_comment(&self, row: WebuiCommentRow) -> Result<(), StorageError> {
+        let mut data = self.webui.write().await;
+        if data.comments.iter().any(|c| c.id == row.id) {
+            return Err(StorageError::Conflict("duplicate comment id".to_string()));
+        }
+        let count = data
+            .comments
+            .iter()
+            .filter(|c| c.share_id == row.share_id)
+            .count();
+        if count >= MAX_COMMENTS_PER_SHARE {
+            return Err(StorageError::Conflict("limit exceeded".to_string()));
+        }
+        data.comments.push(row);
+        Ok(())
+    }
+
+    async fn list_webui_comments(
+        &self,
+        share_id: &str,
+    ) -> Result<Vec<WebuiCommentRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WebuiCommentRow> = data
+            .comments
+            .iter()
+            .filter(|c| c.share_id == share_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|c| c.created_at);
+        out.truncate(MAX_COMMENTS_PER_SHARE);
+        Ok(out)
+    }
+
+    async fn record_api_usage_tokens(
+        &self,
+        key_id: &str,
+        owner_user_id: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    ) -> Result<(), StorageError> {
+        let day = today_utc();
+        let mut data = self.webui.write().await;
+        let entry = data
+            .usage_daily
+            .entry((key_id.to_string(), day))
+            .or_insert_with(|| StoredUsage {
+                owner_user_id: owner_user_id.to_string(),
+                requests: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            });
+        entry.requests += 1;
+        entry.prompt_tokens += prompt_tokens.max(0);
+        entry.completion_tokens += completion_tokens.max(0);
+        Ok(())
+    }
+
+    async fn get_api_usage_today(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<ApiUsageRow>, StorageError> {
+        let day = today_utc();
+        let data = self.webui.read().await;
+        let mut out: Vec<ApiUsageRow> = data
+            .usage_daily
+            .iter()
+            .filter(|((_, d), u)| d == &day && u.owner_user_id == owner_user_id)
+            .map(|((key_id, day), u)| ApiUsageRow {
+                key_id: key_id.clone(),
+                day: day.clone(),
+                requests: u.requests,
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+            })
+            .collect();
+        out.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        Ok(out)
+    }
+
+    async fn set_api_key_quota(
+        &self,
+        owner_user_id: &str,
+        key_id: &str,
+        daily_requests: i64,
+        daily_tokens: i64,
+    ) -> Result<bool, StorageError> {
+        let owned = self
+            .key_meta
+            .read()
+            .await
+            .get(key_id)
+            .is_some_and(|m| m.user_id == owner_user_id);
+        if !owned {
+            return Ok(false);
+        }
+        self.webui.write().await.quotas.insert(
+            key_id.to_string(),
+            StoredQuota {
+                owner_user_id: owner_user_id.to_string(),
+                daily_requests: daily_requests.max(0),
+                daily_tokens: daily_tokens.max(0),
+            },
+        );
+        Ok(true)
+    }
+
+    async fn get_api_key_quota(&self, key_id: &str) -> Result<Option<KeyQuotaRow>, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data.quotas.get(key_id).map(|q| KeyQuotaRow {
+            key_id: key_id.to_string(),
+            daily_requests: q.daily_requests,
+            daily_tokens: q.daily_tokens,
+        }))
+    }
+
+    async fn list_api_key_quotas(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<KeyQuotaRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<KeyQuotaRow> = data
+            .quotas
+            .iter()
+            .filter(|(_, q)| q.owner_user_id == owner_user_id)
+            .map(|(k, q)| KeyQuotaRow {
+                key_id: k.clone(),
+                daily_requests: q.daily_requests,
+                daily_tokens: q.daily_tokens,
+            })
+            .collect();
+        out.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        Ok(out)
     }
 }

@@ -422,7 +422,9 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
         )
         .route(
             "/api/v1/shares/{id}",
-            axum::routing::delete(routes::webui_shares::revoke_share),
+            axum::routing::delete(routes::webui_shares::revoke_share)
+                .put(routes::webui_shares::update_share)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
             "/api/v1/files",
@@ -435,6 +437,109 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
             axum::routing::delete(routes::webui_files::delete_file),
         )
         .route("/api/v1/rag/query", post(routes::webui_files::rag_query))
+        .route("/api/v1/events", get(routes::pack3_events::stream_events))
+        .route(
+            "/api/v1/preferences",
+            get(routes::pack3_prefs::get_preferences).put(routes::pack3_prefs::put_preferences),
+        )
+        .route("/api/v1/backup", get(routes::pack3_prefs::export_backup))
+        .route(
+            "/api/v1/restore",
+            post(routes::pack3_prefs::restore_backup)
+                .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route("/api/v1/kv/{kind}", get(routes::pack3_prefs::list_kv_items))
+        .route(
+            "/api/v1/kv/{kind}/{id}",
+            get(routes::pack3_prefs::get_kv_item)
+                .put(routes::pack3_prefs::put_kv_item)
+                .delete(routes::pack3_prefs::delete_kv_item),
+        )
+        .route(
+            "/api/v1/feedback",
+            get(routes::pack3_feedback::get_feedback).put(routes::pack3_feedback::put_feedback),
+        )
+        .route(
+            "/api/v1/feedback/export",
+            get(routes::pack3_feedback::export_feedback),
+        )
+        .route("/api/v1/admin/overview", get(routes::pack3_admin::overview))
+        .route("/api/v1/admin/quotas", post(routes::pack3_admin::set_quota))
+        .route(
+            "/api/v1/schedules",
+            get(routes::pack3_schedules::list_schedules)
+                .post(routes::pack3_schedules::create_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}",
+            axum::routing::put(routes::pack3_schedules::update_schedule)
+                .delete(routes::pack3_schedules::delete_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}/run",
+            post(routes::pack3_schedules::run_schedule_now),
+        )
+        .route(
+            "/api/v1/collections",
+            get(routes::pack3_collections::list_collections)
+                .post(routes::pack3_collections::create_collection),
+        )
+        .route(
+            "/api/v1/collections/{id}",
+            axum::routing::put(routes::pack3_collections::update_collection)
+                .delete(routes::pack3_collections::delete_collection),
+        )
+        .route(
+            "/api/v1/mcp/servers",
+            get(routes::pack3_mcp::list_servers).post(routes::pack3_mcp::create_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{id}",
+            axum::routing::put(routes::pack3_mcp::update_server)
+                .delete(routes::pack3_mcp::delete_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{id}/test",
+            post(routes::pack3_mcp::test_server),
+        )
+        .route(
+            "/api/v1/mcp/tools/list",
+            post(routes::pack3_mcp::list_tools),
+        )
+        .route(
+            "/api/v1/mcp/call",
+            post(routes::pack3_mcp::call_tool).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/tools/openapi/import",
+            post(routes::pack3_openapi::import_openapi)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/tools/openapi",
+            get(routes::pack3_openapi::list_openapi_tools),
+        )
+        .route(
+            "/api/v1/tools/openapi/{name}",
+            axum::routing::delete(routes::pack3_openapi::delete_openapi_tool),
+        )
+        .route(
+            "/api/v1/tools/openapi/call",
+            post(routes::pack3_openapi::call_openapi_tool),
+        )
+        .route(
+            "/api/v1/tools/run_code",
+            post(routes::pack3_sandbox::run_code).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/openai/v1/audio/transcriptions",
+            post(routes::pack3_audio::transcriptions)
+                .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/openai/v1/audio/speech",
+            post(routes::pack3_audio::speech).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route(
             "/api/v1/tools/web_search",
             post(routes::webui_search::web_search).layer(middleware::from_fn_with_state(
@@ -458,6 +563,15 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
                 routes::webui_shares::PublicShareRateLimiter::new(),
                 routes::webui_shares::public_share_rate_limit_middleware,
             )),
+        )
+        .route(
+            "/api/v1/shares/public/{token}/comments",
+            post(routes::webui_shares::post_public_share_comment)
+                .layer(DefaultBodyLimit::max(16 * 1024))
+                .layer(middleware::from_fn_with_state(
+                    routes::webui_shares::PublicShareRateLimiter::new(),
+                    routes::webui_shares::public_share_rate_limit_middleware,
+                )),
         );
 
     public

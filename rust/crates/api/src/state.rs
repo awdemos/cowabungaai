@@ -17,6 +17,7 @@ pub struct AppState {
     pub model_backends: HashMap<String, Arc<dyn Backend>>,
     pub created_at: i64,
     pub threads: ThreadStore,
+    pub pack3: Arc<crate::pack3_runtime::Pack3Runtime>,
 }
 
 impl AppState {
@@ -28,11 +29,17 @@ impl AppState {
             model_backends: HashMap::new(),
             created_at: chrono::Utc::now().timestamp(),
             threads: ThreadStore::default(),
+            pack3: Arc::new(crate::pack3_runtime::Pack3Runtime::default()),
         }
     }
 
     pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
         self.backend = backend;
+        self
+    }
+
+    pub fn with_pack3(mut self, pack3: Arc<crate::pack3_runtime::Pack3Runtime>) -> Self {
+        self.pack3 = pack3;
         self
     }
 

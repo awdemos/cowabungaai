@@ -59,6 +59,15 @@
 //!     any differently named gRPC models.
 //!   - gRPC channels register via bounded non-fatal startup connect and are
 //!     health-probed by `/ready` (`GrpcBackend::health_check`).
+//! - Extra HTTP OpenAI-compatible models: `COWABUNGA_HTTP_MODELS` comma-separated
+//!   `name=base_url` or `name=base_url@upstream_model` pairs (`base_url` must start
+//!   with `http://` or `https://`; `upstream_model` defaults to `name`). Names owned
+//!   by primary or gRPC config or already registered are skipped. Names in
+//!   `COWABUNGA_MODEL_CONTEXTS` (`name=tokens`, 1024..=2097152) and
+//!   `COWABUNGA_VISION_MODELS` (comma-separated model IDs) annotate `/openai/v1/models`
+//!   with `context_window` and `capabilities` via `Pack3Runtime`.
+//! - A background scheduler task (`spawn_scheduler`) runs due user schedules from
+//!   KV every 15s once `AppState` is wrapped in `Arc`.
 //! - `stub-model` is registered only in dev mode or when `COWABUNGA_ENABLE_STUB`
 //!   is `1`/`true`.
 //! - Bind address: `COWABUNGA_BIND` if non-empty, else `0.0.0.0:$PORT` if `PORT`
@@ -101,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(models = ?model_names, "configured model registry");
 
     let state = Arc::new(setup.into_state(storage));
+    cowabunga_api::routes::pack3_schedules::spawn_scheduler(Arc::clone(&state));
     let app = router(state);
 
     let bind_addr = resolve_bind_addr(env::var("COWABUNGA_BIND").ok(), env::var("PORT").ok());
@@ -393,6 +403,7 @@ pub(crate) struct ModelEnv {
     pub dev_mode: bool,
     pub enable_stub: bool,
     pub grpc_endpoints: Vec<(String, String)>,
+    pub http_models: Vec<(String, String, String)>,
 }
 
 impl ModelEnv {
@@ -443,6 +454,36 @@ impl ModelEnv {
             push_grpc_entry(&mut grpc_endpoints, name, url);
         }
 
+        let mut http_models: Vec<(String, String, String)> = Vec::new();
+        if let Some(raw) = get("COWABUNGA_HTTP_MODELS") {
+            for (name, rest) in cowabunga_api::pack3_runtime::parse_name_value_pairs(&raw) {
+                let name_ok = !name.is_empty()
+                    && !name
+                        .chars()
+                        .any(|c| c == '=' || c == ',' || c.is_whitespace());
+                let (base_url, upstream) = match rest.rsplit_once('@') {
+                    Some((b, u))
+                        if b.starts_with("http")
+                            && !u.is_empty()
+                            && !u.contains('/')
+                            && !u.chars().any(char::is_whitespace) =>
+                    {
+                        (b.trim().to_string(), u.trim().to_string())
+                    }
+                    _ => (rest.trim().to_string(), name.clone()),
+                };
+                if !name_ok
+                    || !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+                {
+                    tracing::warn!(entry = %name, "ignoring invalid COWABUNGA_HTTP_MODELS entry");
+                    continue;
+                }
+                if !http_models.iter().any(|(n, _, _)| n == &name) {
+                    http_models.push((name, base_url, upstream));
+                }
+            }
+        }
+
         Self {
             model,
             base_url,
@@ -451,6 +492,7 @@ impl ModelEnv {
             dev_mode,
             enable_stub,
             grpc_endpoints,
+            http_models,
         }
     }
 }
@@ -525,6 +567,22 @@ pub(crate) async fn build_model_setup(cfg: &ModelEnv) -> ModelSetup {
         });
         per_model.push((cfg.model.clone(), http.clone() as Arc<dyn Backend>));
         tracing::info!(model = %cfg.model, base_url = %http.base_url(), "registered HTTP OpenAI-compatible model");
+    }
+
+    for (name, base, upstream) in &cfg.http_models {
+        if registry.get(name).is_some() || valid_grpc_names.iter().any(|g| g == name) {
+            continue;
+        }
+        let backend = Arc::new(
+            OpenAiCompatBackend::new(base.clone(), upstream.clone(), cfg.api_key.clone())
+                .with_model_mapping(name.clone(), upstream.clone()),
+        );
+        registry.add(Model {
+            name: name.clone(),
+            backend: "openai-compat".to_string(),
+        });
+        tracing::info!(model = %name, base_url = %backend.base_url(), upstream_model = %upstream, "registered extra HTTP OpenAI-compatible model");
+        per_model.push((name.clone(), backend as Arc<dyn Backend>));
     }
 
     if !valid_grpc.is_empty() {
@@ -1017,6 +1075,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_models_env_parses_and_registers_extra_models() {
+        let cfg = ModelEnv::from_lookup(false, |key| {
+            match key {
+            "COWABUNGA_MODEL" => Some("primary".to_string()),
+            "COWABUNGA_MODEL_BASE_URL" => Some("http://127.0.0.1:18330/v1".to_string()),
+            "COWABUNGA_HTTP_MODELS" => Some(
+                "alpha=http://127.0.0.1:19001/v1@up-alpha, beta=https://example.test/v1, primary=http://127.0.0.1:1/v1, bad=notaurl, grpc-one=http://127.0.0.1:1/v1"
+                    .to_string(),
+            ),
+            "COWABUNGA_GRPC_MODELS" => {
+                Some("grpc-one=http://127.0.0.1:15099".to_string())
+            }
+            _ => None,
+        }
+        });
+        assert_eq!(cfg.http_models.len(), 4);
+        assert!(cfg.http_models.contains(&(
+            "alpha".to_string(),
+            "http://127.0.0.1:19001/v1".to_string(),
+            "up-alpha".to_string()
+        )));
+        assert!(cfg.http_models.contains(&(
+            "beta".to_string(),
+            "https://example.test/v1".to_string(),
+            "beta".to_string()
+        )));
+        let setup = build_model_setup(&cfg).await;
+        assert_eq!(
+            setup.registry.get("alpha").map(|m| m.backend.as_str()),
+            Some("openai-compat")
+        );
+        assert_eq!(
+            setup.registry.get("beta").map(|m| m.backend.as_str()),
+            Some("openai-compat")
+        );
+        assert!(setup.registry.get("bad").is_none());
+        assert!(
+            setup.registry.get("grpc-one").is_none()
+                || setup.registry.get("grpc-one").unwrap().backend == "grpc"
+        );
+        assert!(setup.per_model.iter().any(|(n, _)| n == "alpha"));
+        assert!(setup.per_model.iter().any(|(n, _)| n == "beta"));
+    }
+
+    #[tokio::test]
     async fn model_setup_non_dev_excludes_stub_and_maps_upstream_model() {
         let cfg = ModelEnv {
             model: "public-alias".to_string(),
@@ -1025,6 +1128,7 @@ mod tests {
             api_key: Some("qwen4".to_string()),
             dev_mode: false,
             enable_stub: false,
+            http_models: Vec::new(),
             grpc_endpoints: Vec::new(),
         };
         let setup = build_model_setup(&cfg).await;
@@ -1100,6 +1204,7 @@ mod tests {
             api_key: Some("qwen4".to_string()),
             dev_mode: false,
             enable_stub: false,
+            http_models: Vec::new(),
             grpc_endpoints: vec![("grpc-model".to_string(), format!("http://{addr}"))],
         };
         let setup = build_model_setup(&cfg).await;
@@ -1321,6 +1426,7 @@ mod tests {
             api_key: None,
             dev_mode: false,
             enable_stub: false,
+            http_models: Vec::new(),
             grpc_endpoints: vec![("bare-direct".to_string(), "127.0.0.1:15051".to_string())],
         };
         let setup_bare = build_model_setup(&direct_bare).await;
@@ -1344,6 +1450,7 @@ mod tests {
             api_key: Some("qwen4".to_string()),
             dev_mode: false,
             enable_stub: false,
+            http_models: Vec::new(),
             grpc_endpoints: Vec::new(),
         };
         let setup_local = build_model_setup(&local_default).await;
