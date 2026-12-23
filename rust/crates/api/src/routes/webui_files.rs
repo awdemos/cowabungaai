@@ -294,7 +294,7 @@ async fn index_doc_embeddings(
         .iter()
         .map(|v| {
             v.iter()
-                .map(|x| (((*x as f64) * 100_000.0).round() / 100_000.0))
+                .map(|x| ((*x as f64) * 100_000.0).round() / 100_000.0)
                 .collect()
         })
         .collect();
