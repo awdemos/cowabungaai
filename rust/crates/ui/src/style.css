@@ -421,6 +421,12 @@ html.theme-light body { background: #f5f7fb; color: #172033; }
 .theme-light .share-msg.user { background: #2563eb; color: #ffffff; }
 .theme-light .share-role, .theme-light .share-model, .theme-light .share-footer { color: #465570; }
 .theme-light .share-msg.user .share-role { color: #dbeafe; }
+.theme-light ::placeholder { color: #5b6b86; opacity: 1; }
+.theme-light .branch-bar, .theme-light .chat-meta-grid { border-color: #d0d7e5; }
+.theme-light .bubble-action-btn, .theme-light .branch-label, .theme-light .context-meter,
+.theme-light .context-meter-label, .theme-light .params-note { color: #465570; }
+.theme-light .context-meter-track { background: #e2e8f0; border-color: #cbd5e1; }
+.theme-light .bubble-action-btn:hover { background: #e2e8f0; color: #172033; }
 
 html.theme-contrast, .theme-contrast, html.theme-contrast body { background: #000000; color: #ffffff; }
 .theme-contrast .shell, .app-layout.theme-contrast { background: #000000; color: #ffffff; }
