@@ -67,9 +67,19 @@ copied pre-owned from builder because runtime has no shell). `packages/turso/Doc
 `cgr.dev/chainguard/python:latest` pinned by digest with stdlib-only `packages/turso/api.py` (`http.server` +
 `sqlite3`, no FastAPI/pip/bash/sqlite3 CLI; `scripts/init-db.sh` removed; handles SIGTERM via `os._exit(0)` as PID 1).
 Turso migration job and `zarf.yaml` use pinned `cgr.dev/chainguard/curl:latest-dev`; unused `alpine:3.19` was removed.
-ML Python gRPC backends keep Wolfi-based `ghcr.io/defenseunicorns/leapfrogai/python:3.11(-dev)` because pinned
-cp311 ML wheels (`torch`, `onnxruntime==1.18.1`, `numpy==1.26.4`) and `python3.11` paths are ABI-bound while public
-Chainguard `python` is Python 3.15 (versioned tags are Enterprise). Remaining non-Chainguard exceptions (CUDA vLLM,
+`packages/ui/Dockerfile` also installs Wolfi `openssl-dev` in builder and copies `libssl.so.4`/`libcrypto.so.4` plus brotli
+runtime deps (`libbrotlienc.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`) into runtime for `webauthn-rs` (`=0.4.8` with `default-features = false` and
+`incompatible-rust-versions = "fallback"` in `rust/.cargo/config.toml` for Rust 1.85 MSRV).
+`packages/repeater/Dockerfile` builds the native Rust `cowabunga-repeater` binary on Chainguard Rust
+into `glibc-dynamic` with `serve_with_shutdown` graceful SIGTERM/SIGINT shutdown.
+`packages/llm-stub/Dockerfile` uses Chainguard `python:latest-dev` builder (Python 3.15.3, pip) and
+`python:latest` runtime pinned by digest, installing pinned cp315 wheels (`grpcio==1.86.1`,
+`protobuf==7.37.1`, etc.) and `legacy/cowabunga_sdk` via `--no-deps --no-build-isolation` from
+`/tmp/build/cowabunga_sdk` (context `.`, directory basename `cowabunga_sdk` matters for setuptools `where=["../"]`).
+Remaining ML Python gRPC backends keep Wolfi-based `ghcr.io/defenseunicorns/leapfrogai/python:3.11(-dev)` because pinned
+cp311 ML wheels (`torch`, `onnxruntime==1.18.1`, `numpy==1.26.4`) and `python3.11` paths are ABI-bound, `onnxruntime` has
+no `cp315` wheels, Wolfi `python-3.11` needs `GLIBC_2.44` vs `wolfi-base:latest` glibc `2.43`, and public
+Chainguard `python` tags are only `latest`/`latest-dev` (Python 3.15). Remaining non-Chainguard exceptions (CUDA vLLM,
 `kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
 
 The build host runs docker = **podman 6.1.1 shim** over a rootful
@@ -244,6 +254,10 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   - Migration V5 (`webui_sessions`): libSQL-persisted WebUI session store
     keyed by SHA-256 `token_hash` with `revoke_on_logout` flag, expiry index,
     500-session cap per user, and `users.is_admin` role helpers.
+  - Migration V6 (`platform_hardening`): `api_keys` policy columns (`scopes`,
+    `allowed_models`, `allowed_cidrs`, `workspace_id`), `workspaces` and
+    `workspace_members`, `webauthn_credentials`, `api_runs`, and
+    `api_request_metrics` tables.
   - Extra OpenAI HTTP model backends: env `COWABUNGA_HTTP_MODELS` as comma-separated
     `public_name=http://host:port/v1` or `name=base@upstream_id` entries registered
     in `ModelRegistry` and `model_backends`. `COWABUNGA_VISION_MODELS` lists
@@ -378,3 +392,68 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 - UI service returns HTTP 200 (`wget`/curl probe through a pod).
 - For model services: one real inference round-trip before declaring
   success (embed call for te*, generate for llama-cpp / vllm).
+
+## Feature Pack 6 (security, runs, routing, observability, supply chain)
+
+- Passkeys: WebUI `/login/passkey/{auth/register}/{start,finish}` in
+  `ui/src/passkey_auth.rs` backed by API `/internal/passkeys/*` (shared internal
+  secret, `webauthn_credentials` V6 table, 20/user cap, cross-user `cred_id`
+  Conflict). Registration uses `webauthn-rs` 0.4.8; discoverable login uses
+  `start_passkey_authentication(&[])` challenge options plus strict manual W3C
+  assertion verification (challenge, origin, rpIdHash, UP/UV flags, userHandle
+  UUID v5 match, clone counter check) and ES256 DER-to-raw verification via
+  `jsonwebtoken` `crypto::verify` (ring). Passkey sessions mint API keys with
+  `keyName: "webui-passkey-session"` (`revokeOnLogout: true`, revoked on
+  logout). Passkey routes return 503 unless internal secret set and 400 on
+  non-HTTPS non-loopback rpId. Use `localhost` or DNS hostnames for enrollment.
+- Scoped keys & workspaces: `AuthUser` carries `scopes`, `allowed_models`,
+  `allowed_cidrs`, `workspace_id`, `client_ip`; `auth_middleware` enforces scope
+  mapping (`required_scope`) and CIDRs (`ip_allowed`, 403 `ip_not_allowed`).
+  `scopes` empty = unrestricted legacy keys. `POST /openai/v1/keys` accepts
+  `scopes`/`allowedModels`/`allowedCidrs`/`workspaceId` with caller-subset and
+  CIDR inheritance anti-escalation; `POST|PUT /openai/v1/keys/{id}/policy`
+  updates policies live. Workspace keys set `api_keys.user_id = workspace.id`
+  (shared workspace principal) and `workspace_id` column. UI `security_ui.js`
+  serves `/security_ui.js` with `SecurityUIPure` helpers, Passkeys & teams
+  modal, and a single `window.fetch` wrapper on `POST /ui-api/keys`.
+- Runs: `RunManager` in `api/src/run_manager.rs` keyed by `(user_id, run_id)`
+  (idempotent), detached upstream producer independent of client SSE drop,
+  `api_runs` checkpoints/final rows, SSE `id:` seq frames with `run_meta` named
+  event and `[DONE]` on all terminal states, `GET /api/v1/runs/{id}/stream`
+  resume via `?after=`/`Last-Event-ID` and DB fallback replay after restart,
+  watch-channel cancel, `run_completed` fanout on `pack3.events`. Routes under
+  `/api/v1/runs*` and UI `/ui-api/runs*`. Browser `app.js` attaches `runId` and
+  `traceparent` only on non-incognito turns and reconnects up to 3 times.
+- Routing & schema: `RouterState` in `api/src/routing.rs` holds per-model
+  semaphores (`COWABUNGA_MODEL_CONCURRENCY`, default limit 32, queue timeout
+  30s -> 429 `model_queue_timeout` + `Retry-After: 2`), circuit breakers
+  (`COWABUNGA_CB_FAILURE_THRESHOLD` 3, `COWABUNGA_CB_COOLDOWN_SECS` 30, single
+  half-open probe), prefix SHA-256 checkpoint affinity across `|` multi-replica
+  URLs or `COWABUNGA_MODEL_REPLICAS`, and fallback chains
+  (`COWABUNGA_MODEL_FALLBACKS` `a=b,c;d=e` format, pre-content 429/5xx/transport
+  only, model allowlist respected). `schema_guard.rs` validates schema
+  definitions on all `json_schema` requests (400 on invalid) and enforces
+  strict non-stream validation + 1 repair retry + 422 `schema_validation_failed`
+  only when `json_schema.strict` or `schemaStrict: true` is set (never on plain
+  non-strict formats or SSE streams). UI `OpenAiCompatBackend::post` attaches
+  `CURRENT_TRACEPARENT` task-local header.
+- Observability & cost: `api/src/otel.rs` `SpanHub` buffers `RequestTelemetry`,
+  flushes every 3s to `insert_api_request_metric` and exports OTLP/HTTP JSON in
+  chunks of <=512 (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`/`OTEL_EXPORTER_OTLP_ENDPOINT`),
+  keeps deduped in-memory metrics/spans for immediate queries. Admin-only
+  `/api/v1/admin/observability?hours=24` and `/api/v1/admin/traces/{trace_id}`
+  gated on `is_admin`. Admin UI Observability & cost section in `pack3_admin.js`
+  plus `Pack3AdminPure.evalGateVerdict` UI gate check. `COWABUNGA_MODEL_PRICES`
+  `model=in:out` per 1M USD with `*` wildcard drives `estimate_cost_usd`.
+- Eval & supply chain: stdlib `scripts/run_eval_gates.py` ports exact JS
+  `scoreEvalAnswer` (JS half-up rounding; verified vs Node in unittest),
+  supports `--from-kv`, `--offline-fixture`, `--baseline` pass-to-fail
+  regression gate (exit 0 pass, 1 gate fail, 2 config/IO error) and Makefile
+  `test-eval-gates`/`eval-gates` targets. Workflows `eval-gates.yml` (offline PR
+  gate + fail-closed regression self-test + manual live `--from-kv`) and
+  `supply-chain.yml` (SBOM artifacts on PR, build+push+cosign keyless OIDC
+  sign+SBOM attest+verify on main/dispatch to `cowabunga-api`, `cowabunga-ui`,
+  `api-migrations` GHCR repos). `Makefile` `docker-llm-stub` builds from root
+  context `.` without `sdk-wheel-registry` prereq. CI `rust-ui-checks.yml`
+  installs `libssl-dev` and runs `--locked` clippy/tests including
+  `cowabunga-db`. `.github/scripts` / pre-commit hooks must pass on all files.

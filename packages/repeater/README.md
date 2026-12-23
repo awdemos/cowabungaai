@@ -1,49 +1,77 @@
 # CowabungaAI Repeater Backend
 
-A CowabungaAI API-compatible repeater backend that simply parrots the input it is provided back to the user. This is primarily used for quick-testing the API.
+A CowabungaAI gRPC echo backend that returns the prompt back to the
+caller. It verifies that the API can load backend configuration and
+round-trip unary and streaming requests.
 
-The repeater backend is used to verify that the API is able to both load configs for and send inputs to a very simple backend. The repeater backend fulfills this role by returning the input it recieves as output.
+## Container image (Rust binary on Chainguard)
+
+`Dockerfile` now packages the native Rust `cowabunga-repeater` binary
+(`rust/crates/repeater`) on Chainguard images, replacing the legacy Python
+`leapfrogai/python` runtime packaging for the container image. The
+Python `main.py` in this directory is kept for local Python SDK
+development only.
+
+- Builder: `cgr.dev/chainguard/rust:latest-dev` pinned at
+  `sha256:7452caa52b29b5594d20481ec9808b36bc2e7fc7c97b60e6d90dbead8811db73`
+  (compiles `cargo build --release --locked -p cowabunga-repeater --bin cowabunga-repeater`).
+- Runtime: `cgr.dev/chainguard/glibc-dynamic:latest` pinned at
+  `sha256:8d154854285799e1f29d173513103a977f92d5445dd67477cda6d81c63f6042d`.
+
+Runtime properties:
+
+- Entrypoint: `["/usr/local/bin/cowabunga-repeater"]` (no shell or curl in
+  runtime, so no shell `HEALTHCHECK`).
+- Shutdown: graceful SIGTERM/SIGINT shutdown via `serve_with_shutdown`,
+  so containers stop cleanly on `podman stop` / `docker stop`.
+- User: `65532:65532`.
+- Port: `50051` (`REPEATER_BIND` defaults to `0.0.0.0:50051`, override with
+  `REPEATER_BIND` env).
+- Services: `chat.ChatCompletionService` (`ChatComplete`),
+  `chat.ChatCompletionStreamService` (`ChatCompleteStream`),
+  `counting.TokenCountService` (`CountTokens`), and `name.NameService`
+  (`Name`, returns `repeater`).
+- `Cargo.lock` is shipped at `/usr/local/share/cowabunga/Cargo.lock` for
+  SBOM scanners.
+
+Build from the repository root:
+
+```bash
+docker build --platform linux/amd64 \
+  -t ghcr.io/defenseunicorns/cowabungaai/repeater:dev \
+  -f packages/repeater/Dockerfile .
+```
 
 ## Usage
 
-### Pre-Requisites
-
-See the CowabungaAI documentation website for [system requirements](https://docs.leapfrog.ai/docs/local-deploy-guide/requirements/) and [dependencies](https://docs.leapfrog.ai/docs/local-deploy-guide/dependencies/).
-
-#### Dependent Components
-
-- Have the CowabungaAI API deployed, running, and accessible in order to provide a fully RESTful application
-
 ### Deployment
 
-To build and deploy the repeater backend Zarf package into an existing [UDS Kubernetes cluster](../k3d-gpu/README.md):
-
-> [!IMPORTANT]
-> Execute the following Make targets from the root of the CowabungaAI repository
+Build and deploy the Zarf package from the repository root:
 
 ```bash
 make build-repeater LOCAL_VERSION=dev
 uds zarf package deploy packages/repeater/zarf-package-repeater-*-dev.tar.zst --confirm
 ```
 
-### Local Development
+### Local development
 
-To run the repeater backend locally:
-
-> [!IMPORTANT]
-> Execute the following commands from this sub-directory
+Rust binary (recommended, matches the image):
 
 ```bash
-# Install dependencies and start the model backend
+cd rust
+cargo run -p cowabunga-repeater
+```
+
+Python SDK local dev (legacy script):
+
+```bash
+cd packages/repeater
 make dev
 ```
 
-Now the basic API tests can be run in full with the following commands.
-
-> [!IMPORTANT]
-> Execute the following commands from from the root of the CowabungaAI repository
+To run legacy Python integration tests that require a repeater model:
 
 ```bash
-export LFAI_RUN_REPEATER_TESTS=true    # this is needed to run the tests that require the repeater model, otherwise they get skipped
+export LFAI_RUN_REPEATER_TESTS=true
 pytest tests/pytest/test_api_auth.py
 ```

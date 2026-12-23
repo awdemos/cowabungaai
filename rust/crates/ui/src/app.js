@@ -2162,6 +2162,7 @@ function sanitizeStoredMessage(m) {
   if (m.errorMessage) clean.errorMessage = String(m.errorMessage).slice(0, 600);
   if (m.notice) clean.notice = String(m.notice).slice(0, 600);
   if (typeof m.model === 'string') clean.model = m.model.slice(0, 200);
+  if (typeof m.runId === 'string' && /^[A-Za-z0-9_-]{6,80}$/.test(m.runId)) clean.runId = m.runId;
   if (m.usage && typeof m.usage === 'object') clean.usage = m.usage;
   if (m.retryable === true) clean.retryable = true;
   if (Number.isInteger(m.omittedTurns) && m.omittedTurns > 0) clean.omittedTurns = m.omittedTurns;
@@ -2356,6 +2357,10 @@ function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAG
   if (webSearchOpts) clean.webSearchOpts = webSearchOpts;
   if (typeof t.codeInterpreterEnabled === 'boolean') clean.codeInterpreterEnabled = t.codeInterpreterEnabled;
   if (typeof t.queueBehavior === 'string' && t.queueBehavior) clean.queueBehavior = t.queueBehavior.slice(0, 40);
+  if (typeof t.activeRunId === 'string' && /^[A-Za-z0-9_-]{6,80}$/.test(t.activeRunId)) {
+    clean.activeRunId = t.activeRunId;
+    if (Number.isInteger(t.runLastSeq) && t.runLastSeq >= 0) clean.runLastSeq = t.runLastSeq;
+  }
   return clean;
 }
 
@@ -2505,6 +2510,150 @@ function computeTokPerSecRounded(completionTokens, textLen, durationMs) {
   return Math.round((tokens / secs) * 10) / 10;
 }
 
+
+function parseSseBlock(block) {
+  const raw = String(block ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let id = null;
+  let event = null;
+  const dataLines = [];
+  for (const line of raw.split('\n')) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('id:')) {
+      const v = line.slice(3).replace(/^ /, '');
+      if (!v.includes('\u0000')) id = v;
+    } else if (line.startsWith('event:')) {
+      event = line.slice(6).replace(/^ /, '');
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { id, event, data: dataLines.join('\n') };
+}
+
+function extractSseFrames(bufferStr) {
+  const raw = String(bufferStr ?? '');
+  const trailingCr = raw.endsWith('\r');
+  const body = trailingCr ? raw.slice(0, -1) : raw;
+  const norm = body.replace(/\r\n/g, '\n');
+  const restParts = [];
+  let rest = norm;
+  let idx = rest.indexOf('\n\n');
+  while (idx !== -1) {
+    restParts.push(rest.slice(0, idx));
+    rest = rest.slice(idx + 2);
+    idx = rest.indexOf('\n\n');
+  }
+  const frames = [];
+  for (const b of restParts) {
+    const parsed = parseSseBlock(b);
+    if (parsed) frames.push(parsed);
+  }
+  return { frames, rest: rest + (trailingCr ? '\r' : '') };
+}
+
+function consumeRunSseChunk(stateObj, textChunk) {
+  const target = stateObj && typeof stateObj === 'object' ? stateObj : { buffer: '' };
+  target.buffer = String(target.buffer || '') + String(textChunk ?? '');
+  const { frames, rest } = extractSseFrames(target.buffer);
+  target.buffer = rest;
+  return frames;
+}
+
+function nextRunReconnectDelay(attempt) {
+  const n = Math.max(0, Math.floor(Number(attempt) || 0));
+  return Math.min(4000, 500 * (2 ** Math.min(n, 3)));
+}
+
+function randomHexBytes(byteCount) {
+  const bytes = new Uint8Array(byteCount);
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === 'function') {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+function makeTraceparent() {
+  let traceId = randomHexBytes(16);
+  let spanId = randomHexBytes(8);
+  if (/^0+$/.test(traceId)) traceId = '1' + traceId.slice(1);
+  if (/^0+$/.test(spanId)) spanId = '1' + spanId.slice(1);
+  return `00-${traceId}-${spanId}-01`;
+}
+
+function makeServerRunId() {
+  return `run-${randomHexBytes(12)}`;
+}
+
+function isValidServerRunId(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9_-]{6,80}$/.test(s);
+}
+
+function buildRunResumeUrl(runId, after) {
+  const seq = Math.max(0, Math.floor(Number(after) || 0));
+  return `/ui-api/runs/${encodeURIComponent(String(runId || ''))}/stream?after=${seq}`;
+}
+
+async function consumeRunSseReader(reader, state, { onFrame, onUpdate, maxEventChars = 1_048_576 } = {}) {
+  const decoder = new TextDecoder('utf-8');
+  const feedState = { buffer: '' };
+
+  const applyFrames = (frames) => {
+    let applied = 0;
+    for (const frame of frames) {
+      if (state.sawDone || state.error) break;
+      const keep = onFrame ? onFrame(frame) : true;
+      if (keep === false) continue;
+      applyStreamPayload(state, frame.data);
+      applied += 1;
+    }
+    if (applied > 0) onUpdate?.(state);
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      const tail = decoder.decode();
+      if (tail) applyFrames(consumeRunSseChunk(feedState, tail));
+      if (feedState.buffer.trim()) {
+        applyFrames(consumeRunSseChunk(feedState, '\n\n'));
+      }
+      break;
+    }
+    if (value && value.byteLength !== 0) {
+      applyFrames(consumeRunSseChunk(feedState, decoder.decode(value, { stream: true })));
+    }
+    if (feedState.buffer.length > maxEventChars * 2) {
+      state.error = state.error || 'Stream event exceeded size limit';
+      try { await reader.cancel?.(); } catch { /* ignore */ }
+      break;
+    }
+    if (state.error || state.sawDone) {
+      try { await reader.cancel?.(); } catch { /* ignore */ }
+      break;
+    }
+  }
+  return state;
+}
+
+const Pack6RunsPure = {
+  parseSseBlock,
+  extractSseFrames,
+  consumeRunSseChunk,
+  nextRunReconnectDelay,
+  makeTraceparent,
+  makeServerRunId,
+  isValidServerRunId,
+  buildRunResumeUrl,
+  consumeRunSseReader,
+};
+try { globalThis.Pack6RunsPure = Pack6RunsPure; } catch { /* ignore */ }
+
 export class ChatRunController {
   constructor({
     fetchImpl,
@@ -2602,8 +2751,21 @@ export class ChatRunController {
       this.emit('persist', { thread: run.thread, immediate: true });
       this.notifyTurnComplete(run, run.settledOutcome);
     }
+    if (run) this.cancelServerRun(run);
     if (run) run.controller.abort();
     this.emit('busy-change', { busy: false, viewCurrent: true });
+  }
+
+  cancelServerRun(run) {
+    if (!run || !run.serverRunConfirmed || !isValidServerRunId(run.serverRunId)) return;
+    try {
+      const p = this.fetchImpl(`/ui-api/runs/${encodeURIComponent(run.serverRunId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* best effort server cancel */ }
   }
 
   stopActive() {
@@ -2634,6 +2796,7 @@ export class ChatRunController {
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
       this.notifyTurnComplete(run, outcome);
     }
+    this.cancelServerRun(run);
     run.controller.abort();
     return true;
   }
@@ -2643,6 +2806,7 @@ export class ChatRunController {
     if (!prompt || !thread) return { started: false, reason: 'empty' };
     if (this.activeRun) return { started: false, reason: 'busy' };
     if (!Array.isArray(thread.messages)) thread.messages = [];
+    const useResumableRuns = thread.incognito !== true && fetchUrl === '/ui-api/chat' && params.resumableRuns !== false;
 
     const contextWindow = Number(params.contextWindow) || this.contextWindow || DEFAULT_CONTEXT_WINDOW;
     const systemPrompt = params.systemPrompt ?? thread.systemPrompt ?? '';
@@ -2777,6 +2941,9 @@ export class ChatRunController {
       ragCitations: [],
       extraSources: Array.isArray(params.sources) ? params.sources.slice(0, 16) : null,
       startedAt: Date.now(),
+      serverRunId: null,
+      serverRunConfirmed: false,
+      lastSeq: 0,
       ttftMs: null,
       lastProgressAt: 0,
       turnCompleteFired: false,
@@ -2802,6 +2969,50 @@ export class ChatRunController {
     this.emit('busy-change', { busy: true, viewCurrent: true });
     this.emit('status-announce', { text: 'Generating response', viewCurrent: true });
     this.emit('persist', { thread });
+
+    const runFrameHandler = (frame) => {
+      if (frame.id !== null && /^\d+$/.test(frame.id)) {
+        run.serverRunConfirmed = true;
+        run.lastSeq = Math.max(run.lastSeq, Number(frame.id));
+        thread.runLastSeq = run.lastSeq;
+      }
+      if (frame.event === 'run_meta') {
+        run.serverRunConfirmed = true;
+        try {
+          const meta = JSON.parse(frame.data);
+          if (meta && typeof meta.runId === 'string' && isValidServerRunId(meta.runId)) {
+            run.serverRunId = meta.runId;
+          }
+        } catch { /* ignore malformed meta */ }
+        if (run.serverRunId) thread.activeRunId = run.serverRunId;
+        return false;
+      }
+      return true;
+    };
+    const runUpdateHandler = (s) => {
+      if (!viewCurrent()) return;
+      const nowMs = Date.now();
+      if (run.ttftMs === null && (s.content.length > 0 || s.reasoning.length > 0)) {
+        run.ttftMs = Math.max(0, nowMs - run.startedAt);
+      }
+      this.emit('update', { runId, threadId: thread.id, state: s, model: run.model, run, viewCurrent: true });
+      if (nowMs - (run.lastProgressAt || 0) >= 150) {
+        run.lastProgressAt = nowMs;
+        const p3 = getPack3Hooks();
+        if (typeof p3?.onStreamProgress === 'function') {
+          try {
+            p3.onStreamProgress({
+              threadId: thread.id,
+              text: s.content,
+              reasoning: s.reasoning,
+              startedAt: run.startedAt,
+              model,
+              ttftMs: run.ttftMs ?? 0,
+            });
+          } catch { /* progress hooks never break runs */ }
+        }
+      }
+    };
 
     const workingMessages = payload.messages.map((m) => ({ ...m }));
     const contextMessages = [];
@@ -2901,6 +3112,43 @@ export class ChatRunController {
         workingMessages.splice(insertAt, 0, ...contextMessages);
       }
 
+      const attemptRunReconnects = async () => {
+        if (!run.serverRunConfirmed || !run.serverRunId || run.stopRequested || controller.signal.aborted || run.state.sawDone) return false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (run.stopRequested || controller.signal.aborted || !viewCurrent()) return false;
+          this.emit('status-announce', { text: 'Reconnecting to run...', viewCurrent: viewCurrent() });
+          const delay = nextRunReconnectDelay(attempt);
+          await new Promise((resolve) => { setTimeout(resolve, delay); });
+          let rr;
+          try {
+            rr = await this.fetchImpl(buildRunResumeUrl(run.serverRunId, run.lastSeq), {
+              method: 'GET',
+              headers: { Accept: 'text/event-stream' },
+              signal: controller.signal,
+            });
+          } catch {
+            if (controller.signal.aborted || run.stopRequested) return false;
+            continue;
+          }
+          if (rr?.status === 404) return false;
+          if (!rr?.ok || !rr.body) continue;
+          const resumeReader = rr.body.getReader();
+          try {
+            await consumeRunSseReader(resumeReader, run.state, { onFrame: runFrameHandler, onUpdate: runUpdateHandler });
+          } catch (resumeErr) {
+            try { await resumeReader.cancel?.(); } catch { /* ignore */ }
+            if (run.stopRequested || resumeErr?.name === 'AbortError') return false;
+            continue;
+          }
+          if (run.state.error) return false;
+          if (run.state.sawDone || run.state.sawFinishReason) {
+            this.emit('status-announce', { text: 'Reconnected to run', viewCurrent: viewCurrent() });
+            return true;
+          }
+        }
+        return false;
+      };
+
       let roundIndex = 0;
       let toolRoundsExecuted = 0;
       const fallbackChain = (() => {
@@ -2969,12 +3217,21 @@ export class ChatRunController {
         run.state.error = null;
         run.state.toolCalls = [];
 
+        const roundServerRunId = useResumableRuns ? makeServerRunId() : null;
+        const fetchBody = roundServerRunId ? { ...roundPayload, runId: roundServerRunId } : roundPayload;
+        if (roundServerRunId) {
+          run.serverRunId = roundServerRunId;
+          run.serverRunConfirmed = false;
+          run.lastSeq = 0;
+          thread.activeRunId = roundServerRunId;
+          thread.runLastSeq = 0;
+        }
         let r;
         try {
           r = await this.fetchImpl(fetchUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(roundPayload),
+            headers: { 'Content-Type': 'application/json', traceparent: makeTraceparent() },
+            body: JSON.stringify(fetchBody),
             signal: controller.signal,
           });
         } catch (fetchErr) {
@@ -3015,50 +3272,35 @@ export class ChatRunController {
           }
         } else {
           run.headersReceived = true;
+          if (!run.serverRunConfirmed && r.headers?.get?.('x-run-id')) run.serverRunConfirmed = true;
           const reader = r.body.getReader();
           try {
-            await consumeSseReader(reader, run.state, (s) => {
-              if (!viewCurrent()) return;
-              const nowMs = Date.now();
-              if (run.ttftMs === null && (s.content.length > 0 || s.reasoning.length > 0)) {
-                run.ttftMs = Math.max(0, nowMs - run.startedAt);
-              }
-              this.emit('update', { runId, threadId: thread.id, state: s, model: run.model, run, viewCurrent: true });
-              if (nowMs - (run.lastProgressAt || 0) >= 150) {
-                run.lastProgressAt = nowMs;
-                const p3 = getPack3Hooks();
-                if (typeof p3?.onStreamProgress === 'function') {
-                  try {
-                    p3.onStreamProgress({
-                      threadId: thread.id,
-                      text: s.content,
-                      reasoning: s.reasoning,
-                      startedAt: run.startedAt,
-                      model,
-                      ttftMs: run.ttftMs ?? 0,
-                    });
-                  } catch { /* progress hooks never break runs */ }
-                }
-              }
-            });
+            await consumeRunSseReader(reader, run.state, { onFrame: runFrameHandler, onUpdate: runUpdateHandler });
           } catch (streamErr) {
+            try { await reader.cancel?.(); } catch { /* ignore */ }
             if (!viewCurrent()) {
               outcome = null;
             } else if (run.stopRequested || streamErr?.name === 'AbortError') {
               outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
             } else {
-              if (producedNothing() && tryNextFallback()) {
-                continue;
+              const resumed = !run.state.sawDone && await attemptRunReconnects();
+              if (!resumed) {
+                if (producedNothing() && tryNextFallback()) {
+                  continue;
+                }
+                const reason = run.state.content || run.state.reasoning
+                  ? (run.state.error || 'Connection interrupted during streaming')
+                  : `Network error: ${streamErr?.name === 'TypeError' ? 'could not reach server' : 'stream read failed'}`;
+                outcome = classifyStreamEnd({ ...run.state, error: run.state.error || reason }, { stoppedByUser: false });
               }
-              const reason = run.state.content || run.state.reasoning
-                ? (run.state.error || 'Connection interrupted during streaming')
-                : `Network error: ${streamErr?.name === 'TypeError' ? 'could not reach server' : 'stream read failed'}`;
-              outcome = classifyStreamEnd({ ...run.state, error: run.state.error || reason }, { stoppedByUser: false });
             }
           }
           if (outcome !== null || !viewCurrent()) break;
 
-          const hardStreamError = Boolean(run.state.error) || (!run.state.sawDone && !run.state.sawFinishReason);
+          let hardStreamError = Boolean(run.state.error) || (!run.state.sawDone && !run.state.sawFinishReason);
+          if (hardStreamError && !run.state.error && run.serverRunConfirmed && !run.stopRequested && !controller.signal.aborted) {
+            if (await attemptRunReconnects()) hardStreamError = false;
+          }
           if (hardStreamError && producedNothing() && tryNextFallback()) {
             continue;
           }
@@ -3182,6 +3424,13 @@ export class ChatRunController {
         promptToRestore: outcome.restorePrompt ? prompt : null,
         viewCurrent: true,
       });
+      if (outcome.kind === 'complete' || outcome.kind === 'stopped' || outcome.kind === 'unauthorized') {
+        thread.activeRunId = null;
+        thread.runLastSeq = 0;
+      } else if (run.serverRunId) {
+        thread.activeRunId = run.serverRunId;
+        thread.runLastSeq = run.lastSeq || 0;
+      }
       this.emit('persist', { thread, immediate: outcome.kind === 'unauthorized' });
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
       this.notifyTurnComplete(run, outcome);
@@ -3229,6 +3478,7 @@ export class ChatRunController {
         model: run.model,
       };
       if (state.usage) assistantMsg.usage = state.usage;
+      if (isValidServerRunId(run.serverRunId)) assistantMsg.runId = run.serverRunId;
       if (Array.isArray(run.toolLog) && run.toolLog.length) assistantMsg.toolLog = run.toolLog.slice(0, 20);
       if (Array.isArray(run.toolCallIds) && run.toolCallIds.length) assistantMsg.toolCallIds = run.toolCallIds.slice(0, 20);
       if (Array.isArray(run.ragCitations) && run.ragCitations.length) assistantMsg.ragCitations = run.ragCitations.slice(0, 10);
@@ -6636,6 +6886,268 @@ export function initBrowserApp(doc = document, win = window) {
       return true;
     },
   };
+
+
+  const appliedRunsStorageKey = 'cowabunga:applied-run-ids:v1';
+  const readAppliedRuns = () => {
+    try {
+      const raw = (win.localStorage || storage)?.getItem?.(appliedRunsStorageKey);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch { return {}; }
+  };
+  const markAppliedRun = (runId) => {
+    try {
+      const map = readAppliedRuns();
+      map[runId] = Date.now();
+      const entries = Object.entries(map).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 200);
+      (win.localStorage || storage)?.setItem?.(appliedRunsStorageKey, JSON.stringify(Object.fromEntries(entries)));
+    } catch { /* ignore storage errors */ }
+  };
+  const hasAppliedRun = (runId) => Object.prototype.hasOwnProperty.call(readAppliedRuns(), runId);
+
+  const runDetailContent = (data) => {
+    const runObj = (data && typeof data === 'object' && data.run && typeof data.run === 'object') ? data.run : data;
+    const resp = runObj?.response || data?.response;
+    const content = resp?.choices?.[0]?.message?.content;
+    return {
+      runObj: runObj || {},
+      content: typeof content === 'string' ? content : '',
+      usage: resp?.usage && typeof resp.usage === 'object' ? resp.usage : null,
+    };
+  };
+
+  const applyCompletedRunDetail = (runId, data, { toastOnApply = true } = {}) => {
+    if (!isValidServerRunId(runId)) return false;
+    if (hasAppliedRun(runId)) return false;
+    const { runObj, content, usage } = runDetailContent(data);
+    if (!content) return false;
+    let thread = threads.find((t) => t && t.activeRunId === runId) || null;
+    if (!thread && typeof runObj.threadId === 'string' && runObj.threadId) {
+      thread = threads.find((t) => t && t.id === runObj.threadId) || null;
+    }
+    if (!thread) return false;
+    if (runController.isBusy() && runController.activeRun?.serverRunId === runId) return false;
+    if (Array.isArray(thread.messages) && thread.messages.some((m) => m && m.runId === runId)) {
+      thread.activeRunId = null;
+      markAppliedRun(runId);
+      return false;
+    }
+    if (!Array.isArray(thread.messages)) thread.messages = [];
+    const lastMsg = thread.messages[thread.messages.length - 1];
+    if (thread.activeRunId !== runId && lastMsg && lastMsg.role !== 'user') return false;
+
+    const modelName = typeof runObj.model === 'string' && runObj.model ? runObj.model : thread.model;
+    const assistantMsg = {
+      role: 'assistant',
+      content,
+      status: runObj.status === 'cancelled' ? 'stopped' : 'complete',
+      model: modelName,
+      runId,
+    };
+    if (usage) assistantMsg.usage = usage;
+    thread.messages.push(assistantMsg);
+    thread.activeRunId = null;
+    thread.runLastSeq = 0;
+    thread.updatedAt = Date.now();
+    syncActiveBranchSnapshot(thread);
+    markAppliedRun(runId);
+    persistNow();
+    try { renderSidebar(); } catch { /* ignore */ }
+    if (thread.id === activeThreadId) {
+      try { renderActiveThread(); } catch { /* ignore */ }
+    }
+    if (toastOnApply) {
+      try { showToastMessage('Background run finished', 'success'); } catch { /* ignore */ }
+    }
+    return true;
+  };
+
+  const handlePack6FanoutEvent = (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    const data = msg.data && typeof msg.data === 'object' ? msg.data : {};
+    if (msg.type === 'run_completed' && typeof data.runId === 'string') {
+      refreshRunsIndicator().catch(() => {});
+      const rid = data.runId;
+      win.fetch(`/ui-api/runs/${encodeURIComponent(rid)}`, { method: 'GET', cache: 'no-store' })
+        .then((r) => (r?.ok ? r.json() : null))
+        .then((detail) => {
+          if (detail) applyCompletedRunDetail(rid, detail, { toastOnApply: true });
+        })
+        .catch(() => {});
+    } else if (msg.type === 'run_started') {
+      refreshRunsIndicator().catch(() => {});
+    }
+  };
+
+  let runsIndicatorEl = null;
+  let runsPanelEl = null;
+  let runsPanelOpen = false;
+  let knownActiveRuns = 0;
+
+  const renderRunsPanelItems = (items) => {
+    if (!runsPanelEl) return;
+    while (runsPanelEl.firstChild) runsPanelEl.removeChild(runsPanelEl.firstChild);
+    const headerEl = doc.createElement('div');
+    headerEl.className = 'runs-panel-header';
+    headerEl.textContent = 'Runs';
+    runsPanelEl.appendChild(headerEl);
+    const list = doc.createElement('ul');
+    list.className = 'runs-panel-list';
+    if (!items.length) {
+      const empty = doc.createElement('div');
+      empty.className = 'runs-panel-empty';
+      empty.textContent = 'No runs yet';
+      list.appendChild(empty);
+    }
+    for (const item of items.slice(0, 20)) {
+      const li = doc.createElement('li');
+      li.className = 'runs-panel-item';
+      const row = doc.createElement('div');
+      row.className = 'runs-panel-item-row';
+      const modelSpan = doc.createElement('span');
+      modelSpan.className = 'runs-panel-model';
+      modelSpan.textContent = String(item.model || item.runId || 'model');
+      const statusSpan = doc.createElement('span');
+      statusSpan.className = 'runs-panel-status';
+      statusSpan.textContent = String(item.status || '');
+      row.appendChild(modelSpan);
+      row.appendChild(statusSpan);
+      li.appendChild(row);
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'runs-panel-open';
+      btn.textContent = 'Open';
+      btn.addEventListener('click', () => {
+        const target = threads.find((t) => t.activeRunId === item.runId || (item.threadId && t.id === item.threadId));
+        if (target) switchThread(target.id);
+        runsPanelOpen = false;
+        runsPanelEl.classList.add('hidden');
+      });
+      li.appendChild(btn);
+      list.appendChild(li);
+    }
+    runsPanelEl.appendChild(list);
+  };
+
+  async function refreshRunsIndicator() {
+    if (!runsIndicatorEl) return [];
+    let items = [];
+    try {
+      const r = await win.fetch('/ui-api/runs', { method: 'GET', cache: 'no-store' });
+      if (!r?.ok) return items;
+      const data = await r.json().catch(() => null);
+      items = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.runs) ? data.runs : []);
+    } catch {
+      return items;
+    }
+    const running = items.filter((it) => it && it.status === 'running');
+    knownActiveRuns = running.length;
+    if (knownActiveRuns > 0) {
+      runsIndicatorEl.hidden = false;
+      runsIndicatorEl.classList.remove('hidden');
+      runsIndicatorEl.style.display = 'inline-flex';
+      const label = `${knownActiveRuns} run${knownActiveRuns === 1 ? '' : 's'} active`;
+      runsIndicatorEl.textContent = label;
+      runsIndicatorEl.setAttribute('aria-label', label);
+    } else {
+      runsIndicatorEl.hidden = true;
+      runsIndicatorEl.classList.add('hidden');
+      runsIndicatorEl.style.display = 'none';
+      runsIndicatorEl.textContent = '';
+    }
+    if (runsPanelOpen) renderRunsPanelItems(items);
+    return items;
+  }
+
+  try {
+    const topbarControls = doc.querySelector?.('.topbar .controls') || doc.querySelector?.('.topbar');
+    if (topbarControls && typeof doc.createElement === 'function') {
+      runsIndicatorEl = doc.createElement('button');
+      runsIndicatorEl.type = 'button';
+      runsIndicatorEl.id = 'runs-indicator';
+      runsIndicatorEl.className = 'hidden';
+      runsIndicatorEl.hidden = true;
+      runsIndicatorEl.style.display = 'none';
+      runsIndicatorEl.setAttribute('aria-label', 'Active runs');
+      topbarControls.insertBefore ? topbarControls.insertBefore(runsIndicatorEl, topbarControls.firstChild || null) : topbarControls.appendChild(runsIndicatorEl);
+
+      runsPanelEl = doc.createElement('div');
+      runsPanelEl.id = 'runs-panel';
+      runsPanelEl.className = 'runs-panel hidden';
+      doc.body?.appendChild?.(runsPanelEl) || topbarControls.appendChild(runsPanelEl);
+
+      runsIndicatorEl.addEventListener('click', () => {
+        runsPanelOpen = !runsPanelOpen;
+        if (runsPanelOpen) {
+          runsPanelEl.classList.remove('hidden');
+          refreshRunsIndicator().catch(() => {});
+        } else {
+          runsPanelEl.classList.add('hidden');
+        }
+      });
+      refreshRunsIndicator().catch(() => {});
+      const interval = setInterval(() => {
+        if (knownActiveRuns > 0) refreshRunsIndicator().catch(() => {});
+      }, 10000);
+      interval?.unref?.();
+
+      if (typeof win.EventSource === 'function') {
+        try {
+          const es = new win.EventSource('/ui-api/events');
+          es.onmessage = (ev) => {
+            try { handlePack6FanoutEvent(JSON.parse(ev.data)); } catch { /* ignore bad frame */ }
+          };
+          es.onerror = () => {};
+        } catch { /* events source optional */ }
+      }
+    }
+  } catch { /* runs indicator must never break app init */ }
+
+  try {
+    const candidates = threads
+      .filter((t) => t && t.incognito !== true && isValidServerRunId(t.activeRunId))
+      .slice(0, 5);
+    for (const thread of candidates) {
+      const rid = thread.activeRunId;
+      win.fetch(`/ui-api/runs/${encodeURIComponent(rid)}`, { method: 'GET', cache: 'no-store' })
+        .then(async (r) => (r?.ok ? r.json() : null))
+        .then((detail) => {
+          if (!detail) return;
+          const { runObj } = runDetailContent(detail);
+          if (runObj.status === 'completed') {
+            applyCompletedRunDetail(rid, detail, { toastOnApply: false });
+            return;
+          }
+          if (runObj.status !== 'running' || thread.id !== activeThreadId || runController.isBusy()) return;
+          if (runController.isBusy()) return;
+          const streamState = createStreamState();
+          win.fetch(buildRunResumeUrl(rid, 0), {
+            method: 'GET',
+            headers: { Accept: 'text/event-stream' },
+          }).then(async (resp) => {
+            if (!resp?.ok || !resp.body) return;
+            await consumeRunSseReader(resp.body.getReader(), streamState, {});
+            if (streamState.content) {
+              const msg = { role: 'assistant', content: streamState.content, status: 'complete', model: runObj.model || thread.model, runId: rid };
+              thread.messages.push(msg);
+              syncActiveBranchSnapshot(thread);
+              markAppliedRun(rid);
+            }
+            thread.activeRunId = null;
+            persistNow();
+            if (thread.id === activeThreadId) renderActiveThread();
+            renderSidebar();
+          }).catch(() => {});
+        })
+        .catch(() => {});
+    }
+  } catch { /* reattach best effort */ }
+
+  coreApi.pack6RunsPure = Pack6RunsPure;
+  coreApi.refreshRunsIndicator = () => refreshRunsIndicator();
+  coreApi.handlePack6RunEvent = (msg) => handlePack6FanoutEvent(msg);
+  coreApi.applyCompletedRunDetail = (runId, detail) => applyCompletedRunDetail(runId, detail, { toastOnApply: true });
 
   applyPreferences(currentPrefs, true);
   setBusyUI(false);

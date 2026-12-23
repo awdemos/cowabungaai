@@ -220,9 +220,7 @@ impl OidcConfig {
             }
             return None;
         }
-        let Some(issuer_trimmed) = issuer_raw else {
-            return None;
-        };
+        let issuer_trimmed = issuer_raw?;
         if !valid_oidc_issuer(&issuer_trimmed) {
             tracing::warn!("OIDC_ISSUER_URL is not a valid OIDC issuer URL; OIDC login disabled");
             return None;
@@ -389,7 +387,7 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_forwarded_https(headers: &HeaderMap) -> bool {
+pub(crate) fn is_forwarded_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -723,6 +721,93 @@ pub fn init_tracing() {
         .try_init();
 }
 
+pub(crate) fn valid_traceparent_value(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.trim().split('-').collect();
+    if parts.len() != 4 || parts[0].len() != 2 || !parts[0].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let hex_ok = |s: &str, n: usize| {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.bytes().all(|b| b == b'0')
+    };
+    hex_ok(parts[1], 32)
+        && hex_ok(parts[2], 16)
+        && parts[3].len() == 2
+        && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn ensure_traceparent_header(headers: &HeaderMap) -> String {
+    if let Some(h) = headers.get("traceparent").and_then(|v| v.to_str().ok()) {
+        if valid_traceparent_value(h) {
+            return h.trim().to_ascii_lowercase();
+        }
+    }
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let span_id = &uuid::Uuid::new_v4().simple().to_string()[..16];
+    format!("00-{trace_id}-{span_id}-01")
+}
+
+#[allow(dead_code)]
+pub(crate) async fn create_session_cookie_response(
+    cfg: &AppCfg,
+    api_key: String,
+    user_id: &str,
+    api_key_id: &str,
+    revoke_on_logout: bool,
+    is_https: bool,
+) -> Response {
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let token_hash = sha256_hex(token.as_bytes());
+    let now_ms = chrono_now_ms();
+    let expires_at_ms = now_ms + (SESSION_TTL_SECS as i64) * 1000;
+    let session = Session {
+        api_key: api_key.clone(),
+        expires_at: tokio::time::Instant::now() + Duration::from_secs(SESSION_TTL_SECS),
+    };
+    {
+        let mut map = lock_map(&cfg.sessions);
+        insert_session_bounded(&mut map, token.clone(), session, cfg.max_sessions);
+    }
+    if cfg.internal_session_secret.is_some() {
+        let _ = internal_session_call(
+            cfg,
+            "/internal/sessions/put",
+            serde_json::json!({
+                "tokenHash": token_hash,
+                "userId": user_id,
+                "apiKey": api_key,
+                "apiKeyId": api_key_id,
+                "revokeOnLogout": revoke_on_logout,
+                "expiresAt": expires_at_ms,
+                "createdAt": now_ms,
+            }),
+        )
+        .await;
+    }
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}"
+    );
+    if is_https {
+        cookie.push_str("; Secure");
+    }
+    let mut resp = json_response(StatusCode::OK, serde_json::json!({"ok": true}));
+    if let Ok(val) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+#[allow(dead_code)]
+fn chrono_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 pub fn build_router(cfg: Arc<AppCfg>) -> Router {
     let api = Router::new()
         .route("/ui-api/models", get(models_proxy))
@@ -783,6 +868,50 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         .route("/ui-api/admin/overview", get(admin_overview_proxy))
         .route("/ui-api/admin/quotas", post(admin_quotas_proxy))
         .route(
+            "/ui-api/workspaces",
+            get(crate::security_proxies::workspaces_list_proxy)
+                .post(crate::security_proxies::workspaces_create_proxy),
+        )
+        .route(
+            "/ui-api/workspaces/{id}",
+            get(crate::security_proxies::workspace_get_proxy)
+                .delete(crate::security_proxies::workspace_delete_proxy),
+        )
+        .route(
+            "/ui-api/workspaces/{id}/members",
+            post(crate::security_proxies::workspace_add_member_proxy),
+        )
+        .route(
+            "/ui-api/workspaces/{id}/members/{user_id}",
+            axum::routing::delete(crate::security_proxies::workspace_remove_member_proxy),
+        )
+        .route("/ui-api/passkeys", get(crate::passkey_auth::list_passkeys))
+        .route(
+            "/ui-api/passkeys/{cred_id}",
+            axum::routing::delete(crate::passkey_auth::delete_passkey),
+        )
+        .route("/ui-api/runs", get(crate::run_proxies::list_runs_proxy))
+        .route(
+            "/ui-api/runs/{run_id}",
+            get(crate::run_proxies::get_run_proxy),
+        )
+        .route(
+            "/ui-api/runs/{run_id}/stream",
+            get(crate::run_proxies::stream_run_proxy),
+        )
+        .route(
+            "/ui-api/runs/{run_id}/cancel",
+            post(crate::run_proxies::cancel_run_proxy),
+        )
+        .route(
+            "/ui-api/admin/observability",
+            get(crate::platform_proxies::admin_observability_proxy),
+        )
+        .route(
+            "/ui-api/admin/traces/{trace_id}",
+            get(crate::platform_proxies::admin_trace_proxy),
+        )
+        .route(
             "/ui-api/schedules",
             get(schedules_list_proxy).post(schedules_create_proxy),
         )
@@ -835,10 +964,33 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         .route("/login", get(login_page).post(login_post))
         .route("/login/oidc/start", get(oidc_login_start))
         .route("/login/oidc/callback", get(oidc_login_callback))
+        .route(
+            "/login/passkey/auth/start",
+            post(crate::passkey_auth::auth_start),
+        )
+        .route(
+            "/login/passkey/auth/finish",
+            post(crate::passkey_auth::auth_finish),
+        )
+        .route(
+            "/login/passkey/register/start",
+            post(crate::passkey_auth::register_start),
+        )
+        .route(
+            "/login/passkey/register/finish",
+            post(crate::passkey_auth::register_finish),
+        )
+        .route("/security_ui.js", get(crate::passkey_auth::security_ui_js))
         .route("/logout", get(logout_handler).post(logout_handler))
         .route("/", get(index_handler))
         .route("/shared/{token}", get(shared_page_handler))
         .route("/style.css", get(css_handler))
+        .route("/pack4_security.css", get(pack4_security_css_handler))
+        .route("/pack4_runs.css", get(pack4_runs_css_handler))
+        .route(
+            "/pack4_observability.css",
+            get(pack4_observability_css_handler),
+        )
         .route("/app.js", get(js_handler))
         .route("/pack3_logic.js", get(pack3_logic_js_handler))
         .route("/pack3_chat.js", get(pack3_chat_js_handler))
@@ -853,7 +1005,7 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         .with_state(cfg)
 }
 
-fn lock_map<K, V>(m: &Mutex<HashMap<K, V>>) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
+pub(crate) fn lock_map<K, V>(m: &Mutex<HashMap<K, V>>) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -949,14 +1101,14 @@ fn openai_error_body(message: &str, code: &str) -> Value {
     })
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     let mut resp = (status, axum::Json(body)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
-fn error_response(status: StatusCode, message: &str, code: &str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &str, code: &str) -> Response {
     json_response(status, openai_error_body(message, code))
 }
 
@@ -996,9 +1148,7 @@ async fn find_valid_session_async(cfg: &AppCfg, headers: &HeaderMap) -> Option<(
     if let Some(hit) = find_valid_session(cfg, headers) {
         return Some(hit);
     }
-    if cfg.internal_session_secret.is_none() {
-        return None;
-    }
+    cfg.internal_session_secret.as_ref()?;
     let token = read_cookie(headers, SESSION_COOKIE)?;
     if token.is_empty()
         || token.len() > 128
@@ -1046,7 +1196,7 @@ async fn find_valid_session_async(cfg: &AppCfg, headers: &HeaderMap) -> Option<(
     None
 }
 
-async fn internal_session_call(
+pub(crate) async fn internal_session_call(
     cfg: &AppCfg,
     path: &str,
     body: Value,
@@ -1095,12 +1245,12 @@ async fn internal_session_call(
     }
 }
 
-struct CallerIdentity {
-    key: String,
-    sem_key: String,
+pub(crate) struct CallerIdentity {
+    pub(crate) key: String,
+    pub(crate) sem_key: String,
 }
 
-async fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> {
+pub(crate) async fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1168,6 +1318,27 @@ async fn healthz_handler() -> Response {
     json_response(StatusCode::OK, json!({ "status": "ok" }))
 }
 
+async fn css_static_handler(css: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/css; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(css))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn pack4_security_css_handler() -> Response {
+    css_static_handler(PACK4_SECURITY_CSS).await
+}
+
+async fn pack4_runs_css_handler() -> Response {
+    css_static_handler(PACK4_RUNS_CSS).await
+}
+
+async fn pack4_observability_css_handler() -> Response {
+    css_static_handler(PACK4_OBSERVABILITY_CSS).await
+}
+
 async fn css_handler() -> Response {
     Response::builder()
         .status(StatusCode::OK)
@@ -1189,7 +1360,7 @@ async fn js_handler() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn serve_static_js(body: &'static str) -> Response {
+pub(crate) fn serve_static_js(body: &'static str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
@@ -1261,6 +1432,9 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
                 <link rel="apple-touch-icon" href="/icon.svg"/>
                 <meta name="apple-mobile-web-app-capable" content="yes"/>
                 <link rel="stylesheet" href="/style.css"/>
+                <link rel="stylesheet" href="/pack4_security.css"/>
+                <link rel="stylesheet" href="/pack4_runs.css"/>
+                <link rel="stylesheet" href="/pack4_observability.css"/>
             </head>
             <body>
                 <App default_model=default_model context_window=context_window/>
@@ -1312,6 +1486,7 @@ async fn login_page(State(cfg): State<Arc<AppCfg>>, req: Request) -> Html<String
         );
         html = html.replacen("<form id=\"login-form\"", &p, 1);
     }
+    html = crate::passkey_auth::decorate_login_html(&cfg, html, req.headers());
     Html(html)
 }
 
@@ -1680,9 +1855,7 @@ async fn oidc_jwks(cfg: &AppCfg, jwks_uri: &str, force_refresh: bool) -> Option<
             _ => return None,
         };
     let val: Value = serde_json::from_slice(&bytes).ok()?;
-    if val.get("keys").and_then(Value::as_array).is_none() {
-        return None;
-    }
+    val.get("keys").and_then(Value::as_array)?;
     let set: JwkSet = serde_json::from_value(val.clone()).ok()?;
     {
         let mut cache = lock_map(&cfg.oidc_jwks_cache);
@@ -2411,7 +2584,7 @@ async fn revoke_key_proxy(
     .await
 }
 
-async fn upstream_json_proxy(
+pub(crate) async fn upstream_json_proxy(
     cfg: &AppCfg,
     method: reqwest::Method,
     upstream_path: &str,
@@ -2502,7 +2675,7 @@ fn valid_public_token(token: &str) -> bool {
     (16..=64).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-async fn read_json_object_body(
+pub(crate) async fn read_json_object_body(
     req: Request,
     cap: usize,
 ) -> Result<(Vec<u8>, Map<String, Value>), Response> {
@@ -2530,7 +2703,10 @@ async fn read_json_object_body(
     Ok((bytes.to_vec(), obj))
 }
 
-async fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+pub(crate) async fn require_caller(
+    cfg: &AppCfg,
+    headers: &HeaderMap,
+) -> Result<CallerIdentity, Response> {
     caller_identity(cfg, headers).await.ok_or_else(|| {
         error_response(
             StatusCode::UNAUTHORIZED,
@@ -4722,6 +4898,31 @@ pub fn build_allowlisted_payload(
         }
     }
     clean.insert("stream".into(), Value::Bool(true));
+    if let Some(v) = obj.get("runId").filter(|v| !v.is_null()) {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "runId must be a string".to_string())?;
+        if !(6..=80).contains(&s.len())
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("runId must be 6..80 alphanumeric, '-' or '_' characters".to_string());
+        }
+        clean.insert("runId".into(), Value::String(s.to_string()));
+    }
+    if let Some(v) = obj.get("background").filter(|v| !v.is_null()) {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| "background must be a boolean".to_string())?;
+        clean.insert("background".into(), Value::Bool(b));
+    }
+    if let Some(v) = obj.get("schemaStrict").filter(|v| !v.is_null()) {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| "schemaStrict must be a boolean".to_string())?;
+        clean.insert("schemaStrict".into(), Value::Bool(b));
+    }
     Ok(Value::Object(clean))
 }
 
@@ -4800,6 +5001,7 @@ async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
         }
     };
 
+    let traceparent_header = ensure_traceparent_header(req.headers());
     let body_bytes = match to_bytes(req.into_body(), MAX_CHAT_BODY).await {
         Ok(b) => b,
         Err(_) => {
@@ -4837,6 +5039,7 @@ async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
         .client
         .post(format!("{}/openai/v1/chat/completions", cfg.api_base))
         .bearer_auth(&caller.key)
+        .header("traceparent", &traceparent_header)
         .json(&payload)
         .send();
     let resp = match tokio::time::timeout(cfg.chat_header_timeout, fut).await {
@@ -4972,6 +5175,9 @@ const PACK3_LOGIC_JS: &str = include_str!("pack3_logic.js");
 const PACK3_CHAT_JS: &str = include_str!("pack3_chat.js");
 const PACK3_ADMIN_JS: &str = include_str!("pack3_admin.js");
 const SHARED_JS: &str = include_str!("shared.js");
+const PACK4_SECURITY_CSS: &str = include_str!("pack4_security.css");
+const PACK4_RUNS_CSS: &str = include_str!("pack4_runs.css");
+const PACK4_OBSERVABILITY_CSS: &str = include_str!("pack4_observability.css");
 
 const MANIFEST_JSON: &str = r##"{"name":"CowabungaAI","short_name":"CowabungaAI","start_url":"/","scope":"/","display":"standalone","background_color":"#0f1117","theme_color":"#0f1117","description":"Local-first AI chat with branching, tools, and multi-model orchestration","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]}"##;
 

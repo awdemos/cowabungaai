@@ -59,6 +59,9 @@ fn make_pack3(sidecar_base: &str) -> Arc<Pack3Runtime> {
         },
         default_context_window: MODEL_CTX,
         internal_session_secret: String::new(),
+        telemetry: Arc::new(cowabunga_api::otel::SpanHub::default()),
+        router_state: Arc::new(cowabunga_api::routing::RouterState::default()),
+        runs: Arc::new(cowabunga_api::run_manager::RunManager::default()),
     })
 }
 
@@ -146,6 +149,10 @@ async fn make_env(pack3: Arc<Pack3Runtime>, backend: Option<Arc<dyn Backend>>) -
                     id: id.to_string(),
                     user_id: user.to_string(),
                     name: format!("name-{id}"),
+                    scopes: Vec::new(),
+                    allowed_models: Vec::new(),
+                    allowed_cidrs: Vec::new(),
+                    workspace_id: None,
                 },
             )
             .await;
@@ -896,6 +903,9 @@ async fn admin_quota_ownership_and_overview_fast_with_unreachable_sidecars() {
         },
         default_context_window: MODEL_CTX,
         internal_session_secret: String::new(),
+        telemetry: Arc::new(cowabunga_api::otel::SpanHub::default()),
+        router_state: Arc::new(cowabunga_api::routing::RouterState::default()),
+        runs: Arc::new(cowabunga_api::run_manager::RunManager::default()),
     });
     let env = make_env(pack3, None).await;
 

@@ -6,3 +6,6 @@ protocol = "sparse"
 
 [target.'cfg(target_arch = "wasm32")']
 runner = "wasm-bindgen-test-runner"
+
+[resolver]
+incompatible-rust-versions = "fallback"

@@ -38,6 +38,10 @@ async fn two_key_memory_storage() -> Arc<dyn Storage> {
                     id: id.to_string(),
                     user_id: user.to_string(),
                     name: "test".to_string(),
+                    scopes: Vec::new(),
+                    allowed_models: Vec::new(),
+                    allowed_cidrs: Vec::new(),
+                    workspace_id: None,
                 },
             )
             .await;

@@ -113,13 +113,21 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(models = ?model_names, "configured model registry");
 
     let state = Arc::new(setup.into_state(storage));
+    state
+        .pack3
+        .telemetry
+        .start_background(Arc::clone(&state.storage));
     cowabunga_api::routes::pack3_schedules::spawn_scheduler(Arc::clone(&state));
     let app = router(state);
 
     let bind_addr = resolve_bind_addr(env::var("COWABUNGA_BIND").ok(), env::var("PORT").ok());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -199,6 +207,10 @@ async fn build_memory_storage(api_key: Option<&str>, include_test_key: bool) -> 
                     id,
                     user_id,
                     name: "dev-test".to_string(),
+                    scopes: Vec::new(),
+                    allowed_models: Vec::new(),
+                    allowed_cidrs: Vec::new(),
+                    workspace_id: None,
                 },
             )
             .await;
@@ -214,6 +226,10 @@ async fn build_memory_storage(api_key: Option<&str>, include_test_key: bool) -> 
                         id,
                         user_id,
                         name: "env".to_string(),
+                        scopes: Vec::new(),
+                        allowed_models: Vec::new(),
+                        allowed_cidrs: Vec::new(),
+                        workspace_id: None,
                     },
                 )
                 .await;

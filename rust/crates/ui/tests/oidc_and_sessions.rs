@@ -306,9 +306,11 @@ async fn mock_token(State(st): State<MockIdpHandles>, body: axum::body::Bytes) -
         "email": "alice@example.com",
         "email_verified": true
     });
-    let mut header = Header::default();
-    header.alg = cfg.alg;
-    header.kid = Some(cfg.kid.clone());
+    let header = Header {
+        alg: cfg.alg,
+        kid: Some(cfg.kid.clone()),
+        ..Header::default()
+    };
     let mut jwt = if cfg.alg == Algorithm::HS256 {
         encode(
             &header,

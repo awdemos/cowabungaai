@@ -35,8 +35,10 @@ async fn build_app_with_storage(
     storage: Arc<dyn Storage>,
     secret: &str,
 ) -> (Router, Arc<dyn Storage>) {
-    let mut rt = Pack3Runtime::default();
-    rt.internal_session_secret = secret.to_string();
+    let rt = Pack3Runtime {
+        internal_session_secret: secret.to_string(),
+        ..Pack3Runtime::default()
+    };
     let state =
         AppState::new(storage.clone(), Arc::new(ModelRegistry::new())).with_pack3(Arc::new(rt));
     let app = router_with_chat_config(Arc::new(state), ChatGuardConfig::default());

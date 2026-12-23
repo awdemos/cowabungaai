@@ -859,6 +859,10 @@ mod tests {
                         id: format!("id-{user}"),
                         user_id: user.to_string(),
                         name: "test".to_string(),
+                        scopes: Vec::new(),
+                        allowed_models: Vec::new(),
+                        allowed_cidrs: Vec::new(),
+                        workspace_id: None,
                     },
                 )
                 .await;
