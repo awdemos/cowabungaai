@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Redirect, Response},
@@ -35,12 +35,16 @@ const MAX_LOGIN_BODY: usize = 16 * 1024;
 const MAX_CHAT_BODY: usize = 24 * 1024 * 1024;
 const MAX_SYNC_BODY: usize = 4 * 1024 * 1024;
 const MAX_SHARE_CREATE_BODY: usize = 3 * 1024 * 1024;
-const MAX_FILE_UPLOAD_BODY: usize = 1024 * 1024;
+const MAX_FILE_UPLOAD_BODY: usize = 2 * 1024 * 1024;
 const MAX_RAG_BODY: usize = 32 * 1024;
 const MAX_WEB_SEARCH_BODY: usize = 8 * 1024;
 const MAX_PROXY_RESP_BODY: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_MODELS_BODY: usize = 2 * 1024 * 1024;
+const MAX_RESTORE_BODY: usize = 24 * 1024 * 1024;
+const MAX_OPENAPI_IMPORT_BODY: usize = 4 * 1024 * 1024;
+const MAX_TRANSCRIPTION_BODY: usize = 24 * 1024 * 1024;
+const MAX_SPEECH_BODY: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct Session {
@@ -92,12 +96,12 @@ impl AppCfg {
                 .expect("failed to build HTTP client"),
             sessions: Mutex::new(HashMap::new()),
             sems: Mutex::new(HashMap::new()),
-            global_sem: Arc::new(Semaphore::new(4)),
-            per_caller_concurrency: 2,
+            global_sem: Arc::new(Semaphore::new(8)),
+            per_caller_concurrency: 6,
             allowed_hosts: default_allowed_hosts("127.0.0.1"),
             rate_buckets: Mutex::new(HashMap::new()),
             login_rate_limit: 15,
-            chat_rate_limit: 30,
+            chat_rate_limit: 90,
             rate_window: Duration::from_secs(60),
             login_timeout: Duration::from_secs(10),
             models_timeout: Duration::from_secs(15),
@@ -502,7 +506,7 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         )
         .route(
             "/ui-api/shares/{id}",
-            axum::routing::delete(delete_share_proxy),
+            axum::routing::delete(delete_share_proxy).put(update_share_proxy),
         )
         .route(
             "/ui-api/files",
@@ -514,7 +518,82 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         )
         .route("/ui-api/rag/query", post(rag_query_proxy))
         .route("/ui-api/tools/web_search", post(web_search_proxy))
-        .route("/ui-api/public-shares/{token}", get(public_share_proxy));
+        .route("/ui-api/public-shares/{token}", get(public_share_proxy))
+        .route(
+            "/ui-api/public-shares/{token}/comments",
+            post(public_share_comment_proxy),
+        )
+        .route("/ui-api/events", get(events_proxy))
+        .route(
+            "/ui-api/preferences",
+            get(preferences_get_proxy).put(preferences_put_proxy),
+        )
+        .route("/ui-api/backup", get(backup_get_proxy))
+        .route(
+            "/ui-api/restore",
+            post(restore_proxy).layer(DefaultBodyLimit::max(MAX_RESTORE_BODY)),
+        )
+        .route("/ui-api/kv/{kind}", get(kv_list_proxy))
+        .route(
+            "/ui-api/kv/{kind}/{id}",
+            get(kv_item_get_proxy)
+                .put(kv_item_put_proxy)
+                .delete(kv_item_delete_proxy),
+        )
+        .route(
+            "/ui-api/feedback",
+            get(feedback_get_proxy).put(feedback_put_proxy),
+        )
+        .route("/ui-api/feedback/export", get(feedback_export_proxy))
+        .route("/ui-api/admin/overview", get(admin_overview_proxy))
+        .route("/ui-api/admin/quotas", post(admin_quotas_proxy))
+        .route(
+            "/ui-api/schedules",
+            get(schedules_list_proxy).post(schedules_create_proxy),
+        )
+        .route(
+            "/ui-api/schedules/{id}",
+            axum::routing::put(schedule_update_proxy).delete(schedule_delete_proxy),
+        )
+        .route("/ui-api/schedules/{id}/run", post(schedule_run_proxy))
+        .route(
+            "/ui-api/collections",
+            get(collections_list_proxy).post(collections_create_proxy),
+        )
+        .route(
+            "/ui-api/collections/{id}",
+            axum::routing::put(collection_update_proxy).delete(collection_delete_proxy),
+        )
+        .route(
+            "/ui-api/mcp/servers",
+            get(mcp_servers_list_proxy).post(mcp_servers_create_proxy),
+        )
+        .route(
+            "/ui-api/mcp/servers/{id}",
+            axum::routing::put(mcp_server_update_proxy).delete(mcp_server_delete_proxy),
+        )
+        .route("/ui-api/mcp/servers/{id}/test", post(mcp_server_test_proxy))
+        .route("/ui-api/mcp/tools/list", post(mcp_tools_list_proxy))
+        .route("/ui-api/mcp/call", post(mcp_call_proxy))
+        .route(
+            "/ui-api/tools/openapi/import",
+            post(openapi_import_proxy).layer(DefaultBodyLimit::max(MAX_OPENAPI_IMPORT_BODY)),
+        )
+        .route("/ui-api/tools/openapi", get(openapi_list_proxy))
+        .route(
+            "/ui-api/tools/openapi/{name}",
+            axum::routing::delete(openapi_delete_proxy),
+        )
+        .route("/ui-api/tools/openapi/call", post(openapi_call_proxy))
+        .route("/ui-api/tools/run_code", post(run_code_proxy))
+        .route(
+            "/ui-api/audio/transcriptions",
+            post(audio_transcriptions_proxy).layer(DefaultBodyLimit::max(MAX_TRANSCRIPTION_BODY)),
+        )
+        .route(
+            "/ui-api/audio/speech",
+            post(audio_speech_proxy).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY)),
+        );
 
     Router::new()
         .route("/healthz", get(healthz_handler))
@@ -524,6 +603,13 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         .route("/shared/{token}", get(shared_page_handler))
         .route("/style.css", get(css_handler))
         .route("/app.js", get(js_handler))
+        .route("/pack3_logic.js", get(pack3_logic_js_handler))
+        .route("/pack3_chat.js", get(pack3_chat_js_handler))
+        .route("/pack3_admin.js", get(pack3_admin_js_handler))
+        .route("/shared.js", get(shared_js_handler))
+        .route("/manifest.webmanifest", get(manifest_handler))
+        .route("/icon.svg", get(icon_svg_handler))
+        .route("/sw.js", get(service_worker_handler))
         .merge(api)
         .layer(from_fn_with_state(cfg.clone(), security_mw))
         .layer(TraceLayer::new_for_http())
@@ -762,6 +848,59 @@ async fn js_handler() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn serve_static_js(body: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn pack3_logic_js_handler() -> Response {
+    serve_static_js(PACK3_LOGIC_JS)
+}
+
+async fn pack3_chat_js_handler() -> Response {
+    serve_static_js(PACK3_CHAT_JS)
+}
+
+async fn pack3_admin_js_handler() -> Response {
+    serve_static_js(PACK3_ADMIN_JS)
+}
+
+async fn shared_js_handler() -> Response {
+    serve_static_js(SHARED_JS)
+}
+
+async fn manifest_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/manifest+json")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(MANIFEST_JSON))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn icon_svg_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(ICON_SVG))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn service_worker_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("service-worker-allowed", "/")
+        .body(Body::from(SERVICE_WORKER_JS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
     if find_valid_session(&cfg, &headers).is_none() {
         return Redirect::to("/login").into_response();
@@ -775,6 +914,11 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
                 <title>"CowabungaAI"</title>
+                <link rel="manifest" href="/manifest.webmanifest"/>
+                <meta name="theme-color" content="#0f1117"/>
+                <link rel="icon" href="/icon.svg" type="image/svg+xml"/>
+                <link rel="apple-touch-icon" href="/icon.svg"/>
+                <meta name="apple-mobile-web-app-capable" content="yes"/>
                 <link rel="stylesheet" href="/style.css"/>
             </head>
             <body>
@@ -1670,7 +1814,7 @@ async fn upload_file_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Resp
         "/api/v1/files",
         Some(&caller.key),
         Some(raw),
-        Duration::from_secs(25),
+        Duration::from_secs(35),
     )
     .await
 }
@@ -1743,6 +1887,30 @@ async fn rag_query_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Respon
             );
         }
     }
+    if let Some(ids) = obj.get("collection_ids").filter(|v| !v.is_null()) {
+        let ok = ids.as_array().is_some_and(|arr| {
+            arr.len() <= 20
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(valid_resource_id))
+        });
+        if !ok {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "collection_ids must be an array of up to 20 valid collection ids",
+                "invalid_collection_ids",
+            );
+        }
+    }
+    if let Some(ue) = obj.get("use_embeddings").filter(|v| !v.is_null()) {
+        if !ue.is_boolean() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "use_embeddings must be a boolean",
+                "invalid_use_embeddings",
+            );
+        }
+    }
     upstream_json_proxy(
         &cfg,
         reqwest::Method::POST,
@@ -1791,6 +1959,43 @@ async fn web_search_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Respo
                 "max_results must be an integer between 1 and 8",
                 "invalid_max_results",
             );
+        }
+    }
+    for field in ["allowed_domains", "blocked_domains"] {
+        if let Some(domains) = obj.get(field).filter(|v| !v.is_null()) {
+            let ok = domains.as_array().is_some_and(|arr| {
+                arr.len() <= 20 && arr.iter().all(|d| d.as_str().is_some_and(valid_domain_str))
+            });
+            if !ok {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{field} must be an array of up to 20 valid domain strings"),
+                    "invalid_domains",
+                );
+            }
+        }
+    }
+    if let Some(tr) = obj.get("time_range").filter(|v| !v.is_null()) {
+        if !tr
+            .as_str()
+            .is_some_and(|s| matches!(s, "day" | "week" | "month" | "year"))
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "time_range must be one of day, week, month, year",
+                "invalid_time_range",
+            );
+        }
+    }
+    for field in ["fetch_full", "redact_pii"] {
+        if let Some(b) = obj.get(field).filter(|v| !v.is_null()) {
+            if !b.is_boolean() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{field} must be a boolean"),
+                    "invalid_boolean",
+                );
+            }
         }
     }
     upstream_json_proxy(
@@ -1844,6 +2049,1121 @@ async fn public_share_proxy(
     .await
 }
 
+fn valid_domain_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+const KV_KIND_WHITELIST: [&str; 4] = ["persona", "routing_rule", "eval_suite", "eval_run"];
+
+fn valid_kv_kind(kind: &str) -> bool {
+    KV_KIND_WHITELIST.contains(&kind)
+}
+
+async fn read_optional_json_body(req: Request, cap: usize) -> Result<Option<Vec<u8>>, Response> {
+    let ct_is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().starts_with("application/json"))
+        .unwrap_or(false);
+    let bytes = to_bytes(req.into_body(), cap).await.map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body is too large or invalid",
+            "body_too_large",
+        )
+    })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    if !ct_is_json {
+        return Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+            "unsupported_media_type",
+        ));
+    }
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be valid JSON",
+            "invalid_json",
+        )
+    })?;
+    if !val.is_object() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+            "invalid_body",
+        ));
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
+async fn update_share_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("share id");
+    }
+    let (raw, _obj) = match read_json_object_body(req, 2 * 1024 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        &format!("/api/v1/shares/{id}"),
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn public_share_comment_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(token): Path<String>,
+    req: Request,
+) -> Response {
+    if !valid_public_token(&token) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "Shared chat was not found or has been revoked",
+            "not_found",
+        );
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &cfg.trusted_proxies);
+    if rate_limited(&cfg, &format!("pubcmtip:{client_ip}"), 30)
+        || rate_limited(&cfg, &format!("pubcmt:{}", token), 15)
+    {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many comment attempts, try again shortly",
+            "rate_limited",
+        );
+    }
+    let (_raw, obj) = match read_json_object_body(req, 16 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let author = match obj.get("author").filter(|v| !v.is_null()) {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                "Guest".to_string()
+            } else {
+                if t.chars().count() > 60 || t.chars().any(char::is_control) {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "author must be 1 to 60 non-control characters",
+                        "invalid_author",
+                    );
+                }
+                t.to_string()
+            }
+        }
+        None => "Guest".to_string(),
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "author must be a string",
+                "invalid_author",
+            );
+        }
+    };
+    let body_str = obj
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && b.chars().count() <= 2000);
+    let Some(body_str) = body_str else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "body must be 1 to 2000 characters",
+            "invalid_comment_body",
+        );
+    };
+    let payload = json!({ "author": author, "body": body_str })
+        .to_string()
+        .into_bytes();
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        &format!("/api/v1/shares/public/{token}/comments"),
+        None,
+        Some(payload),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn events_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let req_b = cfg
+        .client
+        .get(format!("{}/api/v1/events", cfg.api_base))
+        .bearer_auth(&caller.key);
+    let resp = match tokio::time::timeout(Duration::from_secs(15), req_b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "events proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Event stream unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("events proxy upstream header timeout");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Event stream unavailable",
+                "upstream_unreachable",
+            );
+        }
+    };
+    if !resp.status().is_success() {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "Event stream unavailable",
+            "upstream_unreachable",
+        );
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(|_| {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Event stream unavailable",
+                "upstream_unreachable",
+            )
+        })
+}
+
+async fn preferences_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/preferences",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn preferences_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 512 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        "/api/v1/preferences",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn backup_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/backup",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+async fn restore_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, MAX_RESTORE_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/restore",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+async fn kv_list_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(kind): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_kv_kind(&kind) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "kind is not allowed",
+            "invalid_kv_kind",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        &format!("/api/v1/kv/{kind}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn kv_item_get_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path((kind, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_kv_kind(&kind) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "kind is not allowed",
+            "invalid_kv_kind",
+        );
+    }
+    if !valid_resource_id(&id) {
+        return invalid_id_response("kv id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        &format!("/api/v1/kv/{kind}/{id}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn kv_item_put_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path((kind, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_kv_kind(&kind) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "kind is not allowed",
+            "invalid_kv_kind",
+        );
+    }
+    if !valid_resource_id(&id) {
+        return invalid_id_response("kv id");
+    }
+    let (raw, _obj) = match read_json_object_body(req, 2 * 1024 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        &format!("/api/v1/kv/{kind}/{id}"),
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn kv_item_delete_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path((kind, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_kv_kind(&kind) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "kind is not allowed",
+            "invalid_kv_kind",
+        );
+    }
+    if !valid_resource_id(&id) {
+        return invalid_id_response("kv id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/kv/{kind}/{id}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn feedback_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/feedback",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn feedback_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 128 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        "/api/v1/feedback",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn feedback_export_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/feedback/export",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn admin_overview_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/admin/overview",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn admin_quotas_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 16 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/admin/quotas",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn schedules_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/schedules",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn schedules_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/schedules",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn schedule_update_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("schedule id");
+    }
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        &format!("/api/v1/schedules/{id}"),
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn schedule_delete_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("schedule id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/schedules/{id}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn schedule_run_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("schedule id");
+    }
+    let body = match read_optional_json_body(req, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        &format!("/api/v1/schedules/{id}/run"),
+        Some(&caller.key),
+        body,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn collections_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/collections",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn collections_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/collections",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn collection_update_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("collection id");
+    }
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        &format!("/api/v1/collections/{id}"),
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn collection_delete_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("collection id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/collections/{id}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn mcp_servers_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/mcp/servers",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn mcp_servers_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/mcp/servers",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn mcp_server_update_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("MCP server id");
+    }
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::PUT,
+        &format!("/api/v1/mcp/servers/{id}"),
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn mcp_server_delete_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("MCP server id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/mcp/servers/{id}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn mcp_server_test_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("MCP server id");
+    }
+    let body = match read_optional_json_body(req, 64 * 1024).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        &format!("/api/v1/mcp/servers/{id}/test"),
+        Some(&caller.key),
+        body,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn mcp_tools_list_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 32 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/mcp/tools/list",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+async fn mcp_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 256 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/mcp/call",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn openapi_import_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, MAX_OPENAPI_IMPORT_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/tools/openapi/import",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+async fn openapi_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/tools/openapi",
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn openapi_delete_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !is_safe_tool_name(&name) {
+        return invalid_id_response("tool name");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/tools/openapi/{name}"),
+        Some(&caller.key),
+        None,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn openapi_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/tools/openapi/call",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+async fn run_code_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, 256 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let code_ok = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty() && s.chars().count() <= 50_000)
+        .unwrap_or(false);
+    if !code_ok {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "code must be a non-empty string of at most 50000 characters",
+            "invalid_code",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/tools/run_code",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(50),
+    )
+    .await
+}
+
+async fn audio_transcriptions_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_TRANSCRIPTION_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_audio = obj
+        .get("audioBase64")
+        .and_then(Value::as_str)
+        .map(|s| !s.is_empty() && s.len() <= 22_000_000)
+        .unwrap_or(false);
+    if !valid_audio {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "audioBase64 must be a non-empty base64 string up to 22000000 characters",
+            "invalid_audio",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/openai/v1/audio/transcriptions",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(95),
+    )
+    .await
+}
+
+fn valid_speech_voice(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 60
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+async fn audio_speech_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_SPEECH_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_input = obj
+        .get("input")
+        .and_then(Value::as_str)
+        .map(|s| {
+            let t = s.trim();
+            !t.is_empty() && t.chars().count() <= 8000
+        })
+        .unwrap_or(false);
+    if !valid_input {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "input must be a string of 1 to 8000 characters",
+            "invalid_input",
+        );
+    }
+    if let Some(voice) = obj.get("voice").filter(|v| !v.is_null()) {
+        if !voice.as_str().is_some_and(valid_speech_voice) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "voice must be a safe string of at most 60 characters",
+                "invalid_voice",
+            );
+        }
+    }
+    if let Some(speed) = obj.get("speed").filter(|v| !v.is_null()) {
+        if !speed
+            .as_f64()
+            .is_some_and(|f| f.is_finite() && (0.5..=2.0).contains(&f))
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "speed must be a number between 0.5 and 2.0",
+                "invalid_speed",
+            );
+        }
+    }
+
+    let url = format!("{}/openai/v1/audio/speech", cfg.api_base);
+    let send_fut = cfg
+        .client
+        .post(&url)
+        .bearer_auth(&caller.key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(raw)
+        .send();
+    let resp = match tokio::time::timeout(Duration::from_secs(95), send_fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "speech proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Text-to-speech service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("speech proxy upstream header timeout");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Text-to-speech service unavailable",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let ct_header = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_bytes = match tokio::time::timeout(
+        Duration::from_secs(95),
+        read_body_bounded(resp, 32 * 1024 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        _ => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading text-to-speech response",
+                "upstream_error",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        let body = sanitize_error_body(status, &raw_bytes, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    let ct_value = ct_header
+        .and_then(|s| HeaderValue::from_str(&s).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("audio/wav"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct_value)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(raw_bytes))
+        .unwrap_or_else(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to build audio response",
+                "internal_error",
+            )
+        })
+}
+
 fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1869,12 +3189,32 @@ fn share_html_response(status: StatusCode, html: String) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn render_shared_html(data: &Value) -> String {
+fn format_comment_date(created_at_ms: i64) -> String {
+    let secs = created_at_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let hh = day_secs / 3600;
+    let mm = (day_secs % 3600) / 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+fn render_shared_html(data: &Value, token: &str) -> String {
     let title = data
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("Shared chat");
     let model = data.get("model").and_then(Value::as_str).unwrap_or("");
+    let live = data.get("live").and_then(Value::as_bool).unwrap_or(false);
     let mut body = String::new();
     body.push_str(&format!(
         "<header class=\"share-header\"><h1>{}</h1>{}</header>",
@@ -1885,6 +3225,9 @@ fn render_shared_html(data: &Value) -> String {
             format!("<p class=\"share-model\">Model: {}</p>", escape_html(model))
         }
     ));
+    if live {
+        body.push_str("<p id=\"shared-live-badge\" class=\"share-live-badge\">Live view: updates automatically every 5 seconds.</p>");
+    }
     if let Some(sys) = data
         .get("systemPrompt")
         .and_then(Value::as_str)
@@ -1895,7 +3238,7 @@ fn render_shared_html(data: &Value) -> String {
             escape_html(sys)
         ));
     }
-    body.push_str("<section class=\"share-messages\">");
+    body.push_str("<section class=\"share-messages\" id=\"shared-messages\">");
     if let Some(msgs) = data.get("messages").and_then(Value::as_array) {
         for m in msgs {
             let Some(mo) = m.as_object() else { continue };
@@ -1926,9 +3269,37 @@ fn render_shared_html(data: &Value) -> String {
         }
     }
     body.push_str("</section>");
+
+    body.push_str("<section class=\"share-comments\" id=\"shared-comments\" aria-label=\"Comments\"><h2>Comments</h2><ul id=\"shared-comments-list\" class=\"share-comments-list\">");
+    if let Some(comments) = data.get("comments").and_then(Value::as_array) {
+        for c in comments {
+            let Some(co) = c.as_object() else { continue };
+            let author = co
+                .get("author")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Guest");
+            let comment_body = co.get("body").and_then(Value::as_str).unwrap_or("");
+            let date_str = co
+                .get("created_at")
+                .and_then(Value::as_i64)
+                .map(format_comment_date)
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<li class=\"share-comment-item\"><span class=\"share-comment-author\">{}</span><span class=\"share-comment-date\">{}</span><p class=\"share-comment-body\">{}</p></li>",
+                escape_html(author),
+                escape_html(&date_str),
+                escape_html(comment_body)
+            ));
+        }
+    }
+    body.push_str("</ul><form id=\"shared-comment-form\" class=\"share-comment-form\"><label for=\"shared-comment-author\">Name</label><input id=\"shared-comment-author\" type=\"text\" maxlength=\"60\" placeholder=\"Your name (optional)\" autocomplete=\"off\"/><label for=\"shared-comment-body\">Comment</label><textarea id=\"shared-comment-body\" rows=\"3\" maxlength=\"2000\" placeholder=\"Add a comment...\" required></textarea><button id=\"shared-comment-submit\" type=\"submit\">Post comment</button></form><div id=\"shared-comment-status\" role=\"status\" aria-live=\"polite\"></div><p class=\"share-comments-note\">Comments are visible to anyone with this link.</p></section>");
+
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>{} - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\">{}<footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>{} - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\" data-share-token=\"{}\" data-live=\"{}\"><main class=\"share-container\">{}<footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main><script src=\"/shared.js\" defer></script></body></html>",
         escape_html(title),
+        escape_html(token),
+        if live { "true" } else { "false" },
         body
     )
 }
@@ -1976,7 +3347,9 @@ async fn shared_page_handler(
         _ => return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
     };
     match serde_json::from_slice::<Value>(&raw) {
-        Ok(val) if val.is_object() => share_html_response(StatusCode::OK, render_shared_html(&val)),
+        Ok(val) if val.is_object() => {
+            share_html_response(StatusCode::OK, render_shared_html(&val, &token))
+        }
         _ => share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
     }
 }
@@ -2279,6 +3652,61 @@ pub fn build_allowlisted_payload(
             .as_bool()
             .ok_or_else(|| "parallel_tool_calls must be a boolean".to_string())?;
         clean.insert("parallel_tool_calls".into(), Value::Bool(b));
+    }
+
+    if let Some(v) = obj.get("response_format").filter(|v| !v.is_null()) {
+        let rf_obj = v
+            .as_object()
+            .ok_or_else(|| "response_format must be a JSON object".to_string())?;
+        let rf_type = rf_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| matches!(*t, "json_object" | "json_schema"))
+            .ok_or_else(|| "response_format.type must be json_object or json_schema".to_string())?;
+        let rf_serialized = serde_json::to_string(v)
+            .map_err(|_| "response_format could not be serialized".to_string())?;
+        if rf_serialized.len() > 65_536 {
+            return Err("response_format exceeds 65536 bytes".to_string());
+        }
+        let mut clean_rf = Map::new();
+        clean_rf.insert("type".into(), Value::String(rf_type.to_string()));
+        if rf_type == "json_schema" {
+            let js_obj = rf_obj
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "response_format.json_schema must be an object".to_string())?;
+            let name = js_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| is_safe_tool_name(n))
+                .ok_or_else(|| {
+                    "response_format.json_schema.name must be 1 to 64 safe characters".to_string()
+                })?;
+            let schema = js_obj
+                .get("schema")
+                .filter(|sv| sv.is_object())
+                .ok_or_else(|| {
+                    "response_format.json_schema.schema must be an object".to_string()
+                })?;
+            let schema_ser = serde_json::to_string(schema)
+                .map_err(|_| "json_schema.schema could not be serialized".to_string())?;
+            if schema_ser.len() > 32_768 {
+                return Err("json_schema.schema exceeds 32768 bytes".to_string());
+            }
+            let mut clean_js = Map::new();
+            clean_js.insert("name".into(), Value::String(name.to_string()));
+            clean_js.insert("schema".into(), schema.clone());
+            if let Some(desc) = js_obj.get("description").and_then(Value::as_str) {
+                if desc.chars().count() <= 1024 {
+                    clean_js.insert("description".into(), Value::String(desc.to_string()));
+                }
+            }
+            if let Some(strict) = js_obj.get("strict").and_then(Value::as_bool) {
+                clean_js.insert("strict".into(), Value::Bool(strict));
+            }
+            clean_rf.insert("json_schema".into(), Value::Object(clean_js));
+        }
+        clean.insert("response_format".into(), Value::Object(clean_rf));
     }
 
     let max_tokens = match obj.get("max_tokens") {
@@ -2631,6 +4059,110 @@ pub async fn serve_from_env() {
 
 const CSS: &str = include_str!("style.css");
 const JS: &str = include_str!("app.js");
+const PACK3_LOGIC_JS: &str = include_str!("pack3_logic.js");
+const PACK3_CHAT_JS: &str = include_str!("pack3_chat.js");
+const PACK3_ADMIN_JS: &str = include_str!("pack3_admin.js");
+const SHARED_JS: &str = include_str!("shared.js");
+
+const MANIFEST_JSON: &str = r##"{"name":"CowabungaAI","short_name":"CowabungaAI","start_url":"/","scope":"/","display":"standalone","background_color":"#0f1117","theme_color":"#0f1117","description":"Local-first AI chat with branching, tools, and multi-model orchestration","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]}"##;
+
+const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="CowabungaAI">
+  <rect width="512" height="512" rx="112" fill="#0f1117"/>
+  <path d="M96 248c40-48 80-48 120 0s80 48 120 0 64-40 80-16" fill="none" stroke="#4fd1c5" stroke-width="36" stroke-linecap="round"/>
+  <path d="M96 316c40-48 80-48 120 0s80 48 120 0 64-40 80-16" fill="none" stroke="#38bdf8" stroke-width="36" stroke-linecap="round"/>
+  <circle cx="256" cy="160" r="26" fill="#4fd1c5"/>
+</svg>"##;
+
+const SERVICE_WORKER_JS: &str = r#"var CACHE_NAME = 'cowabunga-shell-v3';
+var PRECACHE_URLS = [
+  '/style.css',
+  '/icon.svg',
+  '/app.js',
+  '/pack3_logic.js',
+  '/pack3_chat.js',
+  '/pack3_admin.js',
+  '/manifest.webmanifest'
+];
+var BYPASS_PREFIXES = ['/ui-api/', '/api/', '/login', '/logout', '/openai/'];
+
+self.addEventListener('install', function (event) {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(function (cache) {
+      return Promise.all(PRECACHE_URLS.map(function (url) {
+        return cache.add(url).catch(function () {});
+      }));
+    }).then(function () { return self.skipWaiting(); })
+  );
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(keys.map(function (key) {
+        if (key !== CACHE_NAME) return caches.delete(key);
+        return Promise.resolve(false);
+      }));
+    }).then(function () { return self.clients.claim(); })
+  );
+});
+
+function isBypassed(url, request) {
+  for (var i = 0; i < BYPASS_PREFIXES.length; i++) {
+    if (url.pathname.indexOf(BYPASS_PREFIXES[i]) === 0) return true;
+  }
+  var accept = request.headers.get('accept') || '';
+  if (accept.indexOf('text/event-stream') !== -1) return true;
+  return false;
+}
+
+function networkFirstNavigation(request) {
+  return fetch(request).then(function (response) {
+    if (response && response.ok) {
+      var clone = response.clone();
+      caches.open(CACHE_NAME).then(function (cache) {
+        cache.put('/', clone);
+      }).catch(function () {});
+    }
+    return response;
+  }).catch(function () {
+    return caches.match('/').then(function (cached) {
+      return cached || new Response('Offline', { status: 503, statusText: 'Offline' });
+    });
+  });
+}
+
+function networkFirstStatic(request) {
+  return fetch(request).then(function (response) {
+    if (response && response.ok) {
+      var clone = response.clone();
+      caches.open(CACHE_NAME).then(function (cache) {
+        cache.put(request, clone);
+      }).catch(function () {});
+    }
+    return response;
+  }).catch(function () {
+    return caches.match(request).then(function (cached) {
+      return cached || Response.error();
+    });
+  });
+}
+
+self.addEventListener('fetch', function (event) {
+  var request = event.request;
+  if (!request || request.method !== 'GET') return;
+  var url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (isBypassed(url, request)) return;
+
+  if (request.mode === 'navigate') {
+    event.respondWith(networkFirstNavigation(request));
+    return;
+  }
+  if (PRECACHE_URLS.indexOf(url.pathname) !== -1) {
+    event.respondWith(networkFirstStatic(request));
+  }
+});
+"#;
 
 const LOGIN_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
@@ -2950,7 +4482,101 @@ mod unit_tests {
         let cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
         assert_eq!(cfg.login_rate_limit, 15, "login rate limit value preserved");
         assert_eq!(cfg.max_sessions, MAX_SESSIONS);
+        assert_eq!(cfg.global_sem.available_permits(), 8);
+        assert_eq!(cfg.per_caller_concurrency, 6);
+        assert_eq!(cfg.chat_rate_limit, 90);
         assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
         assert!(cfg.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn response_format_allowlist_accepts_valid_and_rejects_invalid() {
+        let base = |rf: Value| {
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": rf
+            })
+        };
+        let obj_ok = build_allowlisted_payload(
+            &base(json!({"type": "json_object"})),
+            "m",
+            100,
+            32_000,
+            128_000,
+            32_768,
+            4096,
+        )
+        .expect("json_object response_format valid");
+        assert_eq!(obj_ok["response_format"]["type"], "json_object");
+
+        let schema_rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "summary_v1",
+                "description": "summary schema",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+            }
+        });
+        let js_ok =
+            build_allowlisted_payload(&base(schema_rf), "m", 100, 32_000, 128_000, 32_768, 4096)
+                .expect("json_schema response_format valid");
+        assert_eq!(
+            js_ok["response_format"]["json_schema"]["name"],
+            "summary_v1"
+        );
+        assert_eq!(
+            js_ok["response_format"]["json_schema"]["schema"]["type"],
+            "object"
+        );
+
+        for bad in [
+            json!("json_object"),
+            json!({"type": "text"}),
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {"name": "bad name!", "schema": {"type": "object"}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "", "schema": {"type": "object"}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "a".repeat(65), "schema": {"type": "object"}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": "not-object"}}),
+            json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": {"data": "x".repeat(33_000)}}}),
+        ] {
+            assert!(
+                build_allowlisted_payload(
+                    &base(bad.clone()),
+                    "m",
+                    100,
+                    32_000,
+                    128_000,
+                    32_768,
+                    4096,
+                )
+                .is_err(),
+                "expected response_format rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_html_escapes_token_messages_and_comments() {
+        let data = json!({
+            "title": "<script>alert(1)</script>",
+            "model": "m1",
+            "live": true,
+            "messages": [{"role": "user", "content": "<script>x</script>"}],
+            "comments": [{"author": "<b>eve</b>", "body": "<script>c</script>", "created_at": 1_700_000_000_000i64}]
+        });
+        let html = render_shared_html(&data, "a\"b");
+        assert!(html.contains("data-share-token=\"a&quot;b\""));
+        assert!(html.contains("data-live=\"true\""));
+        assert!(html.contains("id=\"shared-messages\""));
+        assert!(html.contains("id=\"shared-live-badge\""));
+        assert!(html.contains("id=\"shared-comments-list\""));
+        assert!(html.contains("<script src=\"/shared.js\" defer></script>"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<script>x</script>"));
+        assert!(!html.contains("<script>c</script>"));
+        assert!(!html.contains("<b>eve</b>"));
+        assert!(html.contains("&lt;script&gt;c&lt;/script&gt;"));
     }
 }

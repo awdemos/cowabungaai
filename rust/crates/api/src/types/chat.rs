@@ -293,6 +293,7 @@ impl ChatCompletionRequest {
                 ));
             }
         }
+        validate_response_format(self.extra.get("response_format"))?;
         Ok(())
     }
 
@@ -358,6 +359,69 @@ pub const MAX_TOOLS_BYTES: usize = 65_536;
 pub const MAX_TOOL_CALLS: usize = 16;
 pub const MAX_CONTENT_PARTS: usize = 16;
 pub const MAX_TOTAL_IMAGE_URL_CHARS: usize = 24_000_000;
+
+const MAX_RESPONSE_FORMAT_BYTES: usize = 65_536;
+const MAX_JSON_SCHEMA_BYTES: usize = 32_768;
+
+fn validate_response_format(value: Option<&Value>) -> Result<(), ApiError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(ApiError::InvalidRequest(
+            "response_format must be a JSON object".to_string(),
+        ));
+    };
+    let size = serde_json::to_string(value)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_RESPONSE_FORMAT_BYTES {
+        return Err(ApiError::InvalidRequest(
+            "response_format serialized size must not exceed 65536 bytes".to_string(),
+        ));
+    }
+    match obj.get("type").and_then(Value::as_str) {
+        Some("json_object") => Ok(()),
+        Some("json_schema") => {
+            let js = obj
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    ApiError::InvalidRequest(
+                        "response_format with type json_schema requires a json_schema object"
+                            .to_string(),
+                    )
+                })?;
+            let name_ok = js
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_safe_function_name);
+            if !name_ok {
+                return Err(ApiError::InvalidRequest(
+                    "response_format json_schema.name must match [A-Za-z0-9_-]{1,64}".to_string(),
+                ));
+            }
+            let Some(schema) = js.get("schema").filter(|s| s.is_object()) else {
+                return Err(ApiError::InvalidRequest(
+                    "response_format json_schema.schema must be an object".to_string(),
+                ));
+            };
+            let schema_size = serde_json::to_string(schema)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX);
+            if schema_size > MAX_JSON_SCHEMA_BYTES {
+                return Err(ApiError::InvalidRequest(
+                    "response_format json_schema.schema serialized size must not exceed 32768 bytes"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(ApiError::InvalidRequest(
+            "response_format.type must be \"json_object\" or \"json_schema\"".to_string(),
+        )),
+    }
+}
 
 fn is_safe_function_name(name: &str) -> bool {
     !name.is_empty()
@@ -667,5 +731,60 @@ mod extra_sampling_tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn response_format_validation_accepts_and_rejects_expected_shapes() {
+        assert!(
+            validate_body(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"}
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_body(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": null
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_body(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "my_schema-1",
+                        "schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                    }
+                }
+            }))
+            .is_ok()
+        );
+        for bad_rf in [
+            json!("json_object"),
+            json!({"type": "text"}),
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {"name": "bad name", "schema": {}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "", "schema": {}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": "not-object"}}),
+            json!({"type": "json_schema", "json_schema": {"name": "a".repeat(65), "schema": {}}}),
+            json!({"type": "json_object", "pad": "x".repeat(70_000)}),
+            json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": {"d": "x".repeat(33_000)}}}),
+        ] {
+            assert!(
+                validate_body(json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": bad_rf
+                }))
+                .is_err(),
+                "expected rejection for {bad_rf}"
+            );
+        }
     }
 }

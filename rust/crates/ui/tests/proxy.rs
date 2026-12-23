@@ -3440,3 +3440,1553 @@ async fn pack2_template_renders_all_required_ids_once_and_in_order() {
             > form_html.find("class=\"composer-attach-bar\"").unwrap()
     );
 }
+
+// Pack 3 UI server proxy, PWA, and shared page tests.
+
+struct P3MockCall {
+    method: String,
+    path: String,
+    bearer: Option<String>,
+    raw: Vec<u8>,
+    body: Option<Value>,
+}
+
+#[derive(Default)]
+struct P3MockState {
+    calls: Mutex<Vec<P3MockCall>>,
+}
+
+async fn p3_mock_fallback(State(st): State<Arc<P3MockState>>, req: Request) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let bearer = extract_bearer(req.headers());
+    let raw = to_bytes(req.into_body(), 64 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
+    st.calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(P3MockCall {
+            method: method.clone(),
+            path: path.clone(),
+            bearer: bearer.clone(),
+            raw: raw.to_vec(),
+            body: parsed.clone(),
+        });
+
+    if path == "/openai/v1/models" {
+        return axum::Json(json!({"data": [{"id": "model-1"}]})).into_response();
+    }
+    if path == "/api/v1/events" {
+        if bearer.as_deref() == Some("stream-unauthorized") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"error": {"message": "bad key"}})),
+            )
+                .into_response();
+        }
+        if bearer.is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(
+                "event: hello\ndata: {\"type\":\"hello\"}\n\ndata: {\"type\":\"chats_changed\"}\n\n",
+            ))
+            .unwrap();
+    }
+    if path == "/openai/v1/audio/speech" {
+        let input = parsed
+            .as_ref()
+            .and_then(|v| v.get("input"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if input.contains("FAIL_TTS") {
+            return (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(json!({"error": {"message": "tts sidecar failed"}})),
+            )
+                .into_response();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .body(Body::from(vec![
+                0x52, 0x49, 0x46, 0x46, 0x00, 0xff, 0x01, 0x7f, 0x80,
+            ]))
+            .unwrap();
+    }
+    if path == "/openai/v1/audio/transcriptions" {
+        return axum::Json(json!({"text": "transcribed hello", "extra": 1})).into_response();
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/shares/public/") {
+        if let Some(token) = rest.strip_suffix("/comments") {
+            if token == "c".repeat(32) || token == "e".repeat(31) + "c" {
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"error": {"message": "Share missing"}})),
+                )
+                    .into_response();
+            }
+            let author = parsed
+                .as_ref()
+                .and_then(|v| v.get("author"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let body_s = parsed
+                .as_ref()
+                .and_then(|v| v.get("body"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return (
+                StatusCode::CREATED,
+                axum::Json(json!({
+                    "ok": true,
+                    "comment": {"author": author, "body": body_s, "created_at": 1_700_000_000_000i64}
+                })),
+            )
+                .into_response();
+        }
+        if rest == "c".repeat(32) {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({"error": {"message": "Shared chat was not found"}})),
+            )
+                .into_response();
+        }
+        if rest == "d".repeat(32) {
+            return axum::Json(json!({
+                "title": "<script>alert(1)</script>",
+                "model": "<img src=x onerror=alert(2)>",
+                "live": true,
+                "messages": [
+                    {"role": "user", "content": "<script>window.pwned=1</script>", "model": "m1"},
+                    {"role": "assistant", "content": "ok", "sources": [{"title": "S", "url": "https://example.com"}]}
+                ],
+                "comments": [{"author": "<b>eve</b>", "body": "<script>alert(9)</script>", "created_at": 1_700_000_000_000i64}],
+                "created_at": 123,
+                "shared": true
+            }))
+            .into_response();
+        }
+        return axum::Json(json!({
+            "title": "Live share",
+            "model": "model-1",
+            "live": true,
+            "messages": [{"role": "user", "content": "hello world"}],
+            "comments": [{"author": "Alice", "body": "Nice chat", "created_at": 1_700_000_000_000i64}],
+            "created_at": 123,
+            "shared": true
+        }))
+        .into_response();
+    }
+    if path.ends_with("/run") && method == "POST" {
+        return (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({"ok": true, "started": true})),
+        )
+            .into_response();
+    }
+    axum::Json(json!({
+        "method": method,
+        "path": path,
+        "received": parsed
+    }))
+    .into_response()
+}
+
+struct P3Fixture {
+    router: Router,
+    mock_state: Arc<P3MockState>,
+    _mock_task: tokio::task::JoinHandle<()>,
+}
+
+impl P3Fixture {
+    async fn new() -> Self {
+        let mock_state = Arc::new(P3MockState::default());
+        let mock_router = Router::new()
+            .fallback(p3_mock_fallback)
+            .with_state(mock_state.clone());
+        let (base, task) = spawn_server(mock_router).await;
+        let router = build_router(make_cfg(&base));
+        Self {
+            router,
+            mock_state,
+            _mock_task: task,
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, String, Option<String>)> {
+        self.mock_state
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|c| (c.method.clone(), c.path.clone(), c.bearer.clone()))
+            .collect()
+    }
+
+    fn call_count(&self) -> usize {
+        self.mock_state
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn last_raw_len(&self) -> usize {
+        self.mock_state
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|c| c.raw.len())
+            .unwrap_or(0)
+    }
+
+    fn last_call_body(&self) -> Value {
+        self.mock_state
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .and_then(|c| c.body.clone())
+            .unwrap_or(Value::Null)
+    }
+
+    async fn req(
+        &self,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Response {
+        let mut b = req_builder(method, uri).header(header::CONTENT_TYPE, "application/json");
+        if let Some(k) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {k}"));
+        }
+        let body = body
+            .map(|v| Body::from(v.to_string()))
+            .unwrap_or_else(Body::empty);
+        self.router
+            .clone()
+            .oneshot(b.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn pack3_preferences_kv_feedback_and_admin_proxies_forward_bearer_and_validate() {
+    let fx = P3Fixture::new().await;
+
+    let r = fx
+        .req(
+            "PUT",
+            "/ui-api/preferences",
+            Some("user-a-key"),
+            Some(json!({"preferences": {"theme": "light", "fontSize": "large"}})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let jv = body_json(r).await;
+    assert_eq!(jv["path"], "/api/v1/preferences");
+    assert_eq!(jv["received"]["preferences"]["theme"], "light");
+
+    let r = fx
+        .req("GET", "/ui-api/preferences", Some("user-b-key"), None)
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/preferences");
+
+    // Cookie session auth also works and forwards session user's own API key.
+    let (_, cookie, _) = login_and_cookie(&fx.router, "user-b-key").await;
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/ui-api/preferences")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // KV whitelist allows persona/routing_rule/eval_suite/eval_run and rejects other kinds.
+    for kind in ["persona", "routing_rule", "eval_suite", "eval_run"] {
+        let r = fx
+            .req(
+                "PUT",
+                &format!("/ui-api/kv/{kind}/item-1"),
+                Some("user-a-key"),
+                Some(json!({"id": "item-1", "name": "Test"})),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::OK, "kv kind {kind} allowed");
+        assert_eq!(
+            body_json(r).await["path"],
+            format!("/api/v1/kv/{kind}/item-1")
+        );
+        let r = fx
+            .req(
+                "GET",
+                &format!("/ui-api/kv/{kind}"),
+                Some("user-a-key"),
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = fx
+            .req(
+                "DELETE",
+                &format!("/ui-api/kv/{kind}/item-1"),
+                Some("user-a-key"),
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let before = fx.call_count();
+    for bad_uri in [
+        "/ui-api/kv/schedule",
+        "/ui-api/kv/mcp_server/item-1",
+        "/ui-api/kv/admin/item-1",
+        "/ui-api/kv/persona/bad.id",
+        "/ui-api/kv/persona/..%2Fadmin",
+        "/ui-api/kv/persona/..%2F..%2Fpreferences",
+    ] {
+        for method in ["GET", "PUT", "DELETE"] {
+            let r = fx
+                .req(method, bad_uri, Some("user-a-key"), Some(json!({"a": 1})))
+                .await;
+            assert!(
+                r.status() == StatusCode::BAD_REQUEST
+                    || r.status() == StatusCode::NOT_FOUND
+                    || r.status() == StatusCode::METHOD_NOT_ALLOWED,
+                "bad kv uri {method} {bad_uri} status {}",
+                r.status()
+            );
+        }
+    }
+    assert_eq!(
+        fx.call_count(),
+        before,
+        "invalid kv paths never hit upstream"
+    );
+
+    // Unauthenticated request rejected.
+    let r = fx.req("GET", "/ui-api/preferences", None, None).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Cross-site POST rejected by CSRF middleware.
+    let csrf = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("PUT", "/ui-api/preferences")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer user-a-key")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // Feedback GET/PUT/export.
+    assert_eq!(
+        fx.req("GET", "/ui-api/feedback", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let r = fx
+        .req(
+            "PUT",
+            "/ui-api/feedback",
+            Some("user-a-key"),
+            Some(json!({"id": "k1", "rating": "up", "tags": ["accurate"]})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/feedback");
+    assert_eq!(
+        fx.req("GET", "/ui-api/feedback/export", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Admin overview & quotas.
+    assert_eq!(
+        fx.req("GET", "/ui-api/admin/overview", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/admin/quotas",
+            Some("user-a-key"),
+            Some(json!({"keyId": "key-1", "dailyRequests": 100, "dailyTokens": 5000})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/admin/quotas");
+
+    // Backup & restore.
+    assert_eq!(
+        fx.req("GET", "/ui-api/backup", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/restore",
+            Some("user-a-key"),
+            Some(json!({"version": 3, "preferences": {"theme": "dark"}, "kv": {}, "chats": []})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/restore");
+
+    // Verify per-user Bearer forwarded upstream (login calls use session key too).
+    let calls = fx.calls();
+    assert!(calls.contains(&(
+        "PUT".to_string(),
+        "/api/v1/preferences".to_string(),
+        Some("user-a-key".to_string())
+    )));
+    assert!(calls.contains(&(
+        "GET".to_string(),
+        "/api/v1/preferences".to_string(),
+        Some("user-b-key".to_string())
+    )));
+}
+
+#[tokio::test]
+async fn pack3_schedules_collections_mcp_openapi_sandbox_and_shares_routes() {
+    let fx = P3Fixture::new().await;
+
+    // Schedules CRUD + run with empty body and with {} body.
+    assert_eq!(
+        fx.req("GET", "/ui-api/schedules", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/schedules",
+            Some("user-a-key"),
+            Some(json!({"name": "Daily", "prompt": "hi", "intervalMinutes": 60})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "PUT",
+            "/ui-api/schedules/sched-1",
+            Some("user-a-key"),
+            Some(json!({"enabled": false})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "DELETE",
+            "/ui-api/schedules/sched-1",
+            Some("user-a-key"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Empty body POST with no content-type header.
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/schedules/sched-1/run")
+                .header(header::AUTHORIZATION, "Bearer user-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(body_json(r).await["started"], true);
+    assert_eq!(fx.last_raw_len(), 0);
+
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/schedules/sched-1/run",
+            Some("user-a-key"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(fx.last_raw_len(), 2);
+
+    // Path traversal in schedule id never reaches upstream.
+    let before = fx.call_count();
+    for bad_id in ["..%2Fadmin", "..%2F..%2Fkv", "bad$id"] {
+        let r = fx
+            .req(
+                "POST",
+                &format!("/ui-api/schedules/{bad_id}/run"),
+                Some("user-a-key"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "bad schedule id {bad_id}"
+        );
+    }
+    assert_eq!(fx.call_count(), before);
+
+    // Collections CRUD.
+    assert_eq!(
+        fx.req("GET", "/ui-api/collections", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/collections",
+            Some("user-a-key"),
+            Some(json!({"name": "Docs", "docIds": ["doc-1"]})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "PUT",
+            "/ui-api/collections/col-1",
+            Some("user-a-key"),
+            Some(json!({"name": "More"})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "DELETE",
+            "/ui-api/collections/col-1",
+            Some("user-a-key"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // MCP servers, test, tools/list, call.
+    assert_eq!(
+        fx.req("GET", "/ui-api/mcp/servers", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/mcp/servers",
+            Some("user-a-key"),
+            Some(json!({"name": "fs", "transport": "stdio", "command": "mcp-fs"})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "PUT",
+            "/ui-api/mcp/servers/mcp-1",
+            Some("user-a-key"),
+            Some(json!({"enabled": true})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "DELETE",
+            "/ui-api/mcp/servers/mcp-1",
+            Some("user-a-key"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    // MCP test with empty body and {} body.
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/mcp/servers/mcp-1/test")
+                .header(header::AUTHORIZATION, "Bearer user-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/mcp/servers/mcp-1/test");
+
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/mcp/servers/mcp-1/test",
+            Some("user-a-key"),
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/mcp/tools/list",
+            Some("user-a-key"),
+            Some(json!({"serverIds": ["mcp-1"]})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/mcp/call",
+            Some("user-a-key"),
+            Some(json!({"serverId": "mcp-1", "name": "read_file", "arguments": {"path": "a.txt"}})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["path"], "/api/v1/mcp/call");
+    assert_eq!(fx.last_call_body()["arguments"]["path"], "a.txt");
+
+    // Invalid MCP server id rejected.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/mcp/servers/..%2F..%2Fadmin/test",
+            Some("user-a-key"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // OpenAPI import, list, delete, call.
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/tools/openapi/import",
+            Some("user-a-key"),
+            Some(json!({"spec": {"openapi": "3.0.0", "paths": {}}, "baseUrl": "https://api.example.com"})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req("GET", "/ui-api/tools/openapi", Some("user-a-key"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "DELETE",
+            "/ui-api/tools/openapi/get_users",
+            Some("user-a-key"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/tools/openapi/call",
+            Some("user-a-key"),
+            Some(json!({"name": "get_users", "arguments": {"limit": 5}})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "DELETE",
+            "/ui-api/tools/openapi/bad%24name",
+            Some("user-a-key"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // run_code body validation and size cap (400 or 413).
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/tools/run_code",
+            Some("user-a-key"),
+            Some(json!({"code": "print(1)", "timeoutSecs": 10})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/tools/run_code",
+            Some("user-a-key"),
+            Some(json!({"code": "   "})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/tools/run_code",
+            Some("user-a-key"),
+            Some(json!({"code": "x".repeat(60_000)})),
+        )
+        .await;
+    assert!(r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::PAYLOAD_TOO_LARGE);
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/tools/run_code",
+            Some("user-a-key"),
+            Some(json!({"code": "print(1)", "pad": "x".repeat(300 * 1024)})),
+        )
+        .await;
+    assert!(r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Share PUT update + raw passthrough.
+    let r = fx
+        .req(
+            "PUT",
+            "/ui-api/shares/share-1",
+            Some("user-a-key"),
+            Some(json!({"thread": {"title": "T", "messages": [{"role": "user", "content": "hi"}]}, "live": true})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let jv = body_json(r).await;
+    assert_eq!(jv["path"], "/api/v1/shares/share-1");
+    assert_eq!(jv["received"]["live"], true);
+    assert_eq!(
+        fx.req(
+            "PUT",
+            "/ui-api/shares/bad%24id",
+            Some("user-a-key"),
+            Some(json!({"thread": {}}))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // create_share forwards live and threadId untouched.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/shares",
+            Some("user-a-key"),
+            Some(json!({
+                "thread": {"title": "Live", "messages": [{"role": "user", "content": "hi"}]},
+                "live": true,
+                "threadId": "thread-1"
+            })),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(fx.last_call_body()["live"], true);
+    assert_eq!(fx.last_call_body()["threadId"], "thread-1");
+}
+
+#[tokio::test]
+async fn pack3_audio_sse_web_search_rag_and_upload_proxies() {
+    let fx = P3Fixture::new().await;
+
+    // Binary speech proxy passes bytes and content-type.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/audio/speech",
+            Some("user-a-key"),
+            Some(json!({"input": "Hello world", "voice": "af_heart", "speed": 1.1})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "audio/wav"
+    );
+    assert_eq!(
+        r.headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    let bytes = to_bytes(r.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(
+        bytes.as_ref(),
+        &[0x52, 0x49, 0x46, 0x46, 0x00, 0xff, 0x01, 0x7f, 0x80]
+    );
+    assert_eq!(fx.last_call_body()["voice"], "af_heart");
+
+    // Speech non-2xx forwards upstream status with scrubbed error JSON.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/audio/speech",
+            Some("user-a-key"),
+            Some(json!({"input": "FAIL_TTS please"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(r).await["error"]["message"], "tts sidecar failed");
+
+    // Invalid speech fields rejected without upstream calls.
+    let before = fx.call_count();
+    for bad in [
+        json!({"input": ""}),
+        json!({"input": "   "}),
+        json!({"input": "x".repeat(8001)}),
+        json!({"input": "ok", "voice": "bad voice!"}),
+        json!({"input": "ok", "voice": "a".repeat(61)}),
+        json!({"input": "ok", "speed": 0.1}),
+        json!({"input": "ok", "speed": 3.0}),
+        json!({"input": "ok", "speed": "fast"}),
+    ] {
+        let r = fx
+            .req(
+                "POST",
+                "/ui-api/audio/speech",
+                Some("user-a-key"),
+                Some(bad),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(fx.call_count(), before);
+
+    // Transcriptions validation and JSON passthrough.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/audio/transcriptions",
+            Some("user-a-key"),
+            Some(json!({"audioBase64": "UklGRg==", "mimeType": "audio/wav", "language": "en"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["text"], "transcribed hello");
+    assert_eq!(
+        body_json(
+            fx.req(
+                "POST",
+                "/ui-api/audio/transcriptions",
+                Some("user-a-key"),
+                Some(json!({"audioBase64": ""}))
+            )
+            .await
+        )
+        .await["error"]["code"],
+        "invalid_audio"
+    );
+    assert_eq!(
+        fx.req(
+            "POST",
+            "/ui-api/audio/transcriptions",
+            Some("user-a-key"),
+            Some(json!({"mimeType": "audio/wav"}))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // SSE events proxy streams upstream events with proper headers and Bearer auth.
+    let r = fx
+        .req("GET", "/ui-api/events", Some("user-a-key"), None)
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/event-stream"
+    );
+    assert_eq!(
+        r.headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-cache"
+    );
+    assert_eq!(
+        r.headers()
+            .get("x-accel-buffering")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no"
+    );
+    let sse_text =
+        String::from_utf8(to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(sse_text.contains("{\"type\":\"hello\"}"));
+    assert!(sse_text.contains("chats_changed"));
+    assert_eq!(
+        fx.req("GET", "/ui-api/events", None, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fx.req("GET", "/ui-api/events", Some("stream-unauthorized"), None)
+            .await
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // Web search depth options forwarded raw when valid; rejected when invalid.
+    let ws_body = json!({
+        "query": "rust axum",
+        "max_results": 5,
+        "allowed_domains": ["docs.rs", "github.com"],
+        "blocked_domains": ["spam.example"],
+        "time_range": "month",
+        "fetch_full": true,
+        "redact_pii": true
+    });
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/tools/web_search",
+            Some("user-a-key"),
+            Some(ws_body.clone()),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let fwd = body_json(r).await;
+    assert_eq!(fwd["path"], "/api/v1/tools/web_search");
+    assert_eq!(fwd["received"], ws_body);
+
+    let before = fx.call_count();
+    for bad in [
+        json!({"query": "q", "allowed_domains": ["bad domain.com"]}),
+        json!({"query": "q", "allowed_domains": ["a".repeat(101)]}),
+        json!({"query": "q", "blocked_domains": (0..21).map(|i| format!("d{i}.com")).collect::<Vec<_>>()}),
+        json!({"query": "q", "time_range": "decade"}),
+        json!({"query": "q", "fetch_full": "yes"}),
+        json!({"query": "q", "redact_pii": 1}),
+        json!({"query": "q", "max_results": 9}),
+    ] {
+        let r = fx
+            .req(
+                "POST",
+                "/ui-api/tools/web_search",
+                Some("user-a-key"),
+                Some(bad),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(fx.call_count(), before);
+
+    // RAG collection_ids and use_embeddings validation + raw forwarding.
+    let rag_body = json!({
+        "query": "find this",
+        "top_k": 4,
+        "doc_ids": ["doc-1"],
+        "collection_ids": ["col-1", "col-2"],
+        "use_embeddings": false
+    });
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/rag/query",
+            Some("user-a-key"),
+            Some(rag_body.clone()),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["received"], rag_body);
+
+    let before = fx.call_count();
+    for bad in [
+        json!({"query": "q", "collection_ids": ["bad.id"]}),
+        json!({"query": "q", "collection_ids": (0..21).map(|i| format!("col-{i}")).collect::<Vec<_>>()}),
+        json!({"query": "q", "collection_ids": "col-1"}),
+        json!({"query": "q", "use_embeddings": "true"}),
+    ] {
+        let r = fx
+            .req("POST", "/ui-api/rag/query", Some("user-a-key"), Some(bad))
+            .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(fx.call_count(), before);
+
+    // Upload forwards upstream response including embeddings flag whole.
+    let up = Router::new().fallback(|req: Request| async move {
+        if req.uri().path() == "/api/v1/files" && req.method() == "POST" {
+            return axum::Json(json!({"id": "doc-1", "name": "a.txt", "embeddings": true}))
+                .into_response();
+        }
+        axum::Json(json!({"data": []})).into_response()
+    });
+    let (base, _task) = spawn_server(up).await;
+    let router = build_router(make_cfg(&base));
+    let r = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/files")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer user-a-key")
+                .body(Body::from(
+                    json!({"name": "a.txt", "content_text": "hello"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["embeddings"], true);
+
+    // Upload 2MB body cap enforced.
+    let huge =
+        json!({"name": "a.txt", "content_text": "ok", "pad": "x".repeat(2 * 1024 * 1024 + 1024)});
+    let r = router
+        .oneshot(
+            req_builder("POST", "/ui-api/files")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer user-a-key")
+                .body(Body::from(huge.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn pack3_public_comments_rate_limit_validation_and_passthrough() {
+    let fx = P3Fixture::new().await;
+    let token = "a".repeat(32);
+
+    // Invalid token format returns 404 and never reaches upstream.
+    let r = fx
+        .req(
+            "POST",
+            "/ui-api/public-shares/badtoken/comments",
+            None,
+            Some(json!({"author": "A", "body": "hello"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(fx.call_count(), 0);
+
+    // Valid comment without auth cookie/Bearer works; empty author defaults to Guest.
+    let r = fx
+        .req(
+            "POST",
+            &format!("/ui-api/public-shares/{token}/comments"),
+            None,
+            Some(json!({"author": "   ", "body": "  Great thread!  "})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let jv = body_json(r).await;
+    assert_eq!(jv["ok"], true);
+    assert_eq!(jv["comment"]["author"], "Guest");
+    assert_eq!(jv["comment"]["body"], "Great thread!");
+
+    // Upstream receives no Authorization header.
+    {
+        let guard = fx
+            .mock_state
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard[0].bearer, None);
+        assert_eq!(
+            guard[0].path,
+            format!("/api/v1/shares/public/{token}/comments")
+        );
+    }
+
+    // Invalid bodies rejected 400.
+    for bad in [
+        json!({"author": "A", "body": ""}),
+        json!({"author": "A"}),
+        json!({"author": "x".repeat(61), "body": "hi"}),
+        json!({"body": "x".repeat(2001)}),
+    ] {
+        let r = fx
+            .req(
+                "POST",
+                &format!("/ui-api/public-shares/{token}/comments"),
+                None,
+                Some(bad),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Public share GET proxy passes live and comments untouched.
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/ui-api/public-shares/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let jv = body_json(r).await;
+    assert_eq!(jv["live"], true);
+    assert_eq!(jv["comments"][0]["author"], "Alice");
+
+    // CSRF protection applies to public comments too.
+    let csrf = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("POST", &format!("/ui-api/public-shares/{token}/comments"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from("{\"body\":\"hi\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // Per-token rate limit: fresh token so only these attempts count.
+    let rl_token = "b".repeat(32);
+    for i in 0..15 {
+        let r = fx
+            .req(
+                "POST",
+                &format!("/ui-api/public-shares/{rl_token}/comments"),
+                None,
+                Some(json!({"body": format!("comment {i}")})),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::CREATED, "comment {i} within limit");
+    }
+    let r = fx
+        .req(
+            "POST",
+            &format!("/ui-api/public-shares/{rl_token}/comments"),
+            None,
+            Some(json!({"body": "one too many"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Upstream 404 for unknown/revoked share token is forwarded as 404.
+    let revoked = "c".repeat(32);
+    let r = fx
+        .req(
+            "POST",
+            &format!("/ui-api/public-shares/{revoked}/comments"),
+            None,
+            Some(json!({"body": "hello"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pack3_shared_page_live_comments_and_xss_safety() {
+    let fx = P3Fixture::new().await;
+    let token = "a".repeat(32);
+
+    let page = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(&format!("data-share-token=\"{token}\"")));
+    assert!(html.contains("data-live=\"true\""));
+    assert!(html.contains("id=\"shared-live-badge\""));
+    assert!(html.contains("<section class=\"share-messages\" id=\"shared-messages\">"));
+    assert!(html.contains("id=\"shared-comments\""));
+    assert!(html.contains("id=\"shared-comments-list\""));
+    assert!(html.contains("id=\"shared-comment-form\""));
+    assert!(html.contains("id=\"shared-comment-author\""));
+    assert!(html.contains("id=\"shared-comment-body\""));
+    assert!(html.contains("id=\"shared-comment-submit\""));
+    assert!(html.contains("id=\"shared-comment-status\""));
+    assert!(html.contains("Alice"));
+    assert!(html.contains("Nice chat"));
+    assert!(html.contains("<script src=\"/shared.js\" defer></script>"));
+    assert!(html.contains("© 2026 CowauingaAI"));
+    assert!(html.contains("<a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a>"));
+
+    // XSS token page escapes message and comment content in initial server render.
+    let xss_token = "d".repeat(32);
+    let xpage = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{xss_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xpage.status(), StatusCode::OK);
+    let xhtml = String::from_utf8(
+        to_bytes(xpage.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for payload in [
+        "<script>alert(1)</script>",
+        "<script>window.pwned=1</script>",
+        "<script>alert(9)</script>",
+        "<b>eve</b>",
+        "<img src=x onerror=alert(2)>",
+    ] {
+        assert!(
+            !xhtml.contains(payload),
+            "raw XSS payload leaked: {payload}"
+        );
+    }
+    assert!(xhtml.contains("&lt;script&gt;window.pwned=1&lt;/script&gt;"));
+    assert!(xhtml.contains("&lt;b&gt;eve&lt;/b&gt;"));
+    assert!(xhtml.contains("&lt;script&gt;alert(9)&lt;/script&gt;"));
+    assert!(xhtml.contains("data-share-token=\""));
+}
+
+#[tokio::test]
+async fn pack3_pwa_and_static_routes_and_index_head_and_scripts() {
+    let fx = P3Fixture::new().await;
+
+    for path in [
+        "/pack3_logic.js",
+        "/pack3_chat.js",
+        "/pack3_admin.js",
+        "/shared.js",
+    ] {
+        let r = fx
+            .router
+            .clone()
+            .oneshot(req_builder("GET", path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "static JS {path}");
+        assert_eq!(
+            r.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            r.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-cache"
+        );
+    }
+
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/shared.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let shared_js =
+        String::from_utf8(to_bytes(r.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(
+        !shared_js.contains("innerHTML"),
+        "shared.js must never use innerHTML"
+    );
+    assert!(!shared_js.contains('\u{2014}'));
+
+    let r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/manifest.webmanifest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/manifest+json"
+    );
+    let manifest: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(manifest["name"], "CowabungaAI");
+    assert_eq!(manifest["display"], "standalone");
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["icons"][0]["src"], "/icon.svg");
+
+    let r = fx
+        .router
+        .clone()
+        .oneshot(req_builder("GET", "/icon.svg").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/svg+xml"
+    );
+    let svg = String::from_utf8(to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(svg.contains("viewBox=\"0 0 512 512\""));
+    assert!(!svg.contains("<script"));
+
+    let r = fx
+        .router
+        .clone()
+        .oneshot(req_builder("GET", "/sw.js").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        r.headers()
+            .get("service-worker-allowed")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/"
+    );
+    assert_eq!(
+        r.headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-cache"
+    );
+    let sw = String::from_utf8(to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(sw.contains("cowabunga-shell-v3"));
+    assert!(sw.contains("'/style.css'"));
+    assert!(sw.contains("'/icon.svg'"));
+    assert!(sw.contains("'/app.js'"));
+    assert!(sw.contains("'/pack3_logic.js'"));
+    assert!(sw.contains("'/pack3_chat.js'"));
+    assert!(sw.contains("'/pack3_admin.js'"));
+    assert!(sw.contains("'/manifest.webmanifest'"));
+    assert!(sw.contains("request.method !== 'GET'"));
+    assert!(sw.contains("'/ui-api/'"));
+    assert!(sw.contains("'/api/'"));
+    assert!(sw.contains("text/event-stream"));
+    assert!(sw.contains("cache.put('/', clone)"));
+    assert!(!sw.contains("cache.put('/ui-api"));
+    assert!(!sw.contains('\u{2014}'));
+
+    // Public PWA routes work without session; index requires login and includes head tags and scripts.
+    let unauth_index = fx
+        .router
+        .clone()
+        .oneshot(req_builder("GET", "/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth_index.status(), StatusCode::SEE_OTHER);
+
+    let (_, cookie, _) = login_and_cookie(&fx.router, "good-key").await;
+    let page = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for marker in [
+        "<link rel=\"manifest\" href=\"/manifest.webmanifest\"",
+        "<meta name=\"theme-color\" content=\"#0f1117\"",
+        "<link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\"",
+        "<link rel=\"apple-touch-icon\" href=\"/icon.svg\"",
+        "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\"",
+        "id=\"incognito-toggle\"",
+        "id=\"command-palette-btn\"",
+    ] {
+        assert!(html.contains(marker), "index missing {marker}");
+    }
+
+    let app_pos = html
+        .find("<script src=\"/app.js\" type=\"module\"></script>")
+        .unwrap();
+    let logic_pos = html
+        .find("<script src=\"/pack3_logic.js\" type=\"module\"></script>")
+        .unwrap();
+    let chat_pos = html
+        .find("<script src=\"/pack3_chat.js\" type=\"module\"></script>")
+        .unwrap();
+    let admin_pos = html
+        .find("<script src=\"/pack3_admin.js\" type=\"module\"></script>")
+        .unwrap();
+    let guard_pos = html.find("window.__cbComposerGuard").unwrap();
+    assert!(
+        guard_pos < app_pos && app_pos < logic_pos && logic_pos < chat_pos && chat_pos < admin_pos
+    );
+
+    let css_r = fx
+        .router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/style.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let css = String::from_utf8(
+        to_bytes(css_r.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!css.contains('\u{2014}'));
+    assert!(css.contains(".wide-dialog"));
+    assert!(css.contains("@media print"));
+}
+
+#[test]
+fn allowlist_response_format_validation_and_tools_cap() {
+    let call =
+        |body: Value| build_allowlisted_payload(&body, "m", 100, 32_000, 128_000, 32_768, 4096);
+    let base = |rf: Value| json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "response_format": rf});
+
+    let ok_obj = call(base(json!({"type": "json_object"}))).unwrap();
+    assert_eq!(ok_obj["response_format"], json!({"type": "json_object"}));
+
+    let ok_schema = call(base(json!({
+        "type": "json_schema",
+        "json_schema": {"name": "Schema-1_ok", "schema": {"type": "object", "properties": {"x": {"type": "integer"}}}}
+    })))
+    .unwrap();
+    assert_eq!(
+        ok_schema["response_format"]["json_schema"]["name"],
+        "Schema-1_ok"
+    );
+
+    for bad in [
+        json!({"type": "invalid"}),
+        json!({"type": "json_schema", "json_schema": {"name": "bad name", "schema": {}}}),
+        json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": []}}),
+        json!({"type": "json_schema", "json_schema": {"name": "ok", "schema": {"pad": "y".repeat(33_000)}}}),
+    ] {
+        assert!(call(base(bad)).is_err());
+    }
+
+    // tools limit stays at 16.
+    let tools_17: Vec<Value> = (0..17)
+        .map(|i| json!({"type": "function", "function": {"name": format!("fn_{i}"), "parameters": {"type": "object"}}}))
+        .collect();
+    assert!(
+        call(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools_17
+        }))
+        .is_err()
+    );
+}

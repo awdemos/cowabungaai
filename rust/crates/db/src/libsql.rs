@@ -11,13 +11,26 @@ use sha2::Digest;
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::storage::{
-    ApiKeyRecord, ApiKeySummary, MAX_ACTIVE_KEYS_PER_USER, MAX_WEBUI_CHATS_RETURNED,
-    MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow, WebuiChatWrite, WebuiDocRow,
+    ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
+    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow,
+    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
 };
 
 /// Busy timeout applied to every local libSQL connection so concurrent
 /// writers/migrators wait for locks instead of failing with `database is locked`.
 pub const LOCAL_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_KV_PAYLOAD_BYTES: usize = 4_000_000;
+const MAX_KV_ROWS_PER_KIND: i64 = 2000;
+const MAX_EMBEDDINGS_BYTES: usize = 12_000_000;
+const MAX_COMMENTS_PER_SHARE: i64 = 500;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Open a local libSQL connection with `busy_timeout` configured (`>= 5s`).
 pub fn connect_local(db: &libsql::Database) -> Result<libsql::Connection, StorageError> {
@@ -315,10 +328,35 @@ impl Storage for LibsqlStorage {
         payload_json: &str,
         created_at_ms: i64,
     ) -> Result<(), StorageError> {
+        self.insert_share_full(
+            user_id,
+            id,
+            token_hash,
+            title,
+            payload_json,
+            created_at_ms,
+            false,
+            None,
+        )
+        .await
+    }
+
+    async fn insert_share_full(
+        &self,
+        user_id: &str,
+        id: &str,
+        token_hash: &str,
+        title: &str,
+        payload_json: &str,
+        created_at_ms: i64,
+        live: bool,
+        thread_id: Option<String>,
+    ) -> Result<(), StorageError> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO webui_shares (id, token_hash, user_id, title, payload, created_at, is_active) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+            "INSERT INTO webui_shares \
+             (id, token_hash, user_id, title, payload, created_at, is_active, live, thread_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
             libsql::params![
                 id.to_string(),
                 token_hash.to_string(),
@@ -326,6 +364,8 @@ impl Storage for LibsqlStorage {
                 title.to_string(),
                 payload_json.to_string(),
                 created_at_ms,
+                live as i64,
+                thread_id,
             ],
         )
         .await?;
@@ -339,7 +379,7 @@ impl Storage for LibsqlStorage {
         let conn = self.connect()?;
         let mut rows = conn
             .query(
-                "SELECT id, user_id, title, payload, created_at, is_active \
+                "SELECT id, user_id, title, payload, created_at, is_active, live, thread_id \
                  FROM webui_shares WHERE token_hash = ?1 AND is_active = 1 LIMIT 1",
                 [token_hash.to_string()],
             )
@@ -354,7 +394,7 @@ impl Storage for LibsqlStorage {
         let conn = self.connect()?;
         let mut rows = conn
             .query(
-                "SELECT id, user_id, title, payload, created_at, is_active \
+                "SELECT id, user_id, title, payload, created_at, is_active, live, thread_id \
                  FROM webui_shares WHERE user_id = ?1 \
                  ORDER BY created_at DESC, id DESC LIMIT 100",
                 [user_id.to_string()],
@@ -474,13 +514,500 @@ impl Storage for LibsqlStorage {
 
     async fn delete_webui_document(&self, user_id: &str, id: &str) -> Result<bool, StorageError> {
         let conn = self.connect()?;
-        let changed = conn
-            .execute(
-                "DELETE FROM webui_documents WHERE user_id = ?1 AND id = ?2",
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<bool, StorageError> = async {
+            let changed = tx
+                .execute(
+                    "DELETE FROM webui_documents WHERE user_id = ?1 AND id = ?2",
+                    libsql::params![user_id.to_string(), id.to_string()],
+                )
+                .await?;
+            tx.execute(
+                "DELETE FROM webui_doc_embeddings WHERE user_id = ?1 AND doc_id = ?2",
                 libsql::params![user_id.to_string(), id.to_string()],
             )
             .await?;
+            Ok(changed > 0)
+        }
+        .await;
+        match step {
+            Ok(deleted) => {
+                tx.commit().await?;
+                Ok(deleted)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn upsert_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+        payload_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        if payload_json.len() > MAX_KV_PAYLOAD_BYTES {
+            return Err(StorageError::Conflict("limit exceeded".to_string()));
+        }
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<(), StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT EXISTS(SELECT 1 FROM webui_kv WHERE user_id = ?1 AND kind = ?2 AND id = ?3) \
+                     OR (SELECT COUNT(*) FROM webui_kv WHERE user_id = ?1 AND kind = ?2) < ?4",
+                    libsql::params![
+                        user_id.to_string(),
+                        kind.to_string(),
+                        id.to_string(),
+                        MAX_KV_ROWS_PER_KIND
+                    ],
+                )
+                .await?;
+            let allowed: i64 = match rows.next().await? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            };
+            drop(rows);
+            if allowed == 0 {
+                return Err(StorageError::Conflict("item limit exceeded".to_string()));
+            }
+            tx.execute(
+                "INSERT INTO webui_kv (user_id, kind, id, updated_at, payload) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(user_id, kind, id) DO UPDATE SET \
+                 updated_at = excluded.updated_at, payload = excluded.payload",
+                libsql::params![
+                    user_id.to_string(),
+                    kind.to_string(),
+                    id.to_string(),
+                    updated_at_ms,
+                    payload_json.to_string(),
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<WebuiKvRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT user_id, kind, id, updated_at, payload FROM webui_kv \
+                 WHERE user_id = ?1 AND kind = ?2 AND id = ?3 LIMIT 1",
+                libsql::params![user_id.to_string(), kind.to_string(), id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(kv_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+    ) -> Result<Vec<WebuiKvRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT user_id, kind, id, updated_at, payload FROM webui_kv \
+                 WHERE user_id = ?1 AND kind = ?2 \
+                 ORDER BY updated_at DESC, id ASC LIMIT 2000",
+                libsql::params![user_id.to_string(), kind.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(kv_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn delete_webui_kv(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM webui_kv WHERE user_id = ?1 AND kind = ?2 AND id = ?3",
+                libsql::params![user_id.to_string(), kind.to_string(), id.to_string()],
+            )
+            .await?;
         Ok(changed > 0)
+    }
+
+    async fn list_kv_by_kind_all_users(
+        &self,
+        kind: &str,
+        limit: i64,
+    ) -> Result<Vec<WebuiKvRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT user_id, kind, id, updated_at, payload FROM webui_kv \
+                 WHERE kind = ?1 \
+                 ORDER BY updated_at ASC, user_id ASC, id ASC LIMIT ?2",
+                libsql::params![kind.to_string(), limit.max(0)],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(kv_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn save_doc_embeddings(
+        &self,
+        user_id: &str,
+        doc_id: &str,
+        embeddings_json: &str,
+    ) -> Result<(), StorageError> {
+        if embeddings_json.len() > MAX_EMBEDDINGS_BYTES {
+            return Err(StorageError::Conflict("limit exceeded".to_string()));
+        }
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<(), StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT 1 FROM webui_documents WHERE user_id = ?1 AND id = ?2 LIMIT 1",
+                    libsql::params![user_id.to_string(), doc_id.to_string()],
+                )
+                .await?;
+            let exists = rows.next().await?.is_some();
+            drop(rows);
+            if !exists {
+                return Err(StorageError::NotFound);
+            }
+            tx.execute(
+                "INSERT INTO webui_doc_embeddings (user_id, doc_id, embeddings_json, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(user_id, doc_id) DO UPDATE SET \
+                 embeddings_json = excluded.embeddings_json, updated_at = excluded.updated_at",
+                libsql::params![
+                    user_id.to_string(),
+                    doc_id.to_string(),
+                    embeddings_json.to_string(),
+                    now_ms()
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_doc_embeddings(
+        &self,
+        user_id: &str,
+        doc_ids: &[String],
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        if doc_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT doc_id, embeddings_json FROM webui_doc_embeddings WHERE user_id = ?1",
+                [user_id.to_string()],
+            )
+            .await?;
+        let mut by_id = std::collections::HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            by_id.insert(id, json);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for id in doc_ids {
+            if seen.insert(id.as_str()) {
+                if let Some(json) = by_id.get(id) {
+                    out.push((id.clone(), json.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn update_share_payload(
+        &self,
+        user_id: &str,
+        id: &str,
+        title: &str,
+        payload_json: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "UPDATE webui_shares SET title = ?3, payload = ?4 \
+                 WHERE id = ?1 AND user_id = ?2 AND is_active = 1",
+                libsql::params![
+                    id.to_string(),
+                    user_id.to_string(),
+                    title.to_string(),
+                    payload_json.to_string()
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn insert_webui_comment(&self, row: WebuiCommentRow) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<(), StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM webui_comments WHERE share_id = ?1",
+                    [row.share_id.clone()],
+                )
+                .await?;
+            let count: i64 = match rows.next().await? {
+                Some(r) => r.get(0)?,
+                None => 0,
+            };
+            drop(rows);
+            if count >= MAX_COMMENTS_PER_SHARE {
+                return Err(StorageError::Conflict("limit exceeded".to_string()));
+            }
+            tx.execute(
+                "INSERT INTO webui_comments (id, share_id, author, body, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                libsql::params![row.id, row.share_id, row.author, row.body, row.created_at],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn list_webui_comments(
+        &self,
+        share_id: &str,
+    ) -> Result<Vec<WebuiCommentRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT id, share_id, author, body, created_at FROM webui_comments \
+                 WHERE share_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 500",
+                [share_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(WebuiCommentRow {
+                id: row.get(0)?,
+                share_id: row.get(1)?,
+                author: row.get(2)?,
+                body: row.get(3)?,
+                created_at: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn record_api_usage_tokens(
+        &self,
+        key_id: &str,
+        owner_user_id: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO api_usage_daily \
+             (key_id, owner_user_id, day, requests, prompt_tokens, completion_tokens) \
+             VALUES (?1, ?2, strftime('%Y-%m-%d', 'now'), 1, ?3, ?4) \
+             ON CONFLICT(key_id, day) DO UPDATE SET \
+             requests = requests + 1, \
+             prompt_tokens = prompt_tokens + excluded.prompt_tokens, \
+             completion_tokens = completion_tokens + excluded.completion_tokens",
+            libsql::params![
+                key_id.to_string(),
+                owner_user_id.to_string(),
+                prompt_tokens.max(0),
+                completion_tokens.max(0)
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_api_usage_today(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<ApiUsageRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT key_id, day, requests, prompt_tokens, completion_tokens \
+                 FROM api_usage_daily \
+                 WHERE owner_user_id = ?1 AND day = strftime('%Y-%m-%d', 'now') \
+                 ORDER BY key_id ASC",
+                [owner_user_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(ApiUsageRow {
+                key_id: row.get(0)?,
+                day: row.get(1)?,
+                requests: row.get(2)?,
+                prompt_tokens: row.get(3)?,
+                completion_tokens: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn set_api_key_quota(
+        &self,
+        owner_user_id: &str,
+        key_id: &str,
+        daily_requests: i64,
+        daily_tokens: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<bool, StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT 1 FROM api_keys WHERE id = ?1 AND user_id = ?2 LIMIT 1",
+                    libsql::params![key_id.to_string(), owner_user_id.to_string()],
+                )
+                .await?;
+            let owned = rows.next().await?.is_some();
+            drop(rows);
+            if !owned {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO api_key_quotas (key_id, owner_user_id, daily_requests, daily_tokens) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(key_id) DO UPDATE SET \
+                 owner_user_id = excluded.owner_user_id, \
+                 daily_requests = excluded.daily_requests, \
+                 daily_tokens = excluded.daily_tokens",
+                libsql::params![
+                    key_id.to_string(),
+                    owner_user_id.to_string(),
+                    daily_requests.max(0),
+                    daily_tokens.max(0)
+                ],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        match step {
+            Ok(owned) => {
+                tx.commit().await?;
+                Ok(owned)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_api_key_quota(&self, key_id: &str) -> Result<Option<KeyQuotaRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT key_id, daily_requests, daily_tokens FROM api_key_quotas WHERE key_id = ?1",
+                [key_id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(KeyQuotaRow {
+                key_id: row.get(0)?,
+                daily_requests: row.get(1)?,
+                daily_tokens: row.get(2)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_api_key_quotas(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<KeyQuotaRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT key_id, daily_requests, daily_tokens FROM api_key_quotas \
+                 WHERE owner_user_id = ?1 ORDER BY key_id ASC",
+                [owner_user_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(KeyQuotaRow {
+                key_id: row.get(0)?,
+                daily_requests: row.get(1)?,
+                daily_tokens: row.get(2)?,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -510,6 +1037,18 @@ fn share_from_row(row: &libsql::Row) -> Result<ShareRow, libsql::Error> {
         payload_json: row.get(3)?,
         created_at: row.get(4)?,
         is_active: row.get::<i64>(5)? != 0,
+        live: row.get::<i64>(6)? != 0,
+        thread_id: row.get(7)?,
+    })
+}
+
+fn kv_from_row(row: &libsql::Row) -> Result<WebuiKvRow, libsql::Error> {
+    Ok(WebuiKvRow {
+        user_id: row.get(0)?,
+        kind: row.get(1)?,
+        id: row.get(2)?,
+        updated_at: row.get(3)?,
+        payload_json: row.get(4)?,
     })
 }
 

@@ -3,6 +3,7 @@
 // DOM initialization only runs in a browser environment.
 
 export const STORAGE_KEY = 'cowabunga_ui_threads_v1';
+export const DRAFTS_STORAGE_KEY = 'cowabunga:drafts:v1';
 export const DEFAULT_CONTEXT_WINDOW = 262144;
 export const STORAGE_VERSION = 1;
 export const REASONING_EFFORTS = ['low', 'high', 'xhigh', 'off', 'none'];
@@ -697,6 +698,8 @@ export function applyStreamPayload(state, payload) {
     const delta = first.delta && typeof first.delta === 'object' ? first.delta : {};
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
       state.reasoning += delta.reasoning_content;
+    } else if (typeof delta.reasoning === 'string' && delta.reasoning) {
+      state.reasoning += delta.reasoning;
     }
     if (typeof delta.content === 'string' && delta.content) {
       state.content += delta.content;
@@ -1377,6 +1380,8 @@ export function buildChatRequestBody({
   tools = null,
   toolChoice = undefined,
   messagesOverride = null,
+  responseFormat = null,
+  extraBody = null,
 }) {
   if (maxTokens !== undefined && maxTokens !== null) {
     const m = Number(maxTokens);
@@ -1444,6 +1449,15 @@ export function buildChatRequestBody({
     body.tools = tools.slice(0, 16);
     body.tool_choice = toolChoice ?? 'auto';
   }
+  if (responseFormat !== null && responseFormat !== undefined && responseFormat !== '') {
+    body.response_format = responseFormat;
+  }
+  if (extraBody && typeof extraBody === 'object' && !Array.isArray(extraBody)) {
+    for (const [key, value] of Object.entries(extraBody)) {
+      if (key === 'messages' || key === 'model' || key === 'stream' || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (value !== undefined) body[key] = value;
+    }
+  }
   Object.defineProperties(body, {
     omittedTurns: { value: budgeted.omittedTurns, enumerable: false },
     promptTokens: { value: budgeted.promptTokens, enumerable: false },
@@ -1480,7 +1494,13 @@ export function sanitizeUserPreferences(raw) {
   const mt = r.maxTokens === '' || r.maxTokens === null || r.maxTokens === undefined ? NaN : Number(r.maxTokens);
   const t = r.temperature === '' || r.temperature === null || r.temperature === undefined ? NaN : Number(r.temperature);
   const p = r.topP === '' || r.topP === null || r.topP === undefined ? NaN : Number(r.topP);
+  const extra = {};
+  for (const [key, val] of Object.entries(r)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    extra[key] = val;
+  }
   return {
+    ...extra,
     maxTokens: Number.isInteger(mt) && mt >= 1 && mt <= 32768 ? mt : 4096,
     temperature: Number.isFinite(t) && t >= 0 && t <= 2 ? t : null,
     topP: Number.isFinite(p) && p > 0 && p <= 1 ? p : null,
@@ -2026,7 +2046,7 @@ export function mergeServerAndLocalThreads(localThreads, serverThreads, tombston
   const tombstones = new Set((Array.isArray(tombstoneIds) ? tombstoneIds : []).map((id) => String(id)));
   const byId = new Map();
   const consider = (item) => {
-    if (!item || typeof item.id !== 'string' || !item.id || tombstones.has(item.id)) return;
+    if (!item || typeof item.id !== 'string' || !item.id || item.incognito === true || tombstones.has(item.id)) return;
     const clean = sanitizeStoredThread(item, typeof item.model === 'string' ? item.model : '');
     if (!clean) return;
     const prev = byId.get(clean.id);
@@ -2149,16 +2169,44 @@ function sanitizeStoredMessage(m) {
     const logs = m.toolLog.map(toolLogSummaryString).filter(Boolean).slice(0, 20);
     if (logs.length) clean.toolLog = logs;
   }
+  if (Array.isArray(m.toolCallIds) && m.toolCallIds.length) {
+    clean.toolCallIds = m.toolCallIds.slice(0, 20).map((id) => String(id || '')).filter(Boolean);
+  }
+  if (m.stats && typeof m.stats === 'object' && !Array.isArray(m.stats)) {
+    const st = {};
+    for (const key of ['ttftMs', 'durationMs', 'completionTokens', 'promptTokens', 'tokPerSec']) {
+      const n = Number(m.stats[key]);
+      if (Number.isFinite(n) && n >= 0) st[key] = n;
+    }
+    if (typeof m.stats.model === 'string' && m.stats.model) st.model = m.stats.model.slice(0, 200);
+    clean.stats = st;
+  }
+  if (m.bookmarked === true) clean.bookmarked = true;
+  if (Array.isArray(m.ragCitations) && m.ragCitations.length) {
+    const cites = [];
+    for (const c of m.ragCitations.slice(0, 10)) {
+      if (!c || typeof c !== 'object') continue;
+      const docName = String(c.docName ?? c.doc_name ?? '').slice(0, 200);
+      const chunkIndex = Number(c.chunkIndex ?? c.chunk_index ?? 0);
+      cites.push({ docName, chunkIndex: Number.isFinite(chunkIndex) ? chunkIndex : 0 });
+    }
+    if (cites.length) clean.ragCitations = cites;
+  }
   if (Array.isArray(m.sources) && m.sources.length) {
     const sources = [];
-    for (const s of m.sources.slice(0, 10)) {
+    for (const s of m.sources.slice(0, 16)) {
       if (!s || typeof s !== 'object') continue;
       const name = String(s.name || s.doc_name || s.docName || '').slice(0, 200);
-      if (!name) continue;
-      const item = { name };
+      const title = typeof s.title === 'string' ? s.title.slice(0, 200) : '';
+      if (!name && !title) continue;
+      const item = {};
+      if (name) item.name = name;
+      if (title) item.title = title;
       if (typeof s.url === 'string' && s.url) item.url = s.url.slice(0, 1000);
       const snippet = typeof s.snippet === 'string' ? s.snippet : (typeof s.text === 'string' ? s.text : '');
       if (snippet) item.snippet = snippet.slice(0, 500);
+      if (typeof s.content === 'string' && s.content) item.content = s.content.slice(0, 1500);
+      if (typeof s.fullText === 'string' && s.fullText) item.fullText = s.fullText.slice(0, 2000);
       sources.push(item);
     }
     if (sources.length) clean.sources = sources;
@@ -2261,7 +2309,26 @@ function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAG
     }
   }
 
-  return {
+  const cleanStringList = (raw, maxItems, maxLen) => {
+    const out = [];
+    if (!Array.isArray(raw)) return out;
+    for (const item of raw) {
+      const s = typeof item === 'string' ? item.trim().slice(0, maxLen) : '';
+      if (s && !out.includes(s)) out.push(s);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  };
+  const plainObjClone = (val) => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return undefined;
+    try {
+      const parsed = JSON.parse(JSON.stringify(val));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const clean = {
     id: t.id.slice(0, 80),
     title: typeof t.title === 'string' && t.title.trim() ? t.title.slice(0, 100) : 'Saved chat',
     model: typeof t.model === 'string' && t.model ? t.model.slice(0, 200) : fallbackModel,
@@ -2278,6 +2345,18 @@ function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAG
     ragEnabled: t.ragEnabled === true,
     toolsEnabled: t.toolsEnabled === true,
   };
+  if (typeof t.personaId === 'string' && t.personaId) clean.personaId = t.personaId.slice(0, 80);
+  const collectionIds = cleanStringList(t.collectionIds, 20, 80);
+  if (collectionIds.length) clean.collectionIds = collectionIds;
+  const enabledExternalTools = cleanStringList(t.enabledExternalTools, 32, 80);
+  if (enabledExternalTools.length) clean.enabledExternalTools = enabledExternalTools;
+  const responseFormat = plainObjClone(t.responseFormat);
+  if (responseFormat) clean.responseFormat = responseFormat;
+  const webSearchOpts = plainObjClone(t.webSearchOpts);
+  if (webSearchOpts) clean.webSearchOpts = webSearchOpts;
+  if (typeof t.codeInterpreterEnabled === 'boolean') clean.codeInterpreterEnabled = t.codeInterpreterEnabled;
+  if (typeof t.queueBehavior === 'string' && t.queueBehavior) clean.queueBehavior = t.queueBehavior.slice(0, 40);
+  return clean;
 }
 
 function cutIndexForBudget(msgLengths, suffixSums, msgBudgetChars) {
@@ -2300,7 +2379,7 @@ function cutIndexForBudget(msgLengths, suffixSums, msgBudgetChars) {
 
 export function serializeThreads(threads, activeThreadId, { maxThreads = 50, maxChars = 1_500_000, maxMessagesPerThread = MAX_PERSIST_MESSAGES_PER_THREAD } = {}) {
   const cap = Math.max(1000, Number(maxChars) || 1_500_000);
-  const rawList = Array.isArray(threads) ? threads : [];
+  const rawList = (Array.isArray(threads) ? threads : []).filter((t) => t && t.incognito !== true);
   const expectedThreadCount = Math.max(1, Math.min(maxThreads, rawList.length));
   const perThreadNonActiveBudget = Math.min(
     280_000,
@@ -2356,7 +2435,10 @@ export function serializeThreads(threads, activeThreadId, { maxThreads = 50, max
       const branches = t.branches.map((b) => (b.id === t.activeBranchId ? { ...b, messages: sliced } : b));
       return { ...t, messages: sliced, branches };
     });
-  const payload = { version: STORAGE_VERSION, activeThreadId, threads: finalThreads };
+  const safeActiveThreadId = finalThreads.some((t) => t.id === activeThreadId)
+    ? activeThreadId
+    : (finalThreads[finalThreads.length - 1]?.id ?? null);
+  const payload = { version: STORAGE_VERSION, activeThreadId: safeActiveThreadId, threads: finalThreads };
   // Exactly one full-payload stringify for the bounded selection.
   return JSON.stringify(payload);
 }
@@ -2374,7 +2456,7 @@ export function deserializeThreads(rawJson, defaultModel = '') {
     return fallback();
   }
   if (!parsed || parsed.version !== STORAGE_VERSION || !Array.isArray(parsed.threads)) return fallback();
-  const boundedThreads = parsed.threads.slice(-50);
+  const boundedThreads = parsed.threads.filter((t) => t && t.incognito !== true).slice(-50);
   const threads = boundedThreads.map((t) => sanitizeStoredThread(t, defaultModel)).filter(Boolean);
   if (threads.length === 0) return fallback();
   let activeThreadId = typeof parsed.activeThreadId === 'string' ? parsed.activeThreadId : null;
@@ -2406,8 +2488,35 @@ export function saveThreadsToStorage(storage, threads, activeThreadId) {
   }
 }
 
+const BUILTIN_TOOL_NAME_SET = new Set(['calculator', 'get_current_time', 'web_search']);
+
+function getPack3Hooks() {
+  try {
+    return typeof globalThis !== 'undefined' ? globalThis.CowabungaPack3 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function computeTokPerSecRounded(completionTokens, textLen, durationMs) {
+  const secs = Math.max(Number(durationMs) / 1000, 0.001);
+  const tokens = Number(completionTokens) > 0 ? Number(completionTokens) : Math.ceil(Math.max(0, textLen) / 4);
+  if (!tokens) return 0;
+  return Math.round((tokens / secs) * 10) / 10;
+}
+
 export class ChatRunController {
-  constructor({ fetchImpl, onEvent, navigate, contextWindow = DEFAULT_CONTEXT_WINDOW, executeTool } = {}) {
+  constructor({
+    fetchImpl,
+    onEvent,
+    navigate,
+    contextWindow = DEFAULT_CONTEXT_WINDOW,
+    executeTool,
+    getExtraTools,
+    executeExternalTool,
+    approveExternalTool,
+    approveToolCall,
+  } = {}) {
     if (typeof fetchImpl !== 'function') throw new TypeError('ChatRunController requires fetchImpl');
     this.fetchImpl = fetchImpl;
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
@@ -2416,9 +2525,36 @@ export class ChatRunController {
     this.executeTool = typeof executeTool === 'function'
       ? executeTool
       : (name, argsJson) => executeBuiltinTool(name, argsJson, this.fetchImpl);
+    this.getExtraTools = typeof getExtraTools === 'function' ? getExtraTools : undefined;
+    this.executeExternalTool = typeof executeExternalTool === 'function' ? executeExternalTool : undefined;
+    this.approveExternalTool = typeof approveExternalTool === 'function'
+      ? approveExternalTool
+      : (typeof approveToolCall === 'function' ? approveToolCall : undefined);
     this.activeRun = null;
     this.generation = 0;
     this.runSeq = 0;
+  }
+
+  notifyTurnComplete(run, outcome) {
+    if (!run || run.turnCompleteFired || !outcome) return;
+    if (outcome.kind === 'preflight-failed' || outcome.kind === 'unauthorized') return;
+    run.turnCompleteFired = true;
+    const p3 = getPack3Hooks();
+    const hook = typeof run.onTurnCompleteHook === 'function'
+      ? run.onTurnCompleteHook
+      : (typeof p3?.onTurnComplete === 'function' ? p3.onTurnComplete.bind(p3) : null);
+    if (!hook) return;
+    const info = {
+      threadId: run.thread?.id || '',
+      message: run.assistantMessage || null,
+      stats: run.assistantMessage?.stats || null,
+      reason: outcome.kind === 'complete' ? 'done' : (outcome.kind === 'stopped' || outcome.kind === 'stopped-empty' || run.stopRequested ? 'stopped' : 'error'),
+      model: run.model,
+    };
+    try {
+      const pending = hook(info);
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* turn-complete hooks never break runs */ }
   }
 
   isBusy() {
@@ -2464,6 +2600,7 @@ export class ChatRunController {
     this.activeRun = null;
     if (run && !options.deletedThread) {
       this.emit('persist', { thread: run.thread, immediate: true });
+      this.notifyTurnComplete(run, run.settledOutcome);
     }
     if (run) run.controller.abort();
     this.emit('busy-change', { busy: false, viewCurrent: true });
@@ -2495,6 +2632,7 @@ export class ChatRunController {
       });
       this.emit('persist', { thread: run.thread, immediate: true });
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
+      this.notifyTurnComplete(run, outcome);
     }
     run.controller.abort();
     return true;
@@ -2508,7 +2646,32 @@ export class ChatRunController {
 
     const contextWindow = Number(params.contextWindow) || this.contextWindow || DEFAULT_CONTEXT_WINDOW;
     const systemPrompt = params.systemPrompt ?? thread.systemPrompt ?? '';
-    const toolsEnabled = Array.isArray(params.tools) && params.tools.length > 0;
+    const p3AtStart = getPack3Hooks();
+    let externalTools = [];
+    try {
+      const extraFn = typeof params.getExtraTools === 'function'
+        ? params.getExtraTools
+        : (this.getExtraTools || (typeof p3AtStart?.getExtraTools === 'function' ? p3AtStart.getExtraTools.bind(p3AtStart) : null));
+      const rawExtra = extraFn ? extraFn(thread) : null;
+      if (Array.isArray(rawExtra)) {
+        externalTools = rawExtra.filter((tool) => tool && typeof tool === 'object' && tool.function && typeof tool.function.name === 'string' && tool.function.name.trim());
+      }
+    } catch {
+      externalTools = [];
+    }
+    externalTools = externalTools.slice(0, 12);
+    const combinedTools = [];
+    const seenToolNames = new Set();
+    for (const tool of [...(Array.isArray(params.tools) ? params.tools : []), ...externalTools]) {
+      if (!tool || typeof tool !== 'object' || !tool.function || typeof tool.function.name !== 'string') continue;
+      const toolName = tool.function.name.trim();
+      if (!toolName || seenToolNames.has(toolName)) continue;
+      seenToolNames.add(toolName);
+      combinedTools.push(tool);
+      if (combinedTools.length >= 16) break;
+    }
+    const toolsEnabled = combinedTools.length > 0;
+    const extraSystemContext = typeof params.systemContext === 'string' ? params.systemContext.trim().slice(0, 20000) : '';
     const runImages = Array.isArray(params.images)
       ? params.images.filter((im) => im && typeof (im.dataUrl || im.url) === 'string' && (im.dataUrl || im.url)).slice(0, 4).map((im) => ({
           name: String(im.name || 'image').slice(0, 200),
@@ -2518,25 +2681,52 @@ export class ChatRunController {
     const pendingUser = { role: 'user', content: prompt };
     if (runImages.length) pendingUser.images = runImages.map((im) => ({ ...im }));
 
-    const buildBodyFor = (threadMessages, messagesOverride) => buildChatRequestBody({
-      model,
-      threadMessages,
-      systemPrompt,
-      maxTokens: params.maxTokens ?? 4096,
-      temperature: params.temperature,
-      topP: params.topP,
-      topK: params.topK,
-      frequencyPenalty: params.frequencyPenalty,
-      presencePenalty: params.presencePenalty,
-      seed: params.seed,
-      stop: params.stop,
-      reasoningEffort: params.reasoningEffort,
-      contextWindow,
-      includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
-      tools: toolsEnabled ? params.tools : null,
-      toolChoice: params.toolChoice,
-      messagesOverride: messagesOverride || null,
-    });
+    let effectiveModel = model;
+    if (params.skipRouting !== true) {
+      try {
+        const pr = typeof globalThis !== 'undefined' ? globalThis.Pack3Routing : null;
+        if (pr && typeof pr.pickModel === 'function') {
+          const chosen = pr.pickModel(prompt, thread, effectiveModel);
+          if (typeof chosen === 'string' && chosen.trim()) effectiveModel = chosen.trim();
+        }
+      } catch { /* routing lookup never blocks sends */ }
+    }
+
+    const buildBodyFor = (threadMessages, messagesOverride) => {
+      const p3 = getPack3Hooks();
+      let hookExtra = null;
+      try {
+        if (typeof p3?.buildExtraBody === 'function') hookExtra = p3.buildExtraBody(thread);
+      } catch {
+        hookExtra = null;
+      }
+      const runExtra = params.extraBody && typeof params.extraBody === 'object' && !Array.isArray(params.extraBody) ? params.extraBody : {};
+      const mergedExtra = {
+        ...(hookExtra && typeof hookExtra === 'object' && !Array.isArray(hookExtra) ? hookExtra : {}),
+        ...runExtra,
+      };
+      return buildChatRequestBody({
+        model: effectiveModel,
+        threadMessages,
+        systemPrompt,
+        maxTokens: params.maxTokens ?? 4096,
+        temperature: params.temperature,
+        topP: params.topP,
+        topK: params.topK,
+        frequencyPenalty: params.frequencyPenalty,
+        presencePenalty: params.presencePenalty,
+        seed: params.seed,
+        stop: params.stop,
+        reasoningEffort: params.reasoningEffort,
+        contextWindow,
+        includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
+        tools: toolsEnabled ? combinedTools : null,
+        toolChoice: params.toolChoice,
+        messagesOverride: messagesOverride || null,
+        responseFormat: params.responseFormat !== undefined ? params.responseFormat : (thread?.responseFormat || null),
+        extraBody: mergedExtra,
+      });
+    };
 
     let payload;
     try {
@@ -2569,7 +2759,7 @@ export class ChatRunController {
       runId,
       generation,
       thread,
-      model,
+      model: effectiveModel,
       prompt,
       contextWindow,
       omittedTurns,
@@ -2582,7 +2772,15 @@ export class ChatRunController {
       headersReceived: false,
       userMsg,
       toolLog: [],
+      toolCallIds: [],
       sources: [],
+      ragCitations: [],
+      extraSources: Array.isArray(params.sources) ? params.sources.slice(0, 16) : null,
+      startedAt: Date.now(),
+      ttftMs: null,
+      lastProgressAt: 0,
+      turnCompleteFired: false,
+      onTurnCompleteHook: typeof params.onTurnComplete === 'function' ? params.onTurnComplete : null,
     };
 
     this.activeRun = run;
@@ -2594,7 +2792,7 @@ export class ChatRunController {
     this.emit('turn-start', {
       runId,
       threadId: thread.id,
-      model,
+      model: effectiveModel,
       prompt,
       run,
       omittedTurns,
@@ -2607,16 +2805,19 @@ export class ChatRunController {
 
     const workingMessages = payload.messages.map((m) => ({ ...m }));
     const contextMessages = [];
-    const MAX_TOOL_ROUNDS = 3;
+    const MAX_TOOL_ROUNDS = externalTools.length > 0 ? 5 : 3;
     let outcome = null;
 
     try {
-      if (typeof params.ragContext === 'string' && params.ragContext.trim()) {
+      if (typeof params.ragContext === 'string' && params.ragContext.trim() && params.skipRag !== true) {
         const msg = { role: 'system', content: params.ragContext.trim().slice(0, 20000) };
         contextMessages.push(msg);
       }
+      if (extraSystemContext) {
+        contextMessages.push({ role: 'system', content: extraSystemContext });
+      }
 
-      const ragSpec = params.ragQuery || (params.ragEnabled ? { query: prompt } : null);
+      const ragSpec = params.skipRag === true ? null : (params.ragQuery || (params.ragEnabled ? { query: prompt } : null));
       if (ragSpec && viewCurrent() && !run.stopRequested) {
         try {
           const ragBody = typeof ragSpec === 'string'
@@ -2626,6 +2827,12 @@ export class ChatRunController {
                 doc_ids: Array.isArray(ragSpec.doc_ids) ? ragSpec.doc_ids.slice(0, 50) : [],
                 top_k: Number.isInteger(Number(ragSpec.top_k)) ? Math.max(1, Math.min(10, Number(ragSpec.top_k))) : 4,
               };
+          const collectionIds = Array.isArray(ragSpec.collection_ids)
+            ? ragSpec.collection_ids
+            : (Array.isArray(params.collectionIds) ? params.collectionIds : thread.collectionIds);
+          if (Array.isArray(collectionIds) && collectionIds.length > 0) {
+            ragBody.collection_ids = collectionIds.filter((id) => typeof id === 'string' && id.trim()).slice(0, 20).map((id) => id.trim());
+          }
           const rr = await this.fetchImpl('/ui-api/rag/query', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2645,6 +2852,10 @@ export class ChatRunController {
                 if (block.length + entry.length > 20000) break;
                 block += `${entry}\n\n`;
                 if (run.sources.length < 10) run.sources.push({ name: docName, doc_name: docName, snippet: text.slice(0, 300) });
+                if (run.ragCitations.length < 10) {
+                  const rawChunk = Number(item?.chunk_index ?? item?.chunkIndex);
+                  run.ragCitations.push({ docName, chunkIndex: Number.isFinite(rawChunk) ? rawChunk : 0 });
+                }
               }
               if (run.sources.length > 0 || block.length > 65) {
                 contextMessages.push({ role: 'system', content: block.trim() });
@@ -2674,7 +2885,7 @@ export class ChatRunController {
                 const url = String(item?.url || '').slice(0, 1000);
                 const snippet = String(item?.content || '').slice(0, 600);
                 block += `- ${title} (${url}): ${snippet}\n`;
-                if (run.sources.length < 10) run.sources.push({ name: title, url, snippet });
+                if (run.sources.length < 10) run.sources.push({ name: title, title, url, snippet });
               }
               contextMessages.push({ role: 'system', content: block.trim() });
             }
@@ -2692,6 +2903,36 @@ export class ChatRunController {
 
       let roundIndex = 0;
       let toolRoundsExecuted = 0;
+      const fallbackChain = (() => {
+        if (params.failover === false) return [];
+        try {
+          const pr = typeof globalThis !== 'undefined' ? globalThis.Pack3Routing : null;
+          if (!pr || typeof pr.fallbacks !== 'function') return [];
+          const list = pr.fallbacks(effectiveModel, thread);
+          return Array.isArray(list) ? list.filter((m) => typeof m === 'string' && m.trim() && m !== effectiveModel).slice(0, 3) : [];
+        } catch { return []; }
+      })();
+      let fallbackIdx = 0;
+      const triedModels = new Set([effectiveModel]);
+      let attemptContentStart = 0;
+      const producedNothing = () => run.state.content.length === attemptContentStart && !(Array.isArray(run.state.toolCalls) && run.state.toolCalls.length > 0);
+      const tryNextFallback = () => {
+        if (run.stopRequested || controller.signal.aborted) return false;
+        while (fallbackIdx < fallbackChain.length) {
+          const nextModel = fallbackChain[fallbackIdx++];
+          if (!nextModel || triedModels.has(nextModel)) continue;
+          triedModels.add(nextModel);
+          effectiveModel = nextModel;
+          run.model = nextModel;
+          run.state = createStreamState();
+          attemptContentStart = 0;
+          roundIndex = 1;
+          this.emit('status-announce', { text: `Switching to fallback model ${nextModel}`, viewCurrent: viewCurrent() });
+          try { globalThis.CowabungaCore?.showToast?.(`Switching to fallback model ${nextModel}`, 'info'); } catch { /* optional */ }
+          return true;
+        }
+        return false;
+      };
       while (outcome === null) {
         if (!viewCurrent()) break;
         if (run.stopRequested || controller.signal.aborted) {
@@ -2721,6 +2962,7 @@ export class ChatRunController {
         }
 
         const roundStartContentLen = run.state.content.length;
+        attemptContentStart = roundStartContentLen;
         run.state.sawDone = false;
         run.state.sawFinishReason = false;
         run.state.finishReason = null;
@@ -2736,6 +2978,9 @@ export class ChatRunController {
             signal: controller.signal,
           });
         } catch (fetchErr) {
+          if (viewCurrent() && !run.stopRequested && !controller.signal.aborted && producedNothing() && tryNextFallback()) {
+            continue;
+          }
           throw fetchErr;
         }
 
@@ -2761,6 +3006,9 @@ export class ChatRunController {
         } else if (!r.ok) {
           let errText = '';
           try { errText = await r.text(); } catch { errText = ''; }
+          if (viewCurrent() && !run.stopRequested && producedNothing() && (r.status === 429 || r.status >= 500) && tryNextFallback()) {
+            continue;
+          }
           if (viewCurrent()) {
             const formatted = formatHttpError(r.status, errText);
             outcome = classifyStreamEnd(run.state, { preResponseError: formatted.summary });
@@ -2770,7 +3018,28 @@ export class ChatRunController {
           const reader = r.body.getReader();
           try {
             await consumeSseReader(reader, run.state, (s) => {
-              if (viewCurrent()) this.emit('update', { runId, threadId: thread.id, state: s, model, run, viewCurrent: true });
+              if (!viewCurrent()) return;
+              const nowMs = Date.now();
+              if (run.ttftMs === null && (s.content.length > 0 || s.reasoning.length > 0)) {
+                run.ttftMs = Math.max(0, nowMs - run.startedAt);
+              }
+              this.emit('update', { runId, threadId: thread.id, state: s, model: run.model, run, viewCurrent: true });
+              if (nowMs - (run.lastProgressAt || 0) >= 150) {
+                run.lastProgressAt = nowMs;
+                const p3 = getPack3Hooks();
+                if (typeof p3?.onStreamProgress === 'function') {
+                  try {
+                    p3.onStreamProgress({
+                      threadId: thread.id,
+                      text: s.content,
+                      reasoning: s.reasoning,
+                      startedAt: run.startedAt,
+                      model,
+                      ttftMs: run.ttftMs ?? 0,
+                    });
+                  } catch { /* progress hooks never break runs */ }
+                }
+              }
             });
           } catch (streamErr) {
             if (!viewCurrent()) {
@@ -2778,6 +3047,9 @@ export class ChatRunController {
             } else if (run.stopRequested || streamErr?.name === 'AbortError') {
               outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
             } else {
+              if (producedNothing() && tryNextFallback()) {
+                continue;
+              }
               const reason = run.state.content || run.state.reasoning
                 ? (run.state.error || 'Connection interrupted during streaming')
                 : `Network error: ${streamErr?.name === 'TypeError' ? 'could not reach server' : 'stream read failed'}`;
@@ -2787,6 +3059,9 @@ export class ChatRunController {
           if (outcome !== null || !viewCurrent()) break;
 
           const hardStreamError = Boolean(run.state.error) || (!run.state.sawDone && !run.state.sawFinishReason);
+          if (hardStreamError && producedNothing() && tryNextFallback()) {
+            continue;
+          }
           const roundToolCalls = Array.isArray(run.state.toolCalls)
             ? run.state.toolCalls.filter((tc) => tc && tc.function && typeof tc.function.name === 'string' && tc.function.name.trim()).slice(0, 4)
             : [];
@@ -2795,6 +3070,7 @@ export class ChatRunController {
             const cleanedToolCalls = [];
             const toolResultMsgs = [];
             const roundLogs = [];
+            const roundCallIds = [];
             for (let i = 0; i < roundToolCalls.length; i += 1) {
               if (!viewCurrent() || run.stopRequested) break;
               const tc = roundToolCalls[i];
@@ -2803,8 +3079,35 @@ export class ChatRunController {
               const argsJson = (typeof tc.function.arguments === 'string' && tc.function.arguments.trim() ? tc.function.arguments : '{}').slice(0, 16000);
               cleanedToolCalls.push({ id: callId, type: 'function', function: { name, arguments: argsJson } });
               let resultText = '';
+              let denied = false;
               try {
-                resultText = String(await this.executeTool(name, argsJson));
+                if (!BUILTIN_TOOL_NAME_SET.has(name)) {
+                  const ctx = { threadId: thread.id, toolCallId: callId };
+                  const p3 = getPack3Hooks();
+                  const approveFn = typeof params.approveExternalTool === 'function'
+                    ? params.approveExternalTool
+                    : (typeof params.approveToolCall === 'function'
+                      ? params.approveToolCall
+                      : (this.approveExternalTool || (typeof p3?.approveToolCall === 'function' ? p3.approveToolCall.bind(p3) : null)));
+                  if (approveFn) {
+                    try {
+                      denied = !(await approveFn(name, argsJson, ctx));
+                    } catch {
+                      denied = true;
+                    }
+                  }
+                  if (denied) {
+                    resultText = 'Tool execution denied by user.';
+                  } else {
+                    const execExt = typeof params.executeExternalTool === 'function'
+                      ? params.executeExternalTool
+                      : (this.executeExternalTool || (typeof p3?.executeTool === 'function' ? p3.executeTool.bind(p3) : null));
+                    if (execExt) resultText = String(await execExt(name, argsJson, ctx) ?? '');
+                    else resultText = String(await this.executeTool(name, argsJson));
+                  }
+                } else {
+                  resultText = String(await this.executeTool(name, argsJson));
+                }
               } catch (toolErr) {
                 resultText = `Tool error: ${toolErr?.message || 'tool execution failed'}`;
               }
@@ -2812,12 +3115,14 @@ export class ChatRunController {
               toolResultMsgs.push({ role: 'tool', tool_call_id: callId, content: resultText });
               const summary = `${name}(${argsJson.slice(0, 180)}) -> ${resultText.slice(0, 240)}`.slice(0, 600);
               roundLogs.push(summary);
+              roundCallIds.push(callId);
               this.emit('tool-call', {
                 runId,
                 thread,
                 threadId: thread.id,
                 toolCall: { id: callId, name, arguments: argsJson },
                 result: resultText.slice(0, 800),
+                denied,
                 toolLog: summary,
                 viewCurrent: viewCurrent(),
               });
@@ -2832,6 +3137,7 @@ export class ChatRunController {
               ...toolResultMsgs,
             );
             run.toolLog.push(...roundLogs);
+            run.toolCallIds.push(...roundCallIds);
             toolRoundsExecuted += 1;
             roundIndex += 1;
             if (run.state.content.length > roundStartContentLen) run.state.content += '\n\n';
@@ -2878,6 +3184,7 @@ export class ChatRunController {
       });
       this.emit('persist', { thread, immediate: outcome.kind === 'unauthorized' });
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
+      this.notifyTurnComplete(run, outcome);
       if (outcome.kind === 'unauthorized' && this.navigate) {
         this.navigate('/login');
       }
@@ -2910,9 +3217,31 @@ export class ChatRunController {
       assistantMsg.retryable = outcome.retryable === true;
       if (run.omittedTurns > 0) assistantMsg.omittedTurns = run.omittedTurns;
       assistantMsg.model = run.model;
+      const durationMs = Math.max(0, Date.now() - (Number(run.startedAt) || Date.now()));
+      const completionTokens = Number(state.usage?.completion_tokens);
+      const promptTokens = Number(state.usage?.prompt_tokens);
+      assistantMsg.stats = {
+        ttftMs: Math.max(0, Number(run.ttftMs) || 0),
+        durationMs,
+        completionTokens: Number.isFinite(completionTokens) && completionTokens >= 0 ? completionTokens : 0,
+        promptTokens: Number.isFinite(promptTokens) && promptTokens >= 0 ? promptTokens : 0,
+        tokPerSec: computeTokPerSecRounded(completionTokens, state.content.length, durationMs),
+        model: run.model,
+      };
       if (state.usage) assistantMsg.usage = state.usage;
       if (Array.isArray(run.toolLog) && run.toolLog.length) assistantMsg.toolLog = run.toolLog.slice(0, 20);
-      if (Array.isArray(run.sources) && run.sources.length) assistantMsg.sources = run.sources.slice(0, 10);
+      if (Array.isArray(run.toolCallIds) && run.toolCallIds.length) assistantMsg.toolCallIds = run.toolCallIds.slice(0, 20);
+      if (Array.isArray(run.ragCitations) && run.ragCitations.length) assistantMsg.ragCitations = run.ragCitations.slice(0, 10);
+      if (Array.isArray(run.extraSources) && run.extraSources.length) {
+        assistantMsg.sources = run.extraSources.slice(0, 16).map((s) => ({
+          title: String(s?.title ?? s?.name ?? '').slice(0, 200),
+          url: String(s?.url ?? '').slice(0, 1000),
+          content: String(s?.content ?? s?.snippet ?? '').slice(0, 1500),
+          fullText: String(s?.fullText ?? '').slice(0, 2000),
+        })).filter((s) => s.title || s.url);
+      } else if (Array.isArray(run.sources) && run.sources.length) {
+        assistantMsg.sources = run.sources.slice(0, 10);
+      }
       const userIdx = thread.messages.indexOf(userMsg);
       const insertAt = userIdx >= 0 ? userIdx + 1 : thread.messages.length;
       thread.messages.splice(insertAt, 0, assistantMsg);
@@ -2930,6 +3259,122 @@ export function usageLabel(usage) {
   if (Number.isFinite(p) || Number.isFinite(c)) return `Tokens: ${Number(p) || 0} in / ${Number(c) || 0} out`;
   if (Number.isFinite(usage.total_tokens)) return `Tokens: ${usage.total_tokens} total`;
   return '';
+}
+
+export async function runCompletion({ model, messages, params = {}, signal, onDelta } = {}, fallbackModel = '') {
+  const startedAt = Date.now();
+  const chosenModel = (typeof model === 'string' && model.trim()) ? model.trim() : (fallbackModel || '');
+  const p = params && typeof params === 'object' ? params : {};
+  const makeResult = (overrides = {}) => ({
+    ok: false,
+    text: '',
+    reasoning: '',
+    ttftMs: 0,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    tokPerSec: 0,
+    model: chosenModel,
+    ...overrides,
+  });
+  if (signal?.aborted) return makeResult({ error: 'Aborted' });
+  const fetchFn = globalThis.fetch;
+  if (typeof fetchFn !== 'function') return makeResult({ error: 'Fetch is unavailable' });
+
+  const maxTokensRaw = p.max_tokens ?? p.maxTokens;
+  const maxTokensNum = Number(maxTokensRaw);
+  const body = {
+    model: chosenModel,
+    messages: Array.isArray(messages) ? messages : [],
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: Number.isInteger(maxTokensNum) && maxTokensNum >= 1 ? maxTokensNum : 2048,
+  };
+  const tempVal = p.temperature;
+  if (tempVal !== undefined && tempVal !== null && tempVal !== '' && Number.isFinite(Number(tempVal))) body.temperature = Number(tempVal);
+  const topPRaw = p.top_p !== undefined ? p.top_p : p.topP;
+  if (topPRaw !== undefined && topPRaw !== null && topPRaw !== '' && Number.isFinite(Number(topPRaw))) body.top_p = Number(topPRaw);
+  const topKRaw = p.top_k !== undefined ? p.top_k : p.topK;
+  if (topKRaw !== undefined && topKRaw !== null && topKRaw !== '' && Number.isFinite(Number(topKRaw))) body.top_k = Number(topKRaw);
+  const rf = p.response_format !== undefined ? p.response_format : p.responseFormat;
+  if (rf !== undefined && rf !== null && rf !== '') body.response_format = rf;
+  const re = p.reasoning_effort !== undefined ? p.reasoning_effort : p.reasoningEffort;
+  if (typeof re === 'string' && re) body.reasoning_effort = re;
+
+  let resp;
+  try {
+    resp = await fetchFn('/ui-api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    const aborted = Boolean(signal?.aborted || err?.name === 'AbortError');
+    return makeResult({ error: aborted ? 'Aborted' : String(err?.message || 'Network error') });
+  }
+
+  if (!resp || !resp.ok) {
+    let raw = '';
+    try { raw = String(await resp?.text?.() ?? '').slice(0, 16000); } catch { raw = ''; }
+    const formatted = formatHttpError(Number(resp?.status) || 0, raw);
+    return makeResult({
+      status: Number(resp?.status) || 0,
+      error: formatted.summary || formatted.message || `HTTP ${resp?.status || 0} error`,
+    });
+  }
+
+  const state = createStreamState();
+  let ttftMs = null;
+  const handleUpdate = (s) => {
+    if (ttftMs === null && (s.content.length > 0 || s.reasoning.length > 0)) {
+      ttftMs = Math.max(0, Date.now() - startedAt);
+    }
+    if (typeof onDelta === 'function') {
+      try { onDelta(s.content, s); } catch { /* consumer delta errors ignored */ }
+    }
+  };
+
+  try {
+    if (typeof resp.body?.getReader === 'function') {
+      await consumeSseReader(resp.body.getReader(), state, handleUpdate);
+    } else {
+      const raw = await resp.text();
+      const parser = createSseParser();
+      for (const ev of [...parser.feed(raw), ...parser.flush()]) applyStreamPayload(state, ev);
+      handleUpdate(state);
+    }
+  } catch (err) {
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const aborted = Boolean(signal?.aborted || err?.name === 'AbortError');
+    const promptTokens = Number(state.usage?.prompt_tokens) || 0;
+    const completionTokens = Number(state.usage?.completion_tokens) || 0;
+    return makeResult({
+      text: state.content,
+      reasoning: state.reasoning,
+      usage: { promptTokens, completionTokens },
+      ttftMs: ttftMs ?? 0,
+      durationMs,
+      error: aborted ? 'Aborted' : String(state.error || err?.message || 'Stream read failed'),
+    });
+  }
+
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const promptTokens = Number(state.usage?.prompt_tokens) || 0;
+  const completionTokens = Number(state.usage?.completion_tokens) || 0;
+  const tokPerSec = state.error ? 0 : computeTokPerSecRounded(completionTokens, state.content.length, durationMs);
+  const base = {
+    text: state.content,
+    reasoning: state.reasoning,
+    usage: { promptTokens, completionTokens },
+    ttftMs: ttftMs ?? 0,
+    durationMs,
+    tokPerSec,
+    model: chosenModel,
+    status: Number(resp.status) || 200,
+  };
+  if (state.error) return { ...makeResult(), ...base, ok: false, error: state.error };
+  const out = { ...makeResult(), ...base, ok: true };
+  if (Array.isArray(state.toolCalls) && state.toolCalls.length) out.toolCalls = state.toolCalls;
+  return out;
 }
 
 export function renderAssistantBubbleInto(root, m, doc = globalThis.document, actions = {}) {
@@ -2977,9 +3422,12 @@ export function renderAssistantBubbleInto(root, m, doc = globalThis.document, ac
   root.appendChild(bodyEl);
 
   if (Array.isArray(m.toolLog) && m.toolLog.length) {
-    for (const entry of m.toolLog.slice(0, 20)) {
+    for (const [toolIdx, entry] of m.toolLog.slice(0, 20).entries()) {
       const card = doc.createElement('div');
       card.className = 'tool-call-card';
+      const cardToolId = String((entry && typeof entry === 'object' ? entry.toolCallId : '') || m.toolCallIds?.[toolIdx] || '');
+      card.setAttribute('data-tool-call-id', cardToolId);
+      if (card.dataset) card.dataset.toolCallId = cardToolId;
       const nameEl = doc.createElement('div');
       nameEl.className = 'tool-call-name';
       const bodyPre = doc.createElement('div');
@@ -3008,8 +3456,8 @@ export function renderAssistantBubbleInto(root, m, doc = globalThis.document, ac
     for (const s of m.sources.slice(0, 10)) {
       const item = doc.createElement('div');
       item.className = 'rag-source-item';
-      const name = String(s?.name || s?.doc_name || '').slice(0, 200);
-      const snippet = String(s?.snippet || '').slice(0, 200);
+      const name = String(s?.name || s?.title || s?.doc_name || '').slice(0, 200);
+      const snippet = String(s?.snippet || s?.content || '').slice(0, 200);
       item.textContent = snippet ? `${name}: ${snippet}` : name;
       sourcesBox.appendChild(item);
     }
@@ -3234,6 +3682,9 @@ export function initBrowserApp(doc = document, win = window) {
   let autoSyncTimer = null;
   let syncInFlight = null;
   let syncApplying = false;
+  let lastModelObjects = [];
+  let draftSaveTimer = null;
+  let draftSaveThreadId = null;
 
   const runDom = new Map();
   const scheduleFrame = (fn) => {
@@ -3284,6 +3735,79 @@ export function initBrowserApp(doc = document, win = window) {
       activeThreadId = t.id;
     }
     return t;
+  };
+
+  const readDraftsMap = () => {
+    try {
+      const raw = storage?.getItem?.(DRAFTS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (typeof v === 'string' && v) out[k] = v.slice(0, 50000);
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  };
+
+  const writeDraftsMap = (map) => {
+    try {
+      const keys = Object.keys(map || {});
+      const capped = {};
+      for (const k of keys.slice(Math.max(0, keys.length - 200))) {
+        if (typeof map[k] === 'string' && map[k]) capped[k] = map[k].slice(0, 50000);
+      }
+      storage?.setItem?.(DRAFTS_STORAGE_KEY, JSON.stringify(capped));
+    } catch { /* storage unavailable or full */ }
+  };
+
+  const saveDraftForThread = (threadId, text, incognito = false) => {
+    if (!threadId || incognito) return;
+    const map = readDraftsMap();
+    const value = String(text ?? '').slice(0, 50000);
+    if (value) map[threadId] = value;
+    else delete map[threadId];
+    writeDraftsMap(map);
+  };
+
+  const saveCurrentComposerDraft = () => {
+    if (draftSaveTimer !== null) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+      draftSaveThreadId = null;
+    }
+    const t = activeThread();
+    if (t && !t.incognito) saveDraftForThread(t.id, input?.value || '', false);
+  };
+
+  const clearDraftForThread = (threadId) => {
+    if (!threadId) return;
+    if (draftSaveTimer !== null && (!draftSaveThreadId || draftSaveThreadId === threadId)) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+      draftSaveThreadId = null;
+    }
+    const map = readDraftsMap();
+    if (Object.prototype.hasOwnProperty.call(map, threadId)) {
+      delete map[threadId];
+      writeDraftsMap(map);
+    }
+  };
+
+  const draftForThread = (threadId) => (threadId ? (readDraftsMap()[threadId] || '') : '');
+
+  const incognitoToggleBtn = byId('incognito-toggle');
+  const syncIncognitoButton = () => {
+    const t = threads.find((item) => item.id === activeThreadId);
+    const on = Boolean(t && t.incognito === true);
+    if (incognitoToggleBtn) {
+      incognitoToggleBtn.setAttribute('aria-pressed', String(on));
+      incognitoToggleBtn.classList?.toggle('active', on);
+      incognitoToggleBtn.classList?.toggle('secondary-btn', !on);
+    }
   };
 
   let persistDirty = false;
@@ -3521,8 +4045,21 @@ export function initBrowserApp(doc = document, win = window) {
     return submitPrompt(prompt);
   };
 
+  const decorateBubbleHook = (outerEl, m, thread, index) => {
+    if (!outerEl) return;
+    if (outerEl.dataset) outerEl.dataset.msgIndex = String(index);
+    outerEl.setAttribute?.('data-msg-index', String(index));
+    const p3 = getPack3Hooks();
+    if (typeof p3?.decorateMessageBubble === 'function') {
+      try {
+        p3.decorateMessageBubble(outerEl, m, { thread, index, role: m?.role });
+      } catch { /* decoration hooks never break rendering */ }
+    }
+  };
+
   const renderActiveThread = () => {
     const thread = activeThread();
+    syncIncognitoButton();
     messagesEl.replaceChildren();
     if (thread.systemPrompt && systemPromptInput) {
       systemPromptInput.value = thread.systemPrompt;
@@ -3541,7 +4078,8 @@ export function initBrowserApp(doc = document, win = window) {
       syncTurnActionsUI();
       return;
     }
-    for (const m of thread.messages) {
+    for (let index = 0; index < thread.messages.length; index += 1) {
+      const m = thread.messages[index];
       if (m.role === 'user') {
         const group = doc.createElement('div');
         group.className = 'turn-group';
@@ -3552,11 +4090,13 @@ export function initBrowserApp(doc = document, win = window) {
         group.appendChild(div);
         group.appendChild(buildUserActionBar(m, thread, div));
         messagesEl.appendChild(group);
+        decorateBubbleHook(div, m, thread, index);
       } else {
         const div = doc.createElement('div');
         div.className = 'msg assistant';
         paintAssistantBubble(div, m, thread);
         messagesEl.appendChild(div);
+        decorateBubbleHook(div, m, thread, index);
       }
     }
     syncTurnActionsUI();
@@ -3620,6 +4160,10 @@ export function initBrowserApp(doc = document, win = window) {
     for (const t of visible) {
       const li = doc.createElement('li');
       li.className = 'thread-item' + (t.id === activeThreadId ? ' active' : '') + (t.pinned ? ' pinned' : '');
+      if (t.incognito === true) {
+        li.setAttribute('data-incognito', 'true');
+        if (li.dataset) li.dataset.incognito = 'true';
+      }
       const openBtn = doc.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'thread-open';
@@ -3689,7 +4233,8 @@ export function initBrowserApp(doc = document, win = window) {
       delBtn.addEventListener('click', () => {
         const idx = threads.indexOf(t);
         if (idx === -1) return;
-        recordTombstone(t.id);
+        if (t.incognito !== true) recordTombstone(t.id);
+        clearDraftForThread(t.id);
         const wasActive = t.id === activeThreadId;
         if (wasActive) runController.cancelActiveForSwitch({ deletedThread: true, reason: 'delete' });
         threads.splice(idx, 1);
@@ -3716,17 +4261,23 @@ export function initBrowserApp(doc = document, win = window) {
   };
 
   const switchThread = (id) => {
+    if (!threads.some((t) => t.id === id)) return false;
     if (id !== activeThreadId) {
+      saveCurrentComposerDraft();
       runController.cancelActiveForSwitch({ reason: 'switch' });
       clearRunDomEntries();
       clearPendingImages();
       activeThreadId = id;
+      if (input) input.value = draftForThread(id);
       flushPersistNow();
       renderActiveThread();
+      scheduleContextMeter();
     }
     renderSidebar();
+    syncIncognitoButton();
     if (win.innerWidth <= 640) sidebarEl?.classList.remove('open');
     syncSidebarToggle();
+    return true;
   };
 
   const runController = new ChatRunController({
@@ -3767,6 +4318,7 @@ export function initBrowserApp(doc = document, win = window) {
         const card = doc.createElement('div');
         card.className = 'tool-call-card';
         card.setAttribute('data-tool-call-id', p.toolCall?.id || '');
+        if (card.dataset) card.dataset.toolCallId = String(p.toolCall?.id || '');
         const nameEl = doc.createElement('div');
         nameEl.className = 'tool-call-name';
         nameEl.textContent = p.toolCall?.name || 'tool';
@@ -3792,6 +4344,8 @@ export function initBrowserApp(doc = document, win = window) {
         userWrap.appendChild(userBubble);
         userWrap.appendChild(userActionsEl);
         messagesEl.appendChild(userWrap);
+        const userIdx = thread.messages.indexOf(p.message);
+        decorateBubbleHook(userBubble, p.message, thread, userIdx >= 0 ? userIdx : 0);
         renderBranchBar();
         runDom.set(p.runId, {
           userBubble,
@@ -3829,6 +4383,8 @@ export function initBrowserApp(doc = document, win = window) {
         const outDiv = doc.createElement('div');
         outDiv.className = 'msg assistant';
         outDiv.dataset.model = p.model || '';
+        outDiv.dataset.msgIndex = String(Array.isArray(thread.messages) ? thread.messages.length : 0);
+        outDiv.setAttribute('data-msg-index', outDiv.dataset.msgIndex);
         const phaseEl = doc.createElement('div');
         phaseEl.className = 'phase-line';
         phaseEl.textContent = computePhaseLabel(p.run.state, 0);
@@ -3957,12 +4513,16 @@ export function initBrowserApp(doc = document, win = window) {
           entry?.outDiv?.remove();
           if (entry?.userBubble) {
             renderUserBubbleInto(entry.userBubble, p.userMessage, thread);
+            const uIdx = thread.messages.indexOf(p.userMessage);
+            decorateBubbleHook(entry.userBubble, p.userMessage, thread, uIdx >= 0 ? uIdx : 0);
           }
           input.value = restorePromptText(input.value, p.promptToRestore || p.userMessage.content);
           if (runStatusEl) runStatusEl.textContent = '';
           input.focus();
         } else if (entry?.outDiv && p.assistantMessage) {
           paintAssistantBubble(entry.outDiv, p.assistantMessage, thread);
+          const aIdx = thread.messages.indexOf(p.assistantMessage);
+          decorateBubbleHook(entry.outDiv, p.assistantMessage, thread, aIdx >= 0 ? aIdx : 0);
           if (wasNearBottom || stickToBottom) scrollToBottomNow();
           if (runStatusEl) runStatusEl.textContent = '';
           if (p.outcome.kind === 'stopped') input.focus();
@@ -4017,6 +4577,7 @@ export function initBrowserApp(doc = document, win = window) {
       cl.add?.(`theme-${p.theme || 'dark'}`, `font-${p.fontSize || 'medium'}`);
     }
     if (applyFields !== false) scheduleContextMeter();
+    try { win?.dispatchEvent?.(new win.CustomEvent('cowabunga:prefs-changed', { detail: { ...p } })); } catch { /* optional event */ }
     if (composerHintEl) {
       composerHintEl.textContent = p.enterToSend
         ? 'Enter to send, Shift+Enter for newline'
@@ -4265,7 +4826,7 @@ export function initBrowserApp(doc = document, win = window) {
   });
   preferencesSaveBtn?.addEventListener('click', () => {
     const prevSync = currentPrefs.syncChats;
-    const next = sanitizeUserPreferences(readPreferencesForm());
+    const next = sanitizeUserPreferences({ ...currentPrefs, ...readPreferencesForm() });
     currentPrefs = saveUserPreferences(storage, next);
     applyPreferences(currentPrefs, true);
     fillPreferencesForm(currentPrefs);
@@ -4302,6 +4863,12 @@ export function initBrowserApp(doc = document, win = window) {
 
   win.addEventListener?.('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      const p3 = getPack3Hooks();
+      if (p3 && typeof p3.openCommandPalette === 'function') {
+        e.preventDefault?.();
+        try { p3.openCommandPalette(); } catch { /* palette hook errors ignored */ }
+        return;
+      }
       e.preventDefault?.();
       threadSearchInput?.focus?.();
       threadSearchInput?.select?.();
@@ -4485,7 +5052,8 @@ export function initBrowserApp(doc = document, win = window) {
     const thread = activeThread();
     if (systemPromptInput) thread.systemPrompt = systemPromptInput.value;
     thread.params = sanitizeChatParams(readParams());
-    thread.model = modelSelect.value || thread.model || defaultModel;
+    if (typeof extraParams.model === 'string' && extraParams.model.trim()) thread.model = extraParams.model.trim();
+    else thread.model = modelSelect.value || thread.model || defaultModel;
 
     const imagesForRun = Array.isArray(extraParams.images)
       ? extraParams.images
@@ -4516,12 +5084,16 @@ export function initBrowserApp(doc = document, win = window) {
       runParams.tools = toolsOn ? BUILTIN_TOOL_DEFINITIONS : null;
       runParams.toolChoice = 'auto';
     }
-    if (thread.ragEnabled === true && runParams.ragQuery === undefined) {
+    if (extraParams.skipRag === true) delete runParams.ragQuery;
+    else if (thread.ragEnabled === true && runParams.ragQuery === undefined) {
       runParams.ragQuery = {
         query: String(text).trim(),
         doc_ids: Array.isArray(thread.attachedDocIds) ? thread.attachedDocIds.slice(0, 50) : [],
         top_k: 4,
       };
+    }
+    if (extraParams.skipRag !== true && Array.isArray(thread.collectionIds) && thread.collectionIds.length > 0) {
+      runParams.collectionIds = thread.collectionIds.slice(0, 20);
     }
 
     const runPromise = runController.start({
@@ -4531,35 +5103,74 @@ export function initBrowserApp(doc = document, win = window) {
       params: runParams,
     });
     if (runController.activeRun) {
-      if (input.value.trim() === String(text).trim()) input.value = '';
+      if (extraParams.forceClearComposer || input.value.trim() === String(text).trim()) input.value = '';
       if (imagesForRun.length) clearPendingImages();
+      clearDraftForThread(thread.id);
     }
     return runPromise;
   };
 
-  const handleNewChat = () => {
+  const createNewChat = (opts = {}) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    saveCurrentComposerDraft();
     runController.cancelActiveForSwitch({ reason: 'new-chat' });
     clearRunDomEntries();
     clearPendingImages();
-    const t = createLocalThread('New chat');
+    const t = createLocalThread(typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 100) : 'New chat');
+    if (typeof o.model === 'string' && o.model.trim()) t.model = o.model.trim();
+    if (typeof o.folder === 'string' && o.folder.trim()) t.folder = o.folder.trim().slice(0, 60);
+    if (typeof o.systemPrompt === 'string' && o.systemPrompt) t.systemPrompt = o.systemPrompt.slice(0, 8000);
+    if (o.incognito === true) t.incognito = true;
     threads.push(t);
     activeThreadId = t.id;
+    if (input) input.value = '';
     renderSidebar();
     renderActiveThread();
     flushPersistNow();
-    setStatusLive('New chat started');
-    input.focus();
+    scheduleContextMeter();
+    setStatusLive(t.incognito ? 'Incognito chat started (not saved or synced)' : 'New chat started');
+    input?.focus?.();
+    return t;
   };
+
+  const handleNewChat = () => createNewChat();
 
   newChatBtn.addEventListener('click', handleNewChat);
   stopBtn.addEventListener('click', () => {
     runController.stopActive();
   });
 
+  const finishSlashSubmit = (text) => {
+    const promptMatch = matchPromptTemplate(text, promptLibrary);
+    if (promptMatch.matched) {
+      input.value = promptMatch.expanded;
+      submitPrompt(promptMatch.expanded);
+      return;
+    }
+    submitPrompt(text);
+  };
+
   form.addEventListener('submit', (e) => {
     e.preventDefault();
+    const p3 = getPack3Hooks();
     if (runController.isBusy()) {
-      setStatusLive('Still generating. Your draft is kept in the composer.');
+      if (typeof p3?.onComposerSubmitDuringStream === 'function') {
+        const streamDraftText = input.value.trim();
+        Promise.resolve()
+          .then(() => p3.onComposerSubmitDuringStream(streamDraftText))
+          .then((handled) => {
+            if (handled) {
+              input.value = '';
+              clearDraftForThread(activeThread().id);
+              scheduleContextMeter();
+            } else {
+              setStatusLive('Still generating. Your draft is kept in the composer.');
+            }
+          })
+          .catch(() => {});
+      } else {
+        setStatusLive('Still generating. Your draft is kept in the composer.');
+      }
       return;
     }
     const text = input.value.trim();
@@ -4567,6 +5178,7 @@ export function initBrowserApp(doc = document, win = window) {
     if (text === '/branch') {
       forkFullBranchAndRender();
       input.value = '';
+      clearDraftForThread(activeThread().id);
       return;
     }
     if (text === '/zen') {
@@ -4579,6 +5191,7 @@ export function initBrowserApp(doc = document, win = window) {
     }
     if (text === '/clear') {
       input.value = '';
+      clearDraftForThread(activeThread().id);
       setStatusLive('Composer draft cleared (chat history kept).');
       return;
     }
@@ -4588,17 +5201,57 @@ export function initBrowserApp(doc = document, win = window) {
         setStatusLive('Usage: /search <query>');
         return;
       }
+      if (typeof p3?.handleWebSearchRequest === 'function') {
+        Promise.resolve()
+          .then(() => p3.handleWebSearchRequest(query))
+          .then((handled) => {
+            if (handled) {
+              if (input.value.trim() === text || input.value.trim() === query) input.value = '';
+              clearDraftForThread(activeThread().id);
+              scheduleContextMeter();
+            } else {
+              input.value = query;
+              submitPrompt(query, { webSearchQuery: query });
+            }
+          })
+          .catch(() => {
+            input.value = query;
+            submitPrompt(query, { webSearchQuery: query });
+          });
+        return;
+      }
       input.value = query;
       submitPrompt(query, { webSearchQuery: query });
       return;
     }
-    const promptMatch = matchPromptTemplate(text, promptLibrary);
-    if (promptMatch.matched) {
-      input.value = promptMatch.expanded;
-      submitPrompt(promptMatch.expanded);
-      return;
+    if (text.startsWith('/') && typeof p3?.handleSlash === 'function') {
+      const m = text.match(/^\/([a-zA-Z0-9_-]{1,40})(?:\s+([\s\S]*))?$/);
+      if (m) {
+        Promise.resolve()
+          .then(() => p3.handleSlash(m[1], m[2] ?? ''))
+          .then((r) => {
+            if (r === true) {
+              input.value = '';
+              clearDraftForThread(activeThread().id);
+              scheduleContextMeter();
+              return;
+            }
+            if (r && typeof r === 'object' && typeof r.replace === 'string') {
+              input.value = r.replace;
+              scheduleContextMeter();
+              if (r.send === true) {
+                clearDraftForThread(activeThread().id);
+                submitPrompt(r.replace);
+              }
+              return;
+            }
+            finishSlashSubmit(text);
+          })
+          .catch(() => finishSlashSubmit(text));
+        return;
+      }
     }
-    submitPrompt(text);
+    finishSlashSubmit(text);
   });
   if (win.__cbComposerGuard) {
     form.removeEventListener?.('submit', win.__cbComposerGuard);
@@ -4608,15 +5261,44 @@ export function initBrowserApp(doc = document, win = window) {
   input.addEventListener('compositionstart', () => { isComposing = true; });
   input.addEventListener('compositionend', () => { isComposing = false; });
   input.addEventListener('keydown', (e) => {
+    const p3 = getPack3Hooks();
+    if (typeof p3?.onComposerKeydown === 'function') {
+      let handled = false;
+      try { handled = Boolean(p3.onComposerKeydown(e)); } catch { handled = false; }
+      if (handled) return;
+    }
     if (e.key !== 'Enter' || e.shiftKey) return;
     if (!currentPrefs.enterToSend) return;
     if (!shouldSubmitOnEnter(e, isComposing)) return;
     e.preventDefault();
     if (runController.isBusy()) {
-      setStatusLive('Still generating. Your draft is kept in the composer.');
+      if (typeof p3?.onComposerSubmitDuringStream === 'function') form.requestSubmit();
+      else setStatusLive('Still generating. Your draft is kept in the composer.');
       return;
     }
     form.requestSubmit();
+  });
+
+  input.addEventListener('input', () => {
+    const p3 = getPack3Hooks();
+    if (typeof p3?.onComposerInput === 'function') {
+      try { p3.onComposerInput(input); } catch { /* input hook errors ignored */ }
+    }
+    scheduleContextMeter();
+    const t = activeThread();
+    if (!t || t.incognito === true) return;
+    const tid = t.id;
+    if (draftSaveTimer !== null) clearTimeout(draftSaveTimer);
+    draftSaveThreadId = tid;
+    draftSaveTimer = setTimeout(() => {
+      draftSaveTimer = null;
+      draftSaveThreadId = null;
+      const cur = threads.find((item) => item.id === tid);
+      if (cur && !cur.incognito && tid === activeThreadId) {
+        saveDraftForThread(tid, input.value || '', false);
+      }
+    }, 250);
+    draftSaveTimer?.unref?.();
   });
 
   messagesEl.addEventListener('scroll', () => {
@@ -4715,6 +5397,7 @@ export function initBrowserApp(doc = document, win = window) {
       const data = await r.json();
       const models = Array.isArray(data?.data) ? data.data : [];
       const list = models.filter((m) => m && typeof m.id === 'string' && m.id && m.id !== 'stub-model');
+      lastModelObjects = list.slice();
       modelSelect.replaceChildren();
       if (!list.length) {
         const opt = doc.createElement('option');
@@ -4726,7 +5409,7 @@ export function initBrowserApp(doc = document, win = window) {
       }
       hideModelBanner();
       for (const m of list) {
-        const ctxVal = m.n_ctx ?? m.meta?.n_ctx ?? m.context_length;
+        const ctxVal = m.context_window ?? m.n_ctx ?? m.meta?.n_ctx ?? m.context_length;
         if (Number.isFinite(Number(ctxVal)) && Number(ctxVal) >= 4096) {
           modelContextSizes.set(m.id, Number(ctxVal));
         }
@@ -4962,6 +5645,27 @@ export function initBrowserApp(doc = document, win = window) {
   });
 
   webSearchBtn?.addEventListener('click', () => {
+    const p3 = getPack3Hooks();
+    if (typeof p3?.handleWebSearchRequest === 'function') {
+      const query = input.value.trim();
+      Promise.resolve()
+        .then(() => p3.handleWebSearchRequest(query))
+        .then((handled) => {
+          if (handled) {
+            input.value = '';
+            clearDraftForThread(activeThread().id);
+            scheduleContextMeter();
+            return;
+          }
+          fallbackWebSearchClick();
+        })
+        .catch(() => fallbackWebSearchClick());
+      return;
+    }
+    fallbackWebSearchClick();
+  });
+
+  function fallbackWebSearchClick() {
     if (runController.isBusy()) {
       setStatusLive('Still generating. Wait for the current response to finish.');
       return;
@@ -4973,7 +5677,7 @@ export function initBrowserApp(doc = document, win = window) {
       return;
     }
     submitPrompt(text, { webSearchQuery: text });
-  });
+  }
 
   function forkFullBranchAndRender() {
     if (runController.isBusy()) {
@@ -5323,13 +6027,17 @@ export function initBrowserApp(doc = document, win = window) {
         return { synced: false };
       }
       const serverThreads = Array.isArray(data?.threads) ? data.threads : [];
-      const merged = mergeServerAndLocalThreads(threads, serverThreads, tombstoneIds);
+      const localNonIncognito = threads.filter((t) => t.incognito !== true);
+      const merged = mergeServerAndLocalThreads(localNonIncognito, serverThreads, tombstoneIds);
       const activeObj = threads.find((t) => t.id === activeThreadId) || null;
       const applyList = (nextList) => {
         syncApplying = true;
         try {
-          const keepActiveObj = runController.isBusy() && activeObj;
-          threads.splice(0, threads.length, ...nextList.map((item) => (keepActiveObj && item.id === activeObj.id ? activeObj : item)));
+          const incognitoNow = threads.filter((item) => item.incognito === true);
+          const incognitoIds = new Set(incognitoNow.map((item) => item.id));
+          const keepActiveObj = runController.isBusy() && activeObj && activeObj.incognito !== true;
+          const cleanNext = nextList.filter((item) => item && item.incognito !== true && !incognitoIds.has(item.id));
+          threads.splice(0, threads.length, ...incognitoNow, ...cleanNext.map((item) => (keepActiveObj && item.id === activeObj.id ? activeObj : item)));
           if (activeObj && !threads.some((t) => t.id === activeObj.id) && runController.isBusy()) threads.push(activeObj);
           if (!threads.some((t) => t.id === activeThreadId)) activeThreadId = threads[0]?.id || activeThreadId;
           saveThreadsToStorage(storage, threads, activeThreadId);
@@ -5344,9 +6052,10 @@ export function initBrowserApp(doc = document, win = window) {
       const pushThreads = JSON.parse(serializeThreads(threads, activeThreadId)).threads;
       const batches = planSyncBatches(pushThreads, 1_500_000, 10);
       const work = batches.length ? batches : [[]];
+      const safeDeletedIds = tombstoneIds.filter((id) => !threads.some((t) => t.id === id && t.incognito === true));
       let lastThreads = null;
       for (let i = 0; i < work.length; i += 1) {
-        const body = { threads: work[i], deletedIds: i === 0 ? tombstoneIds.slice(0, 200) : [] };
+        const body = { threads: work[i], deletedIds: i === 0 ? safeDeletedIds.slice(0, 200) : [] };
         const pr = await win.fetch('/ui-api/chats/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5600,16 +6309,352 @@ export function initBrowserApp(doc = document, win = window) {
     }
   });
 
+  function showToastMessage(message, kind = 'info') {
+    const host = doc?.body || doc?.documentElement;
+    if (!host || typeof doc.createElement !== 'function') return null;
+    let region = byId('toast-region') || doc.querySelector?.('#toast-region');
+    if (!region) {
+      region = doc.createElement('div');
+      region.id = 'toast-region';
+      region.setAttribute?.('id', 'toast-region');
+      region.className = 'toast-region';
+      region.setAttribute?.('aria-live', 'polite');
+      host.appendChild(region);
+    }
+    while ((region.childNodes?.length || 0) >= 5) {
+      const first = region.childNodes[0];
+      try { first.remove?.(); } catch { /* ignore */ }
+      if ((region.childNodes?.length || 0) >= 5) break;
+    }
+    const cleanKind = String(kind || 'info').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'info';
+    const toast = doc.createElement('div');
+    toast.className = `toast toast-${cleanKind}`;
+    toast.textContent = String(message ?? '');
+    region.appendChild(toast);
+    const timer = setTimeout(() => {
+      try { toast.remove?.(); } catch { /* already removed */ }
+    }, cleanKind === 'error' ? 6000 : 3500);
+    timer?.unref?.();
+    return toast;
+  }
+
+  const switchModelById = (modelId) => {
+    const id = String(modelId ?? '').trim();
+    if (!id || !modelSelect) return false;
+    const options = Array.from(modelSelect.options || []);
+    let hasOpt = options.some((o) => o.value === id);
+    if (!hasOpt) {
+      const inRegistry = lastModelObjects.some((m) => m?.id === id) || modelMetaMap.has(id);
+      if (!inRegistry) return false;
+      const opt = doc.createElement('option');
+      opt.value = id;
+      opt.textContent = id;
+      modelSelect.appendChild(opt);
+      hasOpt = true;
+    }
+    if (!hasOpt) return false;
+    modelSelect.value = id;
+    const t = activeThread();
+    t.model = id;
+    t.updatedAt = Date.now();
+    persistNow();
+    scheduleContextMeter();
+    return true;
+  };
+
+  modelSelect?.addEventListener('change', () => {
+    const t = activeThread();
+    const nextModel = modelSelect.value || t.model;
+    if (nextModel && t.model !== nextModel) {
+      t.model = nextModel;
+      t.updatedAt = Date.now();
+      persistNow();
+      scheduleContextMeter();
+    }
+  });
+
+  const toggleIncognito = () => {
+    const t = activeThread();
+    const next = !(t.incognito === true);
+    t.incognito = next;
+    t.updatedAt = Date.now();
+    if (next) clearDraftForThread(t.id);
+    flushPersistNow();
+    syncIncognitoButton();
+    renderSidebar();
+    showToastMessage(next ? 'Incognito on for this chat: not saved or synced' : 'Incognito off: chat will be saved normally', 'info');
+    return next;
+  };
+
+  incognitoToggleBtn?.addEventListener('click', () => { toggleIncognito(); });
+  byId('command-palette-btn')?.addEventListener('click', () => {
+    const p3 = getPack3Hooks();
+    if (typeof p3?.openCommandPalette === 'function') {
+      try { p3.openCommandPalette(); } catch { /* ignore */ }
+    } else {
+      threadSearchInput?.focus?.();
+      threadSearchInput?.select?.();
+    }
+  });
+
+  const updateThreadById = (threadId, fn) => {
+    const t = threads.find((item) => item.id === threadId);
+    if (!t || typeof fn !== 'function') return null;
+    fn(t);
+    ensureBranches(t);
+    syncActiveBranchSnapshot(t);
+    t.updatedAt = Date.now();
+    if (t.id === activeThreadId) {
+      if (systemPromptInput) systemPromptInput.value = t.systemPrompt || '';
+      loadThreadParamsToForm(t);
+      if (!runController.isBusy()) renderActiveThread();
+      else renderBranchBar();
+    }
+    renderSidebar();
+    syncIncognitoButton();
+    persistNow();
+    scheduleContextMeter();
+    return t;
+  };
+
+  const createBranchWithMessages = (name, messages, opts = {}) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = o.threadId ? threads.find((item) => item.id === o.threadId) : activeThread();
+    if (!t) return null;
+    ensureBranches(t);
+    syncActiveBranchSnapshot(t);
+    const cloned = cloneBranchMessages(messages);
+    const branch = {
+      id: nextBranchId(t),
+      name: String(name || 'Branch').slice(0, 80) || 'Branch',
+      createdAt: Date.now(),
+      messages: cloned,
+    };
+    t.branches.push(branch);
+    while (t.branches.length > 20) {
+      const dropIdx = t.branches.findIndex((b) => b && b.id !== branch.id);
+      if (dropIdx === -1) break;
+      t.branches.splice(dropIdx, 1);
+    }
+    t.activeBranchId = branch.id;
+    t.messages = cloned;
+    syncActiveBranchSnapshot(t);
+    t.updatedAt = Date.now();
+    if (t.id === activeThreadId && !runController.isBusy()) renderActiveThread();
+    else if (t.id === activeThreadId) renderBranchBar();
+    renderSidebar();
+    persistNow();
+    scheduleContextMeter();
+    return branch.id;
+  };
+
+  const applyServerThreads = (serverThreads) => {
+    const list = Array.isArray(serverThreads) ? serverThreads : [];
+    let applied = 0;
+    let activeReplaced = false;
+    for (const item of list) {
+      if (!item || typeof item.id !== 'string' || !item.id || !Number.isFinite(Number(item.updatedAt))) continue;
+      const idx = threads.findIndex((t) => t.id === item.id);
+      if (idx !== -1 && threads[idx].incognito === true) continue;
+      const localUpdated = idx !== -1 ? (Number(threads[idx].updatedAt) || 0) : -1;
+      if (idx !== -1 && Number(item.updatedAt) <= localUpdated) continue;
+      let cloned;
+      try { cloned = JSON.parse(JSON.stringify(item)); } catch { continue; }
+      const clean = sanitizeStoredThread(cloned, typeof cloned.model === 'string' ? cloned.model : defaultModel);
+      if (!clean) continue;
+      clean.params = initialThreadParams(clean, currentPrefs);
+      ensureBranches(clean);
+      if (idx !== -1) {
+        threads[idx] = clean;
+        if (clean.id === activeThreadId) activeReplaced = true;
+      } else {
+        threads.push(clean);
+      }
+      applied += 1;
+    }
+    syncApplying = true;
+    try { saveThreadsToStorage(storage, threads, activeThreadId); } finally { syncApplying = false; }
+    renderSidebar();
+    if (activeReplaced && !runController.isBusy()) renderActiveThread();
+    return applied;
+  };
+
+  const sendPromptProgrammatic = async (text, opts = {}) => {
+    const promptText = String(text ?? '').trim();
+    if (!promptText) return { ok: false, error: 'Empty prompt' };
+    if (runController.isBusy()) return { ok: false, error: 'Busy' };
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (typeof o.threadId === 'string' && o.threadId && o.threadId !== activeThreadId) {
+      if (!threads.some((t) => t.id === o.threadId)) return { ok: false, error: 'Thread not found' };
+      switchThread(o.threadId);
+    }
+    const t = activeThread();
+    if (typeof o.model === 'string' && o.model.trim()) switchModelById(o.model.trim());
+    const existingAssistants = new Set(t.messages.filter((m) => m && m.role === 'assistant'));
+    const extra = {
+      forceClearComposer: true,
+      skipRag: o.skipRag === true,
+    };
+    if (typeof o.systemContext === 'string' && o.systemContext.trim()) extra.systemContext = o.systemContext;
+    if (o.extraBody && typeof o.extraBody === 'object' && !Array.isArray(o.extraBody)) extra.extraBody = o.extraBody;
+    if (Array.isArray(o.sources) && o.sources.length) extra.sources = o.sources.slice(0, 16);
+    if (typeof o.model === 'string' && o.model.trim()) extra.model = o.model.trim();
+    if (o.responseFormat !== undefined) extra.responseFormat = o.responseFormat;
+
+    const outcome = await submitPrompt(promptText, extra);
+    if (outcome && outcome.started === false) {
+      return { ok: false, error: outcome.reason === 'busy' ? 'Busy' : (outcome.message || 'Send failed') };
+    }
+    const am = t.messages.find((m) => m && m.role === 'assistant' && !existingAssistants.has(m))
+      || t.messages.filter((m) => m && m.role === 'assistant').at(-1)
+      || null;
+    const ok = outcome?.kind === 'complete';
+    const result = { ok, text: am?.content ?? '' };
+    if (!ok) result.error = outcome?.message || (outcome?.kind === 'stopped' ? 'Stopped by user' : 'Generation did not complete');
+    return result;
+  };
+
+  const insertIntoComposerText = (text, opts = {}) => {
+    if (!input) return '';
+    const str = String(text ?? '');
+    const cur = String(input.value || '');
+    if (opts?.replace) {
+      input.value = str;
+    } else {
+      const start = Number(input.selectionStart);
+      const end = Number(input.selectionEnd);
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start && end <= cur.length) {
+        input.value = cur.slice(0, start) + str + cur.slice(end);
+        const caret = start + str.length;
+        try { input.setSelectionRange?.(caret, caret); } catch { /* selection optional */ }
+        input.selectionStart = caret;
+        input.selectionEnd = caret;
+      } else {
+        const sep = cur && !/\s$/.test(cur) && str ? ' ' : '';
+        input.value = cur + sep + str;
+      }
+    }
+    try {
+      if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') {
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    } catch { /* dispatch optional in test DOM */ }
+    updateContextMeter();
+    scheduleContextMeter();
+    input.focus?.();
+    return input.value;
+  };
+
+  const coreApi = {
+    getThreads: () => threads.slice(),
+    getActiveThread: () => (threads.find((t) => t.id === activeThreadId) || null),
+    getActiveThreadId: () => activeThreadId || null,
+    getModels: () => {
+      if (lastModelObjects.length) return lastModelObjects.map((m) => m.id);
+      return Array.from(modelSelect?.options || []).map((o) => o.value).filter((v) => typeof v === 'string' && v);
+    },
+    getModelObjects: () => {
+      if (lastModelObjects.length) return lastModelObjects.slice();
+      return coreApi.getModels().map((id) => ({ id, context_window: DEFAULT_CONTEXT_WINDOW }));
+    },
+    getPrefs: () => ({ ...currentPrefs }),
+    updatePrefs: (patch) => {
+      const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+      currentPrefs = saveUserPreferences(storage, { ...currentPrefs, ...p });
+      applyPreferences(currentPrefs, true);
+      fillPreferencesForm(currentPrefs);
+      scheduleContextMeter();
+      return { ...currentPrefs };
+    },
+    isStreaming: () => runController.isBusy(),
+    isThreadStreaming: (threadId) => runController.isBusy() && runController.activeRun?.thread?.id === threadId,
+    switchThread: (threadId) => switchThread(threadId),
+    switchModel: (modelId) => switchModelById(modelId),
+    createThread: (opts = {}) => createNewChat(opts),
+    toggleIncognito,
+    sendPrompt: (text, opts = {}) => sendPromptProgrammatic(text, opts),
+    runCompletion: (opts = {}) => runCompletion(opts, modelSelect?.value || defaultModel),
+    stopGeneration: () => runController.stopActive(),
+    createBranchWithMessages,
+    forkBranchWithMessages: createBranchWithMessages,
+    updateActiveThread: (fn) => updateThreadById(activeThreadId, fn),
+    updateThread: (threadId, fn) => updateThreadById(threadId, fn),
+    applyServerThreads,
+    insertIntoComposer: insertIntoComposerText,
+    getComposerText: () => input?.value || '',
+    applyParamPreset: (name) => {
+      const key = String(name ?? '').trim().toLowerCase();
+      if (!key) return false;
+      const preset = allParamPresets().find((p) => p.id === name || String(p.name || '').toLowerCase() === key);
+      if (!preset) return false;
+      const t = activeThread();
+      t.params = sanitizeChatParams({ ...t.params, ...preset.values });
+      loadThreadParamsToForm(t);
+      persistNow();
+      scheduleContextMeter();
+      setStatusLive(`Applied parameter preset: ${preset.name}`);
+      return true;
+    },
+    getLocalLibraryData: () => ({
+      prompts: JSON.parse(JSON.stringify(promptLibrary)),
+      paramPresets: JSON.parse(JSON.stringify(allParamPresets())),
+      preferences: { ...currentPrefs },
+    }),
+    applyLocalLibraryData: (data) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+      if (Array.isArray(data.prompts)) {
+        promptLibrary = savePromptLibrary(storage, data.prompts);
+        renderPromptsList();
+      }
+      if (Array.isArray(data.paramPresets)) {
+        customParamPresets = saveCustomParamPresets(storage, data.paramPresets.filter((p) => p && p.builtin !== true));
+        refreshParamPresetOptions();
+      }
+      if (data.preferences && typeof data.preferences === 'object' && !Array.isArray(data.preferences)) {
+        currentPrefs = saveUserPreferences(storage, { ...currentPrefs, ...data.preferences });
+        applyPreferences(currentPrefs, true);
+        fillPreferencesForm(currentPrefs);
+      }
+      return true;
+    },
+    escapeHtml,
+    renderMarkdownInto,
+    buildApiMessages,
+    STORAGE_KEY,
+    DEFAULT_CONTEXT_WINDOW,
+    showToast: (message, kind = 'info') => showToastMessage(message, kind),
+    openDialog: (id) => {
+      const dlg = (id && typeof id === 'object') ? id : byId(String(id || ''));
+      if (!dlg) return false;
+      openModal(dlg);
+      return true;
+    },
+    closeDialog: (id) => {
+      const dlg = (id && typeof id === 'object') ? id : byId(String(id || ''));
+      if (!dlg) return false;
+      closeModal(dlg);
+      return true;
+    },
+  };
+
   applyPreferences(currentPrefs, true);
   setBusyUI(false);
   refreshParamPresetOptions();
   renderImagePreviews();
   renderSidebar();
   renderActiveThread();
+  if (input) input.value = draftForThread(activeThreadId);
   syncSidebarToggle();
   loadModels();
   if (currentPrefs.syncChats === true && preferencesDialog) syncChatsNow().catch(() => {});
-  return { runController, threads, activeThreadId, syncChatsNow };
+
+  try { globalThis.CowabungaCore = coreApi; } catch { /* ignore */ }
+  try { win.CowabungaCore = coreApi; } catch { /* ignore */ }
+  if (typeof window !== 'undefined') {
+    try { window.CowabungaCore = coreApi; } catch { /* ignore */ }
+  }
+
+  return { runController, threads, activeThreadId, syncChatsNow, core: coreApi };
 }
 
 if (typeof document !== 'undefined') {
