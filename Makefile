@@ -216,9 +216,9 @@ build-repeater: local-registry docker-repeater ## Build the repeater container a
 	@echo "MODEL_DATA=false: preparing stripped package $(notdir $@)"
 	@rm -rf $@ && python3 scripts/strip_data_injections.py packages/$(notdir $@) $@
 
-docker-llm-stub: sdk-wheel-registry
+docker-llm-stub:
 	## Build the TensorZero-backed LLM stub and the tz-bridge proxy images
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile packages/llm-stub
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile .
 	docker tag ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION}
 	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile.tz-bridge packages/llm-stub
 	docker tag ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
@@ -437,3 +437,10 @@ silent-fresh-cowabunga-cpu-turso:
 	@echo "UI deployed in namespace cowabunga (use zarf connect or kubectl port-forward to access)"
 	@echo "API deployed in namespace cowabungaai on port 8080 (use zarf connect or kubectl port-forward)"
 	@echo "Turso database is available at turso.cowabungaai.svc.cluster.local:8080"
+
+.PHONY: test-eval-gates eval-gates
+test-eval-gates: ## Run offline eval gate unit tests and fixtures
+	python3 scripts/test_run_eval_gates.py
+
+eval-gates: ## Run eval gate against API (COWABUNGA_EVAL_BASE_URL, COWABUNGA_EVAL_API_KEY, ARGS)
+	python3 scripts/run_eval_gates.py $(ARGS)

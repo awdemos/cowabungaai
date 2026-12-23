@@ -136,6 +136,22 @@ pub async fn serve(addr: std::net::SocketAddr) -> Result<(), tonic::transport::E
         .add_service(ChatCompletionStreamServiceServer::new(Repeater))
         .add_service(TokenCountServiceServer::new(Repeater))
         .add_service(NameServiceServer::new(Repeater))
-        .serve(addr)
+        .serve_with_shutdown(addr, shutdown_signal())
         .await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

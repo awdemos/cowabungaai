@@ -1,6 +1,6 @@
 //! In-memory storage adapter for unit tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,10 +9,13 @@ use tokio::sync::RwLock;
 
 use crate::error::StorageError;
 use crate::storage::{
-    ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
-    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, MAX_WEBUI_SESSIONS_PER_USER, ShareRow,
-    Storage, WebuiChatRow, WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
-    WebuiSessionRow, clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
+    ApiKeyRecord, ApiKeySummary, ApiRequestMetricRow, ApiRunRow, ApiUsageRow, KeyPolicy,
+    KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER, MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER,
+    MAX_WEBUI_SESSIONS_PER_USER, ShareRow, Storage, WebauthnCredentialRow, WebuiChatRow,
+    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow, WebuiSessionRow, WorkspaceMemberRow,
+    WorkspaceRow, clean_email_or_synthetic, normalize_api_metric_row, valid_webui_token_hash,
+    valid_webui_user_id, validate_api_run_row, validate_key_policy, validate_webauthn_row,
+    validate_workspace_member_args, validate_workspace_new,
 };
 
 const MAX_KV_PAYLOAD_BYTES: usize = 4_000_000;
@@ -55,6 +58,18 @@ struct WebuiMemoryData {
     quotas: HashMap<String, StoredQuota>,
     webui_sessions: HashMap<String, WebuiSessionRow>,
     users: HashMap<String, (String, bool)>,
+    workspaces: HashMap<String, WorkspaceRow>,
+    workspace_members: HashMap<(String, String), WorkspaceMemberRow>,
+    webauthn_credentials: HashMap<String, WebauthnCredentialRow>,
+    api_runs: HashMap<String, ApiRunRow>,
+    api_metrics: Vec<ApiRequestMetricRow>,
+}
+
+fn apply_policy_to_record(rec: &mut ApiKeyRecord, policy: &KeyPolicy) {
+    rec.scopes = policy.scopes.clone();
+    rec.allowed_models = policy.allowed_models.clone();
+    rec.allowed_cidrs = policy.allowed_cidrs.clone();
+    rec.workspace_id = policy.workspace_id.clone();
 }
 
 fn today_utc() -> String {
@@ -125,6 +140,10 @@ impl MemoryStorage {
                     created_at: "2026-01-01 00:00:00".to_string(),
                     last_used_at: None,
                     is_active: true,
+                    scopes: record.scopes,
+                    allowed_models: record.allowed_models,
+                    allowed_cidrs: record.allowed_cidrs,
+                    workspace_id: record.workspace_id,
                 },
                 key_hash,
             },
@@ -195,6 +214,19 @@ impl Storage for MemoryStorage {
         key_hash: &str,
         name: &str,
     ) -> Result<(), StorageError> {
+        self.insert_api_key_with_policy(user_id, key_id, key_hash, name, &KeyPolicy::default())
+            .await
+    }
+
+    async fn insert_api_key_with_policy(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        key_hash: &str,
+        name: &str,
+        policy: &KeyPolicy,
+    ) -> Result<(), StorageError> {
+        validate_key_policy(policy)?;
         let mut meta = self.key_meta.write().await;
         let active = meta
             .values()
@@ -214,6 +246,10 @@ impl Storage for MemoryStorage {
             id: key_id.to_string(),
             user_id: user_id.to_string(),
             name: name.to_string(),
+            scopes: policy.scopes.clone(),
+            allowed_models: policy.allowed_models.clone(),
+            allowed_cidrs: policy.allowed_cidrs.clone(),
+            workspace_id: policy.workspace_id.clone(),
         };
         self.by_hash.write().await.insert(key_hash.to_string(), rec);
         meta.insert(
@@ -226,6 +262,10 @@ impl Storage for MemoryStorage {
                     created_at: "2026-01-02 00:00:00".to_string(),
                     last_used_at: None,
                     is_active: true,
+                    scopes: policy.scopes.clone(),
+                    allowed_models: policy.allowed_models.clone(),
+                    allowed_cidrs: policy.allowed_cidrs.clone(),
+                    workspace_id: policy.workspace_id.clone(),
                 },
                 key_hash: key_hash.to_string(),
             },
@@ -237,6 +277,36 @@ impl Storage for MemoryStorage {
             .entry(user_id.to_string())
             .or_insert_with(|| (format!("{user_id}@api-keys.cowabungaai.local"), false));
         Ok(())
+    }
+
+    async fn update_api_key_policy(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        policy: &KeyPolicy,
+    ) -> Result<bool, StorageError> {
+        validate_key_policy(policy)?;
+        {
+            let mut meta = self.key_meta.write().await;
+            let Some(entry) = meta.get_mut(key_id).filter(|m| m.user_id == user_id) else {
+                return Ok(false);
+            };
+            entry.summary.scopes = policy.scopes.clone();
+            entry.summary.allowed_models = policy.allowed_models.clone();
+            entry.summary.allowed_cidrs = policy.allowed_cidrs.clone();
+            entry.summary.workspace_id = policy.workspace_id.clone();
+        }
+        for rec in self.by_hash.write().await.values_mut() {
+            if rec.id == key_id && rec.user_id == user_id {
+                apply_policy_to_record(rec, policy);
+            }
+        }
+        for rec in self.api_keys.write().await.values_mut() {
+            if rec.id == key_id && rec.user_id == user_id {
+                apply_policy_to_record(rec, policy);
+            }
+        }
+        Ok(true)
     }
 
     async fn revoke_api_key(&self, user_id: &str, key_id: &str) -> Result<(), StorageError> {
@@ -294,6 +364,7 @@ impl Storage for MemoryStorage {
             .is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share(
         &self,
         user_id: &str,
@@ -316,6 +387,7 @@ impl Storage for MemoryStorage {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share_full(
         &self,
         user_id: &str,
@@ -835,5 +907,361 @@ impl Storage for MemoryStorage {
     async fn is_admin_user(&self, user_id: &str) -> Result<bool, StorageError> {
         let data = self.webui.read().await;
         Ok(data.users.get(user_id).map(|u| u.1).unwrap_or(false))
+    }
+
+    async fn create_workspace(
+        &self,
+        id: &str,
+        name: &str,
+        owner_user_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let clean_name = validate_workspace_new(id, name, owner_user_id)?;
+        let mut data = self.webui.write().await;
+        if data.workspaces.contains_key(id) {
+            return Err(StorageError::Conflict("workspace exists".to_string()));
+        }
+        data.workspaces.insert(
+            id.to_string(),
+            WorkspaceRow {
+                id: id.to_string(),
+                name: clean_name,
+                owner_user_id: owner_user_id.to_string(),
+                created_at: now_ms,
+            },
+        );
+        data.workspace_members.insert(
+            (id.to_string(), owner_user_id.to_string()),
+            WorkspaceMemberRow {
+                user_id: owner_user_id.to_string(),
+                role: "owner".to_string(),
+                created_at: now_ms,
+            },
+        );
+        Ok(())
+    }
+
+    async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRow>, StorageError> {
+        Ok(self.webui.read().await.workspaces.get(id).cloned())
+    }
+
+    async fn list_user_workspaces(&self, user_id: &str) -> Result<Vec<WorkspaceRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WorkspaceRow> = data
+            .workspace_members
+            .keys()
+            .filter(|(_, uid)| uid == user_id)
+            .filter_map(|(wid, _)| data.workspaces.get(wid).cloned())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    async fn add_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        role: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        validate_workspace_member_args(role, user_id)?;
+        let mut data = self.webui.write().await;
+        if !data.workspaces.contains_key(workspace_id) {
+            return Err(StorageError::NotFound);
+        }
+        data.workspace_members
+            .entry((workspace_id.to_string(), user_id.to_string()))
+            .and_modify(|m| {
+                if m.role != "owner" {
+                    m.role = role.to_string();
+                }
+            })
+            .or_insert_with(|| WorkspaceMemberRow {
+                user_id: user_id.to_string(),
+                role: role.to_string(),
+                created_at: now_ms,
+            });
+        Ok(())
+    }
+
+    async fn remove_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        let key = (workspace_id.to_string(), user_id.to_string());
+        let removable = data
+            .workspace_members
+            .get(&key)
+            .is_some_and(|m| m.role != "owner");
+        if removable {
+            data.workspace_members.remove(&key);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn list_workspace_members(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkspaceMemberRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WorkspaceMemberRow> = data
+            .workspace_members
+            .iter()
+            .filter(|((wid, _), _)| wid == workspace_id)
+            .map(|(_, m)| m.clone())
+            .collect();
+        out.sort_by(|a, b| {
+            let a_owner = (a.role == "owner") as u8;
+            let b_owner = (b.role == "owner") as u8;
+            b_owner.cmp(&a_owner).then(a.user_id.cmp(&b.user_id))
+        });
+        Ok(out)
+    }
+
+    async fn is_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Result<bool, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data
+            .workspace_members
+            .contains_key(&(workspace_id.to_string(), user_id.to_string())))
+    }
+
+    async fn delete_workspace(
+        &self,
+        workspace_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, StorageError> {
+        {
+            let mut data = self.webui.write().await;
+            match data.workspaces.get(workspace_id) {
+                Some(ws) if ws.owner_user_id == owner_user_id => {}
+                _ => return Ok(false),
+            }
+            data.workspaces.remove(workspace_id);
+            data.workspace_members
+                .retain(|(wid, _), _| wid != workspace_id);
+        }
+
+        let mut meta = self.key_meta.write().await;
+        for entry in meta.values_mut() {
+            if entry.summary.workspace_id.as_deref() == Some(workspace_id) {
+                entry.summary.workspace_id = None;
+            }
+        }
+        drop(meta);
+        for rec in self.by_hash.write().await.values_mut() {
+            if rec.workspace_id.as_deref() == Some(workspace_id) {
+                rec.workspace_id = None;
+            }
+        }
+        for rec in self.api_keys.write().await.values_mut() {
+            if rec.workspace_id.as_deref() == Some(workspace_id) {
+                rec.workspace_id = None;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn upsert_webauthn_credential(
+        &self,
+        row: WebauthnCredentialRow,
+    ) -> Result<(), StorageError> {
+        validate_webauthn_row(&row)?;
+        let mut data = self.webui.write().await;
+        if let Some(existing) = data.webauthn_credentials.get(&row.cred_id).cloned() {
+            if existing.user_id != row.user_id {
+                return Err(StorageError::Conflict(
+                    "credential already registered".to_string(),
+                ));
+            }
+            let updated = WebauthnCredentialRow {
+                cred_id: row.cred_id,
+                user_id: row.user_id,
+                label: row.label,
+                passkey_json: row.passkey_json,
+                created_at: existing.created_at,
+                last_used_at: row.last_used_at.or(existing.last_used_at),
+            };
+            data.webauthn_credentials
+                .insert(updated.cred_id.clone(), updated);
+            return Ok(());
+        }
+
+        let count = data
+            .webauthn_credentials
+            .values()
+            .filter(|r| r.user_id == row.user_id)
+            .count();
+        if count >= 20 {
+            return Err(StorageError::Conflict(
+                "Maximum 20 passkeys per user".to_string(),
+            ));
+        }
+        data.webauthn_credentials.insert(row.cred_id.clone(), row);
+        Ok(())
+    }
+
+    async fn get_webauthn_credential(
+        &self,
+        cred_id: &str,
+    ) -> Result<Option<WebauthnCredentialRow>, StorageError> {
+        Ok(self
+            .webui
+            .read()
+            .await
+            .webauthn_credentials
+            .get(cred_id)
+            .cloned())
+    }
+
+    async fn list_webauthn_credentials(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<WebauthnCredentialRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WebauthnCredentialRow> = data
+            .webauthn_credentials
+            .values()
+            .filter(|r| r.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then(a.cred_id.cmp(&b.cred_id))
+        });
+        Ok(out)
+    }
+
+    async fn touch_webauthn_credential(
+        &self,
+        cred_id: &str,
+        passkey_json: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = self.webui.write().await;
+        let Some(row) = data.webauthn_credentials.get_mut(cred_id) else {
+            return Err(StorageError::NotFound);
+        };
+        row.passkey_json = passkey_json.to_string();
+        row.last_used_at = Some(now_ms);
+        Ok(())
+    }
+
+    async fn delete_webauthn_credential(
+        &self,
+        user_id: &str,
+        cred_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        let owned = data
+            .webauthn_credentials
+            .get(cred_id)
+            .is_some_and(|r| r.user_id == user_id);
+        if owned {
+            data.webauthn_credentials.remove(cred_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn upsert_api_run(&self, row: ApiRunRow) -> Result<(), StorageError> {
+        validate_api_run_row(&row)?;
+        let mut data = self.webui.write().await;
+        let stored = match data.api_runs.get(&row.run_id) {
+            Some(existing) => ApiRunRow {
+                user_id: existing.user_id.clone(),
+                created_at: existing.created_at,
+                ..row.clone()
+            },
+            None => row.clone(),
+        };
+        data.api_runs.insert(row.run_id.clone(), stored);
+
+        let mut finished: Vec<(String, i64)> = data
+            .api_runs
+            .values()
+            .filter(|r| r.user_id == row.user_id && r.status != "running")
+            .map(|r| (r.run_id.clone(), r.updated_at))
+            .collect();
+        finished.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+        let keep: HashSet<String> = finished.into_iter().take(480).map(|(id, _)| id).collect();
+        data.api_runs
+            .retain(|id, r| r.user_id != row.user_id || r.status == "running" || keep.contains(id));
+        Ok(())
+    }
+
+    async fn get_api_run(
+        &self,
+        run_id: &str,
+        user_id: &str,
+    ) -> Result<Option<ApiRunRow>, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data
+            .api_runs
+            .get(run_id)
+            .filter(|r| r.user_id == user_id)
+            .cloned())
+    }
+
+    async fn list_api_runs(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ApiRunRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<ApiRunRow> = data
+            .api_runs
+            .values()
+            .filter(|r| r.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then(a.run_id.cmp(&b.run_id))
+        });
+        Ok(out.into_iter().take(limit.clamp(1, 100)).collect())
+    }
+
+    async fn insert_api_request_metric(
+        &self,
+        row: ApiRequestMetricRow,
+    ) -> Result<(), StorageError> {
+        let row = normalize_api_metric_row(row)?;
+        let cutoff = row.created_at.saturating_sub(30 * 86_400_000);
+        let mut data = self.webui.write().await;
+        data.api_metrics.push(row);
+        data.api_metrics.retain(|m| m.created_at >= cutoff);
+        if data.api_metrics.len() > 50_000 {
+            data.api_metrics
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            data.api_metrics.truncate(50_000);
+        }
+        Ok(())
+    }
+
+    async fn list_api_request_metrics(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ApiRequestMetricRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<ApiRequestMetricRow> = data
+            .api_metrics
+            .iter()
+            .filter(|m| m.created_at >= since_ms)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out.into_iter().take(limit.clamp(1, 20_000)).collect())
     }
 }

@@ -10,6 +10,10 @@ pub struct ApiKeyRecord {
     pub id: String,
     pub user_id: String,
     pub name: String,
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
+    pub workspace_id: Option<String>,
 }
 
 /// Maximum number of simultaneously active API keys per user account.
@@ -23,6 +27,10 @@ pub struct ApiKeySummary {
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub is_active: bool,
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
+    pub workspace_id: Option<String>,
 }
 
 pub const MAX_WEBUI_CHATS_RETURNED: usize = 500;
@@ -122,6 +130,81 @@ pub struct WebuiSessionRow {
     pub created_at: i64,
 }
 
+/// Optional access restrictions attached to an API key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPolicy {
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
+    pub workspace_id: Option<String>,
+}
+
+/// A registered WebAuthn/passkey credential owned by a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebauthnCredentialRow {
+    pub cred_id: String,
+    pub user_id: String,
+    pub label: String,
+    pub passkey_json: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// A workspace row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRow {
+    pub id: String,
+    pub name: String,
+    pub owner_user_id: String,
+    pub created_at: i64,
+}
+
+/// A workspace membership row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMemberRow {
+    pub user_id: String,
+    pub role: String,
+    pub created_at: i64,
+}
+
+/// A persisted API run row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiRunRow {
+    pub run_id: String,
+    pub user_id: String,
+    pub thread_id: Option<String>,
+    pub model: String,
+    pub status: String,
+    pub response_json: Option<String>,
+    pub error: Option<String>,
+    pub last_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+/// One request metric sample. Timestamps are epoch milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiRequestMetricRow {
+    pub trace_id: String,
+    pub span_id: String,
+    pub user_id: String,
+    pub key_id: String,
+    pub model: String,
+    pub backend: String,
+    pub stream: bool,
+    pub status_code: i64,
+    pub ttft_ms: Option<f64>,
+    pub total_ms: f64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub tokens_per_sec: Option<f64>,
+    pub cost_usd: f64,
+    pub queue_ms: Option<f64>,
+    pub route_reason: String,
+    pub created_at: i64,
+}
+
 fn unsupported(name: &str) -> StorageError {
     StorageError::Database(format!("{name} not supported by storage backend"))
 }
@@ -148,6 +231,464 @@ pub(crate) fn clean_email_or_synthetic(user_id: &str, email: Option<&str>) -> St
         }
     }
     format!("{user_id}@users.cowabunga.local")
+}
+
+pub(crate) fn non_control_len(s: &str, min: usize, max: usize) -> bool {
+    let n = s.chars().count();
+    (min..=max).contains(&n) && !s.chars().any(char::is_control)
+}
+
+pub(crate) fn ascii_id_chars(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn validate_key_policy(policy: &KeyPolicy) -> Result<(), StorageError> {
+    let items_ok =
+        |items: &[String]| items.len() <= 64 && items.iter().all(|s| non_control_len(s, 1, 128));
+    let workspace_ok = policy
+        .workspace_id
+        .as_deref()
+        .is_none_or(|id| ascii_id_chars(id, 1, 64));
+    if items_ok(&policy.scopes)
+        && items_ok(&policy.allowed_models)
+        && items_ok(&policy.allowed_cidrs)
+        && workspace_ok
+    {
+        Ok(())
+    } else {
+        Err(StorageError::Conflict("invalid key policy".to_string()))
+    }
+}
+
+pub(crate) fn encode_policy_list(items: &[String]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in item.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                _ if (ch as u32) < 0x20 => {
+                    let code = ch as u8;
+                    out.push_str("\\u00");
+                    out.push(HEX[((code >> 4) & 0x0f) as usize] as char);
+                    out.push(HEX[(code & 0x0f) as usize] as char);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    Some(out)
+}
+
+pub(crate) fn decode_policy_list(raw: Option<String>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let items = match parse_json_string_array(&raw) {
+        Some(items) => items,
+        None => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+    };
+    items
+        .into_iter()
+        .filter(|s| s.chars().count() <= 128 && !s.chars().any(char::is_control))
+        .collect()
+}
+
+pub(crate) fn validate_workspace_new(
+    id: &str,
+    name: &str,
+    owner_user_id: &str,
+) -> Result<String, StorageError> {
+    let trimmed_name = name.trim();
+    if ascii_id_chars(id, 3, 64)
+        && non_control_len(trimmed_name, 1, 80)
+        && !name.chars().any(char::is_control)
+        && valid_webui_user_id(owner_user_id)
+    {
+        Ok(trimmed_name.to_string())
+    } else {
+        Err(StorageError::Conflict("invalid workspace".to_string()))
+    }
+}
+
+pub(crate) fn validate_workspace_member_args(
+    role: &str,
+    user_id: &str,
+) -> Result<(), StorageError> {
+    if matches!(role, "member" | "admin") && valid_webui_user_id(user_id) {
+        Ok(())
+    } else {
+        Err(StorageError::Conflict(
+            "invalid workspace member".to_string(),
+        ))
+    }
+}
+
+pub(crate) fn validate_webauthn_row(row: &WebauthnCredentialRow) -> Result<(), StorageError> {
+    let cred_ok = (8..=256).contains(&row.cred_id.len())
+        && row
+            .cred_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'+' | b'-' | b'/'));
+    let passkey_ok =
+        (20..=65_536).contains(&row.passkey_json.len()) && is_json_object(&row.passkey_json);
+    if cred_ok
+        && valid_webui_user_id(&row.user_id)
+        && row.label.chars().count() <= 80
+        && !row.label.chars().any(char::is_control)
+        && passkey_ok
+    {
+        Ok(())
+    } else {
+        Err(StorageError::Conflict(
+            "invalid passkey credential".to_string(),
+        ))
+    }
+}
+
+pub(crate) fn validate_api_run_row(row: &ApiRunRow) -> Result<(), StorageError> {
+    let response_ok = row
+        .response_json
+        .as_deref()
+        .is_none_or(|json| json.len() <= 16 * 1024 * 1024 && is_valid_json(json));
+    let error_ok = row
+        .error
+        .as_deref()
+        .is_none_or(|err| err.chars().count() <= 4096);
+    if ascii_id_chars(&row.run_id, 6, 80)
+        && valid_webui_user_id(&row.user_id)
+        && non_control_len(&row.model, 1, 200)
+        && matches!(
+            row.status.as_str(),
+            "running" | "completed" | "error" | "cancelled"
+        )
+        && response_ok
+        && error_ok
+        && row.last_seq >= 0
+    {
+        Ok(())
+    } else {
+        Err(StorageError::Conflict("invalid api run".to_string()))
+    }
+}
+
+pub(crate) fn normalize_api_metric_row(
+    mut row: ApiRequestMetricRow,
+) -> Result<ApiRequestMetricRow, StorageError> {
+    let opt_nonneg = |v: Option<f64>| v.is_none_or(|x| x.is_finite() && x >= 0.0);
+    if row.trace_id.len() == 32
+        && row.trace_id.bytes().all(|b| b.is_ascii_hexdigit())
+        && row.span_id.len() == 16
+        && row.span_id.bytes().all(|b| b.is_ascii_hexdigit())
+        && non_control_len(&row.user_id, 1, 120)
+        && non_control_len(&row.key_id, 1, 80)
+        && non_control_len(&row.model, 1, 200)
+        && row.total_ms.is_finite()
+        && row.total_ms >= 0.0
+        && row.cost_usd.is_finite()
+        && row.cost_usd >= 0.0
+        && opt_nonneg(row.ttft_ms)
+        && opt_nonneg(row.tokens_per_sec)
+        && opt_nonneg(row.queue_ms)
+    {
+        row.trace_id = row.trace_id.to_ascii_lowercase();
+        row.span_id = row.span_id.to_ascii_lowercase();
+        Ok(row)
+    } else {
+        Err(StorageError::Conflict(
+            "invalid api request metric".to_string(),
+        ))
+    }
+}
+
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl JsonReader<'_> {
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
+        let mut val: u16 = 0;
+        for b in slice {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(()),
+            };
+            val = val * 16 + digit as u16;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return String::from_utf8(out).map_err(|_| ()),
+                b if b < 0x20 => return Err(()),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos).ok_or(())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let first = self.parse_hex4()?;
+                            let code_point = if (0xD800..=0xDBFF).contains(&first) {
+                                self.expect_bytes(b"\\u")?;
+                                let second = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return Err(());
+                                }
+                                0x10000
+                                    + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return Err(());
+                            } else {
+                                first as u32
+                            };
+                            let ch = char::from_u32(code_point).ok_or(())?;
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                _ => out.push(b),
+            }
+        }
+        Err(())
+    }
+
+    fn parse_number(&mut self) -> Result<(), ()> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                if self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    return Err(());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(());
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(());
+            }
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+        let value: f64 = text.parse().map_err(|_| ())?;
+        if !value.is_finite() {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'{') => {
+                self.pos += 1;
+                self.depth += 1;
+                if self.depth > 128 {
+                    return Err(());
+                }
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.parse_string()?;
+                    self.skip_ws();
+                    self.expect_bytes(b":")?;
+                    self.parse_value()?;
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.depth += 1;
+                if self.depth > 128 {
+                    return Err(());
+                }
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                loop {
+                    self.parse_value()?;
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            Some(b'"') => self.parse_string().map(|_| ()),
+            Some(b't') => self.expect_bytes(b"true"),
+            Some(b'f') => self.expect_bytes(b"false"),
+            Some(b'n') => self.expect_bytes(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn finish(mut self) -> Result<(), ()> {
+        self.skip_ws();
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
+pub(crate) fn is_valid_json(s: &str) -> bool {
+    let mut reader = JsonReader {
+        bytes: s.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    reader.parse_value().is_ok() && reader.finish().is_ok()
+}
+
+fn is_json_object(s: &str) -> bool {
+    let trimmed = s.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    is_valid_json(s)
+}
+
+fn parse_json_string_array(s: &str) -> Option<Vec<String>> {
+    let mut reader = JsonReader {
+        bytes: s.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    reader.skip_ws();
+    reader.expect_bytes(b"[").ok()?;
+    reader.skip_ws();
+    let mut out = Vec::new();
+    if reader.bytes.get(reader.pos) == Some(&b']') {
+        reader.pos += 1;
+        reader.finish().ok()?;
+        return Some(out);
+    }
+    loop {
+        reader.skip_ws();
+        out.push(reader.parse_string().ok()?);
+        reader.skip_ws();
+        match reader.bytes.get(reader.pos) {
+            Some(b',') => reader.pos += 1,
+            Some(b']') => {
+                reader.pos += 1;
+                reader.finish().ok()?;
+                return Some(out);
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Abstract storage seam for all CowabungaAI persistence operations.
@@ -214,6 +755,7 @@ pub trait Storage: Send + Sync {
     }
 
     /// Insert a share row storing only `token_hash`.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share(
         &self,
         _user_id: &str,
@@ -338,6 +880,7 @@ pub trait Storage: Send + Sync {
     }
 
     /// Insert a share row including `live` and `thread_id` fields.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share_full(
         &self,
         user_id: &str,
@@ -459,5 +1002,180 @@ pub trait Storage: Send + Sync {
     /// Return whether `user_id` has `is_admin` set (false when missing).
     async fn is_admin_user(&self, _user_id: &str) -> Result<bool, StorageError> {
         Ok(false)
+    }
+
+    /// Insert an active API key with an explicit access policy.
+    async fn insert_api_key_with_policy(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        key_hash: &str,
+        name: &str,
+        _policy: &KeyPolicy,
+    ) -> Result<(), StorageError> {
+        self.insert_api_key(user_id, key_id, key_hash, name).await
+    }
+
+    /// Replace the policy on an API key owned by `user_id`.
+    async fn update_api_key_policy(
+        &self,
+        _user_id: &str,
+        _key_id: &str,
+        _policy: &KeyPolicy,
+    ) -> Result<bool, StorageError> {
+        Err(unsupported("update_api_key_policy"))
+    }
+
+    /// Create a workspace and add its owner membership.
+    async fn create_workspace(
+        &self,
+        _id: &str,
+        _name: &str,
+        _owner_user_id: &str,
+        _now_ms: i64,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("create_workspace"))
+    }
+
+    /// Fetch one workspace by id.
+    async fn get_workspace(&self, _id: &str) -> Result<Option<WorkspaceRow>, StorageError> {
+        Err(unsupported("get_workspace"))
+    }
+
+    /// List workspaces a user belongs to, ordered by name then id ascending.
+    async fn list_user_workspaces(
+        &self,
+        _user_id: &str,
+    ) -> Result<Vec<WorkspaceRow>, StorageError> {
+        Err(unsupported("list_user_workspaces"))
+    }
+
+    /// Add or update a non-owner workspace member (`member` or `admin`).
+    async fn add_workspace_member(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+        _role: &str,
+        _now_ms: i64,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("add_workspace_member"))
+    }
+
+    /// Remove a non-owner workspace member. Returns true when a row was removed.
+    async fn remove_workspace_member(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+    ) -> Result<bool, StorageError> {
+        Err(unsupported("remove_workspace_member"))
+    }
+
+    /// List workspace members with owner first, then user_id ascending.
+    async fn list_workspace_members(
+        &self,
+        _workspace_id: &str,
+    ) -> Result<Vec<WorkspaceMemberRow>, StorageError> {
+        Err(unsupported("list_workspace_members"))
+    }
+
+    /// Return whether `user_id` is a member of `workspace_id`.
+    async fn is_workspace_member(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    /// Delete a workspace owned by `owner_user_id` and clear key workspace bindings.
+    async fn delete_workspace(
+        &self,
+        _workspace_id: &str,
+        _owner_user_id: &str,
+    ) -> Result<bool, StorageError> {
+        Err(unsupported("delete_workspace"))
+    }
+
+    /// Insert or update a WebAuthn credential (max 20 per user).
+    async fn upsert_webauthn_credential(
+        &self,
+        _row: WebauthnCredentialRow,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("upsert_webauthn_credential"))
+    }
+
+    /// Fetch a WebAuthn credential by credential id.
+    async fn get_webauthn_credential(
+        &self,
+        _cred_id: &str,
+    ) -> Result<Option<WebauthnCredentialRow>, StorageError> {
+        Err(unsupported("get_webauthn_credential"))
+    }
+
+    /// List WebAuthn credentials for a user ordered by created_at descending.
+    async fn list_webauthn_credentials(
+        &self,
+        _user_id: &str,
+    ) -> Result<Vec<WebauthnCredentialRow>, StorageError> {
+        Err(unsupported("list_webauthn_credentials"))
+    }
+
+    /// Update credential JSON and last_used_at on successful authentication.
+    async fn touch_webauthn_credential(
+        &self,
+        _cred_id: &str,
+        _passkey_json: &str,
+        _now_ms: i64,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("touch_webauthn_credential"))
+    }
+
+    /// Delete a credential owned by `user_id`.
+    async fn delete_webauthn_credential(
+        &self,
+        _user_id: &str,
+        _cred_id: &str,
+    ) -> Result<bool, StorageError> {
+        Err(unsupported("delete_webauthn_credential"))
+    }
+
+    /// Insert or update an API run (owner and created_at immutable) and prune old runs.
+    async fn upsert_api_run(&self, _row: ApiRunRow) -> Result<(), StorageError> {
+        Err(unsupported("upsert_api_run"))
+    }
+
+    /// Fetch an API run scoped to `user_id`.
+    async fn get_api_run(
+        &self,
+        _run_id: &str,
+        _user_id: &str,
+    ) -> Result<Option<ApiRunRow>, StorageError> {
+        Err(unsupported("get_api_run"))
+    }
+
+    /// List recent API runs for `user_id` (limit clamped to 1..=100).
+    async fn list_api_runs(
+        &self,
+        _user_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ApiRunRow>, StorageError> {
+        Err(unsupported("list_api_runs"))
+    }
+
+    /// Insert one request metric and prune rows older than 30 days.
+    async fn insert_api_request_metric(
+        &self,
+        _row: ApiRequestMetricRow,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("insert_api_request_metric"))
+    }
+
+    /// List metrics since `since_ms` newest first (limit clamped to 1..=20_000).
+    async fn list_api_request_metrics(
+        &self,
+        _since_ms: i64,
+        _limit: usize,
+    ) -> Result<Vec<ApiRequestMetricRow>, StorageError> {
+        Err(unsupported("list_api_request_metrics"))
     }
 }

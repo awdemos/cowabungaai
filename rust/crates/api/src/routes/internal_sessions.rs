@@ -34,7 +34,10 @@ fn server_error(message: &str) -> Response {
     )
 }
 
-fn verify_internal_secret(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn verify_internal_secret(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
     let expected = state.pack3.internal_session_secret.as_str();
     if expected.trim().is_empty() {
         return Err(not_found_error("Requested route was not found"));
@@ -60,14 +63,14 @@ fn verify_internal_secret(state: &AppState, headers: &HeaderMap) -> Result<(), R
     Ok(())
 }
 
-fn valid_session_user_id(s: &str) -> bool {
+pub(crate) fn valid_session_user_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 120
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
-fn valid_token_hash(s: &str) -> bool {
+pub(crate) fn valid_token_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -250,6 +253,10 @@ pub async fn oidc_session(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().count() <= 254 && !s.chars().any(char::is_control))
         .map(str::to_string);
+    let session_key_name = match body.get("keyName").and_then(Value::as_str) {
+        Some("webui-passkey-session") => "webui-passkey-session",
+        _ => SESSION_KEY_NAME,
+    };
     let is_admin_hint = body
         .get("isAdmin")
         .and_then(Value::as_bool)
@@ -268,7 +275,7 @@ pub async fn oidc_session(
         Ok(keys) => {
             let mut session_keys: Vec<_> = keys
                 .into_iter()
-                .filter(|s| s.name == SESSION_KEY_NAME && s.is_active)
+                .filter(|s| s.name == session_key_name && s.is_active)
                 .collect();
             if session_keys.len() >= 8 {
                 session_keys.sort_by(|a, b| {
@@ -298,7 +305,7 @@ pub async fn oidc_session(
 
     match state
         .storage
-        .insert_api_key(user_id, &key_id, &key_hash, SESSION_KEY_NAME)
+        .insert_api_key(user_id, &key_id, &key_hash, session_key_name)
         .await
     {
         Ok(()) => {

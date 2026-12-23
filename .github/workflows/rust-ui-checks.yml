@@ -19,7 +19,7 @@ jobs:
       - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libssl-dev
           rustup toolchain install 1.85 --profile minimal --component rustfmt,clippy
 
       - name: JS syntax check (ESM)
@@ -35,13 +35,13 @@ jobs:
 
       - name: Rust clippy
         working-directory: rust
-        run: cargo +1.85 clippy -p cowabunga-api -p cowabunga-ui --all-targets
+        run: cargo +1.85 clippy --locked -p cowabunga-api -p cowabunga-ui -p cowabunga-db --all-targets
 
       - name: Install PyYAML for chart render tests
         run: python3 -m pip install pyyaml
       - name: Rust tests
         working-directory: rust
-        run: cargo +1.85 test -p cowabunga-api -p cowabunga-ui
+        run: cargo +1.85 test --locked -p cowabunga-db -p cowabunga-api -p cowabunga-ui
 
   packaging-and-uds:
     runs-on: ubuntu-latest

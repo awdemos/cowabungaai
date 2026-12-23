@@ -368,6 +368,7 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
         middleware::from_fn_with_state(ChatGuard::new(chat_config), chat_guard_middleware);
 
     let protected = Router::new()
+        .route("/api/v1/me", get(crate::auth::me))
         .route("/openai/v1/models", get(routes::models::list_models))
         .route("/openai/v1/models/{model}", get(routes::models::get_model))
         .route(
@@ -404,6 +405,44 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
         .route(
             "/openai/v1/keys/{id}",
             post(routes::keys::revoke_key).delete(routes::keys::revoke_key),
+        )
+        .route(
+            "/openai/v1/keys/{id}/policy",
+            post(routes::keys::update_key_policy).put(routes::keys::update_key_policy),
+        )
+        .route(
+            "/api/v1/workspaces",
+            get(routes::workspaces::list_workspaces).post(routes::workspaces::create_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{id}",
+            get(routes::workspaces::get_workspace).delete(routes::workspaces::delete_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/members",
+            post(routes::workspaces::add_member),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/members/{user_id}",
+            axum::routing::delete(routes::workspaces::remove_member),
+        )
+        .route("/api/v1/runs", get(routes::runs::list_runs))
+        .route("/api/v1/runs/{run_id}", get(routes::runs::get_run))
+        .route(
+            "/api/v1/runs/{run_id}/stream",
+            get(routes::runs::stream_run),
+        )
+        .route(
+            "/api/v1/runs/{run_id}/cancel",
+            post(routes::runs::cancel_run),
+        )
+        .route(
+            "/api/v1/admin/observability",
+            get(routes::observability::get_observability),
+        )
+        .route(
+            "/api/v1/admin/traces/{trace_id}",
+            get(routes::observability::get_trace),
         )
         .route("/api/v1/chats", get(routes::webui_chats::list_chats))
         .route(
@@ -591,7 +630,27 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
             "/internal/oidc/session",
             post(routes::internal_sessions::oidc_session),
         )
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .route(
+            "/internal/passkeys/put",
+            post(routes::internal_passkeys::put_passkey),
+        )
+        .route(
+            "/internal/passkeys/get",
+            post(routes::internal_passkeys::get_passkey),
+        )
+        .route(
+            "/internal/passkeys/list",
+            post(routes::internal_passkeys::list_passkeys),
+        )
+        .route(
+            "/internal/passkeys/touch",
+            post(routes::internal_passkeys::touch_passkey),
+        )
+        .route(
+            "/internal/passkeys/delete",
+            post(routes::internal_passkeys::delete_passkey),
+        )
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(state.clone());
 
     public

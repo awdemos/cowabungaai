@@ -1,0 +1,143 @@
+/* Pack 6 security UI styles (Lane 1): passkeys, workspaces, and key policy box. */
+
+.passkey-login-box {
+  margin-bottom: 1rem;
+  text-align: center;
+}
+
+.passkey-login-box button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.passkeys-teams-dialog {
+  max-width: 640px;
+  width: min(92vw, 640px);
+}
+
+.security-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.security-tabs {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.security-tabs .secondary-btn.active {
+  border-color: #2dd4bf;
+  color: #2dd4bf;
+}
+
+.security-form-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+.security-form-row input,
+.security-form-row select {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.security-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.5rem 0;
+}
+
+.security-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.35);
+  flex-wrap: wrap;
+}
+
+.security-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.security-row-title {
+  font-weight: 600;
+}
+
+.ws-member-row {
+  justify-content: flex-start;
+}
+
+.role-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: rgba(45, 212, 191, 0.15);
+  color: #2dd4bf;
+  text-transform: uppercase;
+}
+
+.ws-detail {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.danger-btn {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #f87171;
+}
+
+.key-policy-box {
+  margin: 0.5rem 0 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 8px;
+}
+
+.key-policy-box summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.key-policy-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.6rem;
+}
+
+.key-policy-grid input[type="text"],
+.key-policy-grid select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.key-scopes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.8rem;
+}
+
+.key-scope-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+}

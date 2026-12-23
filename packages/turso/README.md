@@ -13,7 +13,7 @@ For single-replica deployments, point `TURSO_URL` at a local file path on a pers
 - Local native run: `TURSO_URL=/var/lib/cowabunga/cowabunga.db`
 - Kubernetes PVC: mount the PVC at `/data` and set `TURSO_URL=/data/cowabunga.db` (chart default).
 
-The Rust API runs embedded SQL migrations from `rust/migrations/refinery/` (`V1` through `V5`) in version-checked transactions.
+The Rust API runs embedded SQL migrations from `rust/migrations/refinery/` (`V1` through `V6`) in version-checked transactions.
 
 ### 2. libSQL server Helm chart
 

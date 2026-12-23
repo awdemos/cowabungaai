@@ -6,9 +6,9 @@ USER 0:0
 # Wolfi protoc ships /usr/bin/protoc and protobuf-dev ships well-known .proto includes; build-base is preinstalled.
 # Retry transient CDN package download errors and verify protoc exists.
 RUN for _ in 1 2 3 4 5; do \
-      if apk add --no-cache --timeout 20 protoc protobuf-dev && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto; then break; fi; \
+      if apk add --no-cache --timeout 20 protoc protobuf-dev openssl-dev && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto && test -f /usr/include/openssl/ssl.h; then break; fi; \
       sleep 3; \
-    done && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto
+    done && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto && test -f /usr/include/openssl/ssl.h
 
 WORKDIR /build
 COPY rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml ./
@@ -36,6 +36,11 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
+COPY --from=builder /usr/lib/libssl.so.4 /usr/lib/libssl.so.4
+COPY --from=builder /usr/lib/libcrypto.so.4 /usr/lib/libcrypto.so.4
+COPY --from=builder /usr/lib/libbrotlienc.so.1 /usr/lib/libbrotlienc.so.1
+COPY --from=builder /usr/lib/libbrotlidec.so.1 /usr/lib/libbrotlidec.so.1
+COPY --from=builder /usr/lib/libbrotlicommon.so.1 /usr/lib/libbrotlicommon.so.1
 COPY --from=builder /build/target/release/cowabunga-ui /usr/local/bin/cowabunga-ui
 COPY --from=builder /build/Cargo.lock /usr/local/share/cowabunga/Cargo.lock
 

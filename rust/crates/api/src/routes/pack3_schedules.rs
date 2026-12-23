@@ -207,7 +207,7 @@ pub fn compute_next_run_ms(payload: &Value, from_ms: i64) -> Option<i64> {
         || (schedule_type.is_none() && payload.get("cron").is_none())
     {
         let minutes = payload.get("intervalMinutes")?.as_i64()?;
-        if minutes < 1 || minutes > 10_080 {
+        if !(1..=10_080).contains(&minutes) {
             return None;
         }
         return Some(from_ms.saturating_add(minutes.saturating_mul(60_000)));
@@ -374,10 +374,10 @@ async fn validate_schedule_object(
         }
     }
 
-    if !obj
+    if obj
         .get("createdAt")
         .and_then(Value::as_i64)
-        .is_some_and(|n| n > 0)
+        .is_none_or(|n| n <= 0)
     {
         obj.insert("createdAt".to_string(), json!(from_ms));
     }
@@ -789,6 +789,11 @@ pub async fn execute_schedule(state: Arc<AppState>, user_id: &str, schedule_id: 
             api_key_id: "schedule-runner".to_string(),
             api_key_name: "schedule".to_string(),
             is_admin: false,
+            scopes: vec![],
+            allowed_models: vec![],
+            allowed_cidrs: vec![],
+            workspace_id: None,
+            client_ip: "127.0.0.1".to_string(),
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(120),

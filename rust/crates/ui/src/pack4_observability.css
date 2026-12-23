@@ -1,0 +1,140 @@
+/* Pack 6 observability, cost, circuit breaker, and eval gate styles. */
+
+.admin-obs-section {
+  margin-top: 16px;
+}
+
+.admin-obs-section h4 {
+  margin: 14px 0 6px;
+  font-size: 0.95rem;
+}
+
+.admin-obs-section .obs-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+  margin: 10px 0 14px;
+}
+
+.admin-obs-section .obs-kpi {
+  padding: 10px 12px;
+  border: 1px solid var(--border, #2a3342);
+  border-radius: 10px;
+  background: var(--panel-bg, rgba(30, 38, 52, 0.55));
+}
+
+.admin-obs-section .obs-kpi-label {
+  font-size: 0.78rem;
+  color: var(--text-muted, #9aa6b8);
+  margin-bottom: 4px;
+}
+
+.admin-obs-section .obs-kpi-value {
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--text, #e6edf7);
+  word-break: break-word;
+}
+
+.admin-obs-section .obs-tables-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.admin-obs-section .obs-table-wrap,
+#admin-trace-detail .obs-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--border, #2a3342);
+  border-radius: 8px;
+}
+
+.admin-obs-section .obs-table,
+#admin-trace-detail .obs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.admin-obs-section .obs-table th,
+.admin-obs-section .obs-table td,
+#admin-trace-detail .obs-table th,
+#admin-trace-detail .obs-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border, #2a3342);
+  white-space: nowrap;
+}
+
+.admin-obs-section .obs-table th,
+#admin-trace-detail .obs-table th {
+  background: var(--thead-bg, rgba(255, 255, 255, 0.04));
+  font-weight: 600;
+}
+
+.circuit-badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.circuit-closed {
+  background: rgba(46, 160, 67, 0.2);
+  color: #3fb950;
+  border: 1px solid rgba(63, 185, 80, 0.45);
+}
+
+.circuit-open {
+  background: rgba(248, 81, 73, 0.2);
+  color: #f85149;
+  border: 1px solid rgba(248, 81, 73, 0.45);
+}
+
+.circuit-half-open {
+  background: rgba(210, 153, 34, 0.2);
+  color: #d29922;
+  border: 1px solid rgba(210, 153, 34, 0.45);
+}
+
+.circuit-unknown {
+  background: rgba(139, 148, 158, 0.18);
+  color: #8b949e;
+  border: 1px solid rgba(139, 148, 158, 0.4);
+}
+
+.admin-obs-section .link-btn,
+#admin-trace-detail .link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--accent, #58a6ff);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+#admin-trace-detail {
+  margin-top: 12px;
+}
+
+.eval-gate-bar input#eval-gate-min-pass {
+  width: 84px;
+  margin-left: 6px;
+}
+
+.eval-gate-pass {
+  color: #2ea043;
+  font-weight: 600;
+  margin: 0;
+}
+
+.eval-gate-fail {
+  color: #d73a49;
+  font-weight: 600;
+  margin: 0;
+}
