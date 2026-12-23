@@ -44,6 +44,7 @@ fn build_test_router(state: Arc<AppState>, user_id: &str) -> Router {
         user_id: user_id.to_string(),
         api_key_id: format!("key-{user_id}"),
         api_key_name: "test".to_string(),
+        is_admin: false,
     };
     Router::new()
         .route("/files", post(webui_files::upload_file))

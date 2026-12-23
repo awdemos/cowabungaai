@@ -574,8 +574,29 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
                 )),
         );
 
+    let internal = Router::new()
+        .route(
+            "/internal/sessions/put",
+            post(routes::internal_sessions::put_session),
+        )
+        .route(
+            "/internal/sessions/lookup",
+            post(routes::internal_sessions::lookup_session),
+        )
+        .route(
+            "/internal/sessions/delete",
+            post(routes::internal_sessions::delete_session),
+        )
+        .route(
+            "/internal/oidc/session",
+            post(routes::internal_sessions::oidc_session),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state.clone());
+
     public
         .merge(protected)
+        .merge(internal)
         .method_not_allowed_fallback(|| async {
             crate::error::error_response(
                 axum::http::StatusCode::METHOD_NOT_ALLOWED,
