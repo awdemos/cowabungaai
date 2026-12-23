@@ -1,4 +1,4 @@
-//! CowabungaAI Leptos UI.
+//! CowabungaAI Leptos WebUI.
 
 pub mod app;
 

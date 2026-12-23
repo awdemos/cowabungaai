@@ -1,0 +1,41 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%;
+  background: #0b1020; color: #e7ecf5;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+.shell { display: flex; flex-direction: column; height: 100vh; max-width: 1000px; margin: 0 auto; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 16px 20px; border-bottom: 1px solid #1f2b45; background: #0e1529;
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; background: #34d399; box-shadow: 0 0 12px #34d399; }
+h1 { font-size: 18px; margin: 0; }
+.sub { margin: 2px 0 0; font-size: 12px; color: #93a4c3; }
+.controls { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #b6c4de; }
+select, button {
+  background: #16203a; color: #e7ecf5; border: 1px solid #2c3d63;
+  border-radius: 8px; padding: 8px 12px; font-size: 13px; cursor: pointer;
+}
+select { max-width: 340px; }
+button:hover { background: #1e2d52; }
+button:disabled { opacity: 0.5; cursor: default; }
+#send { background: #2563eb; border-color: #3b82f6; font-weight: 600; }
+#send:hover { background: #3b82f6; }
+.messages { flex: 1; overflow-y: auto; padding: 24px 20px; display: flex; flex-direction: column; gap: 14px; }
+.empty { margin: auto; text-align: center; color: #93a4c3; }
+.empty h2 { color: #d7e1f3; margin-bottom: 6px; }
+.msg { max-width: 82%; padding: 12px 15px; border-radius: 12px; line-height: 1.5; white-space: pre-wrap; word-wrap: break-word; font-size: 14px; }
+.msg.user { align-self: flex-end; background: #1e3a8a; }
+.msg.assistant { align-self: flex-start; background: #152039; border: 1px solid #253559; }
+.msg.error { align-self: flex-start; background: #451a24; border: 1px solid #7f1d1d; color: #fecaca; }
+.msg pre { white-space: pre-wrap; background: #0b1326; padding: 10px; border-radius: 8px; overflow-x: auto; }
+.composer-wrap { padding: 14px 20px 12px; border-top: 1px solid #1f2b45; background: #0e1529; }
+.composer { display: flex; gap: 10px; align-items: flex-end; }
+textarea {
+  flex: 1; resize: none; background: #141d33; color: #e7ecf5;
+  border: 1px solid #2c3d63; border-radius: 10px; padding: 11px 12px; font-size: 14px; font-family: inherit;
+}
+textarea:focus { outline: none; border-color: #3b82f6; }
+.hint { margin: 8px 0 0; font-size: 11px; color: #6f81a6; }

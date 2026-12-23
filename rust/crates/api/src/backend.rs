@@ -241,3 +241,239 @@ impl Backend for StubBackend {
         Ok(stream.boxed())
     }
 }
+
+
+/// A backend that proxies requests to an existing OpenAI-compatible HTTP server
+/// (such as a local llama.cpp or vLLM instance already serving Qwen4).
+pub struct OpenAiCompatBackend {
+    client: reqwest::Client,
+    base_url: String,
+    upstream_model: String,
+    api_key: Option<String>,
+}
+
+impl OpenAiCompatBackend {
+    pub fn new(base_url: String, upstream_model: String, api_key: Option<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("failed to build HTTP client");
+        Self {
+            client,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            upstream_model,
+            api_key,
+        }
+    }
+
+    fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": self.upstream_model,
+            "messages": request.messages,
+            "stream": stream,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "top_p": request.top_p,
+        });
+        if let Some(stop) = &request.stop {
+            body["stop"] = serde_json::Value::String(stop.clone());
+        }
+        if let Some(effort) = request.extra.get("reasoning_effort") {
+            if let Some(e) = effort.as_str() {
+                if matches!(e, "low" | "high" | "xhigh") {
+                    body["reasoning_effort"] = serde_json::Value::String(e.to_string());
+                }
+            }
+        }
+        body
+    }
+
+    fn post(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        let mut rb = self.client.post(format!("{}/chat/completions", self.base_url)).json(body);
+        if let Some(key) = &self.api_key {
+            if !key.is_empty() {
+                rb = rb.bearer_auth(key);
+            }
+        }
+        rb
+    }
+
+    fn map_response(resp: &serde_json::Value) -> GrpcChatCompletionResponse {
+        let choice = resp.get("choices").and_then(|c| c.get(0));
+        let msg = choice.and_then(|c| c.get("message"));
+        let content = msg
+            .and_then(|m| m.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let usage_v = resp.get("usage");
+        let pt = usage_v
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let ct = usage_v
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let tt = usage_v
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or((pt + ct) as i64) as i32;
+        GrpcChatCompletionResponse {
+            id: resp
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("chatcmpl-local")
+                .to_string(),
+            object: "chat.completion".to_string(),
+            created: resp
+                .get("created")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                chat_item: Some(ChatItem {
+                    role: ChatRole::Assistant as i32,
+                    content,
+                }),
+                finish_reason: ChatCompletionFinishReason::Stop as i32,
+            }],
+            usage: Some(Usage {
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                total_tokens: tt,
+            }),
+        }
+    }
+
+    fn map_chunk(chunk: &serde_json::Value) -> GrpcChatCompletionResponse {
+        let choice = chunk.get("choices").and_then(|c| c.get(0));
+        let delta = choice.and_then(|c| c.get("delta"));
+        let content = delta
+            .and_then(|d| d.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let finish_reason = choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|v| v.as_str());
+        GrpcChatCompletionResponse {
+            id: chunk
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("chatcmpl-stream")
+                .to_string(),
+            object: "chat.completion.chunk".to_string(),
+            created: chunk
+                .get("created")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                chat_item: Some(ChatItem {
+                    role: ChatRole::Assistant as i32,
+                    content,
+                }),
+                finish_reason: if finish_reason.is_some() {
+                    ChatCompletionFinishReason::Stop as i32
+                } else {
+                    ChatCompletionFinishReason::None as i32
+                },
+            }],
+            usage: None,
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for OpenAiCompatBackend {
+    async fn complete(
+        &self,
+        _auth: &AuthUser,
+        request: ChatCompletionRequest,
+    ) -> Result<GrpcChatCompletionResponse, ApiError> {
+        let body = self.build_body(&request, false);
+        let resp = self
+            .post(&body)
+            .timeout(std::time::Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|e| ApiError::Backend(tonic::Status::unavailable(e.to_string())))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::Backend(tonic::Status::internal(e.to_string())))?;
+        if !status.is_success() {
+            return Err(ApiError::Backend(tonic::Status::unavailable(format!(
+                "upstream HTTP {}: {}",
+                status.as_u16(),
+                &text[..text.len().min(500)]
+            ))));
+        }
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("invalid upstream JSON: {e}")))?;
+        Ok(Self::map_response(&val))
+    }
+
+    async fn complete_stream(
+        &self,
+        _auth: &AuthUser,
+        request: ChatCompletionRequest,
+    ) -> Result<BoxStream<'static, Result<GrpcChatCompletionResponse, ApiError>>, ApiError> {
+        let body = self.build_body(&request, true);
+        let resp = self
+            .post(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Backend(tonic::Status::unavailable(e.to_string())))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ApiError::Backend(tonic::Status::unavailable(format!(
+                "upstream HTTP {}: {}",
+                status.as_u16(),
+                &text[..text.len().min(500)]
+            ))));
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            let mut bytes_stream = resp.bytes_stream();
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(item) = bytes_stream.next().await {
+                match item {
+                    Ok(bytes) => {
+                        buf.extend_from_slice(&bytes);
+                        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            let line: Vec<u8> = buf.drain(..=pos).collect();
+                            let Ok(line_str) = std::str::from_utf8(&line) else { continue };
+                            let trimmed = line_str.trim();
+                            let Some(data) = trimmed.strip_prefix("data:") else { continue };
+                            let data = data.trim();
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if data == "[DONE]" {
+                                return;
+                            }
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                                if tx.send(Ok(OpenAiCompatBackend::map_chunk(&val))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(ApiError::Backend(tonic::Status::unavailable(err.to_string()))))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        Ok(stream.boxed())
+    }
+}

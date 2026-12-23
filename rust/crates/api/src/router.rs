@@ -20,6 +20,23 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/openai/v1/chat/completions",
             post(routes::chat::create_chat_completion),
         )
+        .route("/openai/v1/threads", post(routes::threads::create_thread))
+        .route(
+            "/openai/v1/threads/{id}",
+            get(routes::threads::get_thread)
+                .post(routes::threads::update_thread)
+                .delete(routes::threads::delete_thread),
+        )
+        .route(
+            "/openai/v1/threads/{id}/messages",
+            get(routes::threads::list_messages).post(routes::threads::create_message),
+        )
+        .route(
+            "/openai/v1/threads/{id}/messages/{mid}",
+            get(routes::threads::get_message).delete(routes::threads::delete_message),
+        )
+        .route("/openai/v1/assistants", get(routes::threads::list_assistants))
+        .route("/openai/v1/files", get(routes::threads::list_files))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

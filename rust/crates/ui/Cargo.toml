@@ -7,14 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 leptos = { version = "0.8", features = ["ssr"] }
-leptos_axum = { version = "0.8" }
-leptos_meta = { version = "0.8" }
 axum = { workspace = true }
 tokio = { workspace = true }
-tower = { workspace = true }
-tower-http = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 tracing = { workspace = true }
-
-[[bin]]
-name = "cowabunga-ui"
-path = "src/main.rs"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

@@ -1,8 +1,9 @@
 //! CowabungaAI API entry point.
 
+use std::env;
 use std::sync::Arc;
 
-use cowabunga_api::{router::router, state::AppState};
+use cowabunga_api::{backend::OpenAiCompatBackend, router::router, state::AppState};
 use cowabunga_db::storage::ApiKeyRecord;
 use cowabunga_db::{LibsqlConfig, LibsqlStorage, MemoryStorage, Storage};
 use cowabunga_models::ModelRegistry;
@@ -64,11 +65,31 @@ async fn main() -> anyhow::Result<()> {
         backend: "stub".to_string(),
     });
 
-    let state = Arc::new(AppState::new(storage, Arc::new(model_registry)));
+    let qwen_model = env::var("COWABUNGA_MODEL")
+        .unwrap_or_else(|_| "ThinkingCap-Qwen4-35B-A3B-Q4_K_M".to_string());
+    let qwen_base_url = env::var("COWABUNGA_MODEL_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8330/v1".to_string());
+    let qwen_api_key = env::var("COWABUNGA_MODEL_API_KEY").unwrap_or_else(|_| "qwen4".to_string());
+    model_registry.add(Model {
+        name: qwen_model.clone(),
+        backend: "openai-compat".to_string(),
+    });
+
+    let backend = OpenAiCompatBackend::new(
+        qwen_base_url.clone(),
+        qwen_model.clone(),
+        Some(qwen_api_key),
+    );
+    tracing::info!(model = %qwen_model, base_url = %qwen_base_url, "configured OpenAI-compatible model backend");
+
+    let state = Arc::new(
+        AppState::new(storage, Arc::new(model_registry)).with_backend(Arc::new(backend)),
+    );
 
     let app = router(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+    let bind_addr = env::var("COWABUNGA_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     axum::serve(listener, app).await?;
 
@@ -89,5 +110,19 @@ async fn dev_memory_storage() -> MemoryStorage {
             },
         )
         .await;
+    if let Ok(extra_key) = std::env::var("COWABUNGA_API_KEY") {
+        if !extra_key.is_empty() {
+            storage
+                .add_api_key(
+                    extra_key,
+                    ApiKeyRecord {
+                        id: "key-2".to_string(),
+                        user_id: "user-1".to_string(),
+                        name: "env".to_string(),
+                    },
+                )
+                .await;
+        }
+    }
     storage
 }

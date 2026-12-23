@@ -27,11 +27,16 @@ pub async fn create_chat_completion(
     Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     let model = body.model.clone();
-    if state.model_registry.get(&model).is_none() {
-        return Err(ApiError::ModelNotAvailable(model));
-    }
+    let model_cfg = state
+        .model_registry
+        .get(&model)
+        .ok_or_else(|| ApiError::ModelNotAvailable(model.clone()))?;
 
-    let backend: Arc<dyn Backend> = Arc::new(StubBackend);
+    let backend: Arc<dyn Backend> = if model_cfg.backend == "stub" {
+        Arc::new(StubBackend)
+    } else {
+        state.backend.clone()
+    };
 
     if body.stream {
         let stream = backend.complete_stream(&auth, body).await?;
