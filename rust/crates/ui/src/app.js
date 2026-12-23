@@ -2366,7 +2366,7 @@ export function initBrowserApp(doc = document, win = window) {
       model: thread.model,
       params: readParams(),
     });
-    if (input.value.trim() === text.trim()) input.value = '';
+    if (runController.activeRun && input.value.trim() === text.trim()) input.value = '';
     return runPromise;
   };
 
