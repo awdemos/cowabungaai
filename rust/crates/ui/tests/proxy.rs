@@ -1663,4 +1663,12 @@ async fn authenticated_index_renders_context_window_data_attribute() {
         "SSR HTML carries data-context-window: {}",
         &html[..html.len().min(500)]
     );
+    assert!(
+        html.contains("<script>window.__cbComposerGuard=function(e){e.preventDefault();};"),
+        "SSR HTML includes pre-hydration composer submit guard inline script"
+    );
+    assert!(
+        !html.contains("inner_html="),
+        "SSR HTML must not leak inner_html attribute"
+    );
 }

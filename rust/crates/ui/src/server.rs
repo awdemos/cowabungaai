@@ -734,7 +734,7 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
     }
     let default_model = cfg.default_model.clone();
     let context_window = cfg.context_window;
-    let html = view! {
+    let app_html = view! {
         <!DOCTYPE html>
         <html lang="en">
             <head>
@@ -749,6 +749,9 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
         </html>
     }
     .to_html();
+    let module_tag = r#"<script src="/app.js" type="module"></script>"#;
+    let guard_script = "<script>window.__cbComposerGuard=function(e){e.preventDefault();};document.getElementById('composer').addEventListener('submit',window.__cbComposerGuard);</script>";
+    let html = app_html.replace(module_tag, &format!("{guard_script}{module_tag}"));
     let mut resp = Html(html).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
