@@ -5393,6 +5393,8 @@ export function initBrowserApp(doc = document, win = window) {
     setStatusLive(message);
   }
 
+  let lastCreatedShareId = null;
+
   shareChatBtn?.addEventListener('click', async () => {
     const t = activeThread();
     syncActiveBranchSnapshot(t);
@@ -5408,6 +5410,7 @@ export function initBrowserApp(doc = document, win = window) {
       if (r.ok && typeof data?.path === 'string' && data.path) {
         const origin = String(win.location?.origin || '').replace(/\/$/, '');
         const url = `${origin}${data.path}`;
+        lastCreatedShareId = typeof data.id === 'string' && data.id ? data.id : null;
         if (shareLinkValueEl) shareLinkValueEl.textContent = url;
         shareLinkBox?.classList.remove('hidden');
         setStatusLive('Share link created');
@@ -5421,6 +5424,26 @@ export function initBrowserApp(doc = document, win = window) {
   copyShareLinkBtn?.addEventListener('click', () => {
     const val = shareLinkValueEl?.textContent || '';
     if (val) copyTextToClipboard(val, copyShareLinkBtn, doc, win.navigator);
+  });
+  byId('revoke-share-btn')?.addEventListener('click', async () => {
+    if (!lastCreatedShareId) {
+      showShareError('Create or regenerate a share link in this session to revoke it.');
+      return;
+    }
+    try {
+      const r = await win.fetch(`/ui-api/shares/${encodeURIComponent(lastCreatedShareId)}`, { method: 'DELETE' });
+      const data = await r.json().catch(() => null);
+      if (r.ok) {
+        lastCreatedShareId = null;
+        if (shareLinkValueEl) shareLinkValueEl.textContent = '';
+        shareLinkBox?.classList.add('hidden');
+        setStatusLive('Share link revoked');
+      } else {
+        showShareError(errorMessageFromPayload(data, r.status));
+      }
+    } catch {
+      showShareError('Could not revoke the share link. Try again.');
+    }
   });
 
   function setFilesStatus(text, kind = '') {

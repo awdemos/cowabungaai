@@ -136,10 +136,11 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                 <label class="check-row"><input id="chat-rag-enabled" type="checkbox"/><span>"Use attached documents (RAG)"</span></label>
                             </div>
                             <div id="share-link-box" class="created-key-box hidden">
-                                <p class="created-key-warning">"Public read-only link. Revoke from the link manager if shared by mistake."</p>
+                                <p class="created-key-warning">"Public read-only link. Anyone with this URL can view the snapshot until revoked."</p>
                                 <div class="created-key-row">
                                     <code id="share-link-value" class="created-key-value"></code>
                                     <button id="copy-share-link-btn" type="button" class="secondary-btn">"Copy link"</button>
+                                    <button id="revoke-share-btn" type="button" class="secondary-btn">"Revoke link"</button>
                                 </div>
                             </div>
                         </details>
