@@ -437,3 +437,10 @@ silent-fresh-cowabunga-cpu-turso:
 	@echo "UI deployed in namespace cowabunga (use zarf connect or kubectl port-forward to access)"
 	@echo "API deployed in namespace cowabungaai on port 8080 (use zarf connect or kubectl port-forward)"
 	@echo "Turso database is available at turso.cowabungaai.svc.cluster.local:8080"
+
+.PHONY: test-eval-gates eval-gates
+test-eval-gates: ## Run offline eval gate unit tests and fixtures
+	python3 scripts/test_run_eval_gates.py
+
+eval-gates: ## Run eval gate against API (COWABUNGA_EVAL_BASE_URL, COWABUNGA_EVAL_API_KEY, ARGS)
+	python3 scripts/run_eval_gates.py $(ARGS)

@@ -1,0 +1,28 @@
+{
+  "name": "CI Smoke Suite",
+  "model": "fixture-model",
+  "items": [
+    {
+      "prompt": "What is 12 * 13?",
+      "mustInclude": ["156"]
+    },
+    {
+      "prompt": "Capital of France?",
+      "mustInclude": ["Paris"],
+      "mustExclude": ["London"]
+    },
+    {
+      "prompt": "JSON status",
+      "check": "json_schema",
+      "schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  ]
+}
