@@ -10,11 +10,12 @@ backends, and a GPU k3d cluster runtime.
 ## Repository Layout
 
 - `rust/crates/api/` — the main API service (Axum, OpenAI-compatible).
-  - `rust/crates/api/src/main.rs` — server startup. Wires `LibsqlStorage`
-    when `TURSO_URL` is set (remote for `libsql://`/`https://`, local file
-    otherwise); falls back to in-memory storage with a hardcoded dev
-    `test-key` only when `TURSO_URL` is unset. Non-TLS `http://` URLs fall
-    back to in-memory (the client only speaks TLS remotely).
+  - `rust/crates/api/src/main.rs` - server startup. Wires `LibsqlStorage`
+    for local file paths or `libsql://`/`https://` `TURSO_URL` values. Non-dev
+    charts set `COWABUNGA_DEV_MODE=0` and pass `COWABUNGA_API_KEY` from the
+    `api-auth` secret (key `token`); `test-key` is seeded only in dev mode
+    (`COWABUNGA_DEV_MODE=1`) or unit tests. The chart uses local libSQL file
+    `/data/cowabunga.db` on a shared PVC mounted at `/data`.
   - `rust/crates/api/src/bin/migrate.rs` — schema migrations binary.
     Reads `TURSO_URL` and optionally `TURSO_DATABASE_PATH`.
   - `rust/crates/repeater/` — minimal gRPC model backend in Rust
@@ -24,8 +25,10 @@ backends, and a GPU k3d cluster runtime.
   URLs (both TLS); any other scheme (`http://`, `ws://`) falls back to
   `Builder::new_local` (file mode). Plain HTTP sqld endpoints therefore
   cannot be used remotely unless TLS is terminated.
-- `rust/crates/cowabunga_sdk/` — shared SDK: gRPC/Python bindings used
-  by model backends (embeddings, llama.cpp, whisper, vllm wrappers).
+- `rust/crates/sdk/` - Rust shared SDK crate (`cowabunga-sdk`): protobuf and
+  gRPC bindings used by model backends.
+- `rust/crates/ui/` - Rust Leptos SSR WebUI (`cowabunga-ui`): serves `/` and
+  static assets plus same-origin `/ui-api/*` proxies and `/healthz`.
 - `packages/` — one zarf package per component, each self-contained:
   - `packages/api/`, `packages/ui/`, `packages/vllm/`,
     `packages/text-embeddings/` (torch, 5.75 GB),
@@ -92,11 +95,13 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
    `pending-install` releases in surprise namespaces (e.g. UI in
    `cowabunga` instead of `cowabungaai`). Check with
    `zarf tools helm list -A` before re-deploying; uninstall leftovers.
-5. **Migration job env contract** (api + ui charts): `TURSO_URL` must
+5. **Migration job env contract** (api chart): `TURSO_URL` must
    be set; if `TURSO_DATABASE_PATH` is set, the migrate binary runs in
-   local-file mode (and needs a mounted `/data`). The current deploy
-   uses local-file mode on an emptyDir because the bundled turso sqld
-   is plain HTTP while the client build only speaks TLS for remote.
+   local-file mode (and needs a mounted `/data`). The API chart uses
+   local-file mode on `/data/cowabunga.db` backed by a persistent volume
+   claim mounted at `/data` in both the migration Job and the API
+   Deployment (never an emptyDir), with `replicaCount: 1` and `Recreate`
+   strategy for single-writer local file safety.
 6. **Model package layout**: backends read `/data/.model/…`. For
    llama-cpp-python the gguf must be named `model.gguf`; for
    text-embeddings-tiny the ONNX must be `onnx/model.onnx` →
@@ -126,8 +131,20 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 - Registry: `localhost:5000` (world-access on the build host).
 - In-cluster zarf registry: `127.0.0.1:31711` (from the node).
 - Secrets: `turso-auth` (key `token`) in `cowabungaai` and `cowabunga`
-  namespaces; dummy `sso-client-uds-cowabunga` (keycloak disabled via
-  `PUBLIC_DISABLE_KEYCLOAK`).
+  namespaces; `api-auth` (key `token`) provisioned in the API namespace
+  (`cowabungaai`) and UI namespace (`cowabunga`) for API `COWABUNGA_API_KEY`
+  and UI `OPENAI_API_KEY` via `secretKeyRef`.
+- WebUI auth: the Rust WebUI has no built-in Keycloak auth. Users log in at
+  `/login` with an API key validated against the API (stored in an in-memory
+  session behind the `cb_session` cookie and forwarded per user upstream).
+  `COWABUNGA_UI_ALLOWED_HOSTS` sets extra allowed Host/Origin hostnames for
+  the Host-header check.
+- Model endpoint: API `COWABUNGA_MODEL_BASE_URL` (Zarf var `MODEL_BASE_URL`)
+  must target an OpenAI-compatible HTTP `/v1` endpoint (for
+  `OpenAiCompatBackend` HTTP `/chat/completions`), never pod loopback or a
+  gRPC-only `:50051` model Service. Override `MODEL_BASE_URL` at deploy time
+  to a reachable HTTP endpoint serving `MODEL`
+  (`ThinkingCap-Qwen4-35B-A3B-Q4_K_M` by default).
 - NodePorts: UI on `30080/30081` (node-level; reach patterns documented
   in the podman-machine-k8s skill).
 - Model tooling venv for HF downloads: `.venv-modeltools/`

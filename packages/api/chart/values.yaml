@@ -1,6 +1,4 @@
 api:
-  expose: false
-
   image:
     repository: "ghcr.io/defenseunicorns/cowabungaai/cowabunga-api"
     # x-release-please-start-version
@@ -16,6 +14,14 @@ api:
       drop:
         - ALL
 
+  # Pre-provisioned Secret in the API release namespace holding COWABUNGA_API_KEY
+  # under key "token". Never default a packaged deployment to test-key.
+  auth:
+    existingSecret: "api-auth"
+    secretKey: "token"
+
+  # COWABUNGA_BIND and PORT are rendered from api.service.port; COWABUNGA_API_KEY
+  # is rendered from api.auth. Local libSQL file lives on the shared data PVC.
   env:
     - name: COWABUNGA_LOG_LEVEL
       value: "INFO"
@@ -27,18 +33,24 @@ api:
       value: "text-embeddings"
     - name: DEV
       value: "false"
-    - name: PORT
-      value: "8080"
+    - name: COWABUNGA_DEV_MODE
+      value: "0"
     - name: FILE_STORAGE_PATH
       value: "/tmp/cowabunga_files"
     - name: TURSO_URL
-      value: "http://turso.cowabungaai.svc.cluster.local:8080"
+      value: "/data/cowabunga.db"
     - name: TURSO_AUTH_TOKEN
       valueFrom:
         secretKeyRef:
           name: turso-auth
           key: token
           optional: true
+    - name: COWABUNGA_MODEL
+      value: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M"
+    # OpenAiCompatBackend speaks OpenAI HTTP (POST {base}/chat/completions),
+    # not gRPC :50051. Point this at an OpenAI-compatible HTTP /v1 endpoint.
+    - name: COWABUNGA_MODEL_BASE_URL
+      value: "http://openai-model-gateway.cowabungaai.svc.cluster.local:8080/v1"
 
   service:
     port: 8080
@@ -61,17 +73,15 @@ api:
 
     env:
       - name: TURSO_URL
-        value: "local"
+        value: "/data/cowabunga.db"
       - name: TURSO_DATABASE_PATH
         value: "/data/cowabunga.db"
 
-    volumeMounts:
-      - name: migration-data
-        mountPath: /data
-
-    volumes:
-      - name: migration-data
-        emptyDir: {}
+# Single-writer local libSQL file database on a shared RWO PVC at /data.
+dataStorage:
+  size: 5Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce
 
 kiwigrid:
   image:
@@ -113,10 +123,9 @@ tolerations: []
 
 affinity: {}
 
+# Recreate avoids overlapping pod writers on the single-writer local libSQL file.
 strategy:
-  rollingUpdate:
-    maxUnavailable: 0
-  type: RollingUpdate
+  type: Recreate
 
 storage:
   enabled: true

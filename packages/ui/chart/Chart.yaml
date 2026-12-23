@@ -1,6 +1,6 @@
 apiVersion: v2
 name: cowabunga-ui
-description: "A Svelte UI to interact with the CowabungaAI stack"
+description: "A Rust Leptos WebUI to interact with the CowabungaAI API"
 
 # A chart can be either an 'application' or a 'library' chart.
 #

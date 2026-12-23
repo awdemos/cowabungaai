@@ -2,7 +2,7 @@
 
 This document outlines tests related to the CowabungaAI API and backends.
 
-Please see the [documentation in the CowabungaAI UI sub-directory](../src/leapfrogai_ui/README.md) for Svelte UI Playwright tests.
+The legacy Svelte frontend and its Playwright test suite (`legacy/cowabunga_ui`) were retired. Current WebUI tests live in the Rust crate at [rust/crates/ui](../rust/crates/ui/) (run `cargo test -p cowabunga-ui` from `rust/`, plus JS syntax/unit checks with `node --check` and `node --test`); there is no replacement Playwright browser suite yet. UI Zarf and Helm packaging is in [packages/ui](../packages/ui/).
 
 ## API
 

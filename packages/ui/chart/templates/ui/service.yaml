@@ -6,7 +6,7 @@ metadata:
   annotations:
     app: {{ include "chart.fullname" . }}
     zarf.dev/connect-description: "Load the CowabungaAI UI"
-    zarf.dev/connect-url: "/chat"
+    zarf.dev/connect-url: "/"
   labels:
     {{- include "chart.labels" . | nindent 4 }}
     zarf.dev/connect-name: {{ include "chart.fullname" . }}

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/zarf.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/zarf.schema.json
 
 kind: ZarfPackageConfig
 metadata:
@@ -17,23 +17,10 @@ variables:
     default: http://cowabunga-api.cowabungaai.svc.cluster.local:8080
     prompt: false
     sensitive: true
-  - name: OPENAI_API_KEY
-    description: Bearer API key used by the Rust WebUI server to call the CowabungaAI API
-    prompt: true
-    default: "test-key"
-    sensitive: true
-  - name: SUBDOMAIN
-    description: The subdomain for the application, Istio-ingress configuration
-    default: "ai"
-  - name: DOMAIN
-    description: The domain to use for the application, Istio-ingress configuration
-    default: "uds.dev"
-    prompt: false
-    sensitive: true
   - name: MODEL
-    description: The default LLM model to use for chat and summarization
-    default: llama-cpp-python
-    prompt: true
+    description: The default LLM model ID registered by the paired CowabungaAI API
+    default: ThinkingCap-Qwen4-35B-A3B-Q4_K_M
+    prompt: false
     sensitive: false
 components:
   - name: cowabunga-ui
