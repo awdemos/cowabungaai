@@ -3,6 +3,10 @@ kind: Job
 metadata:
   name: {{ include "chart.fullname" . }}-migrations-{{ .Values.api.migration.image.tag | default .Chart.AppVersion }}
   namespace: {{ .Release.Namespace | default "cowabungaai" }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
   labels:
     {{- include "chart.labels" . | nindent 4 }}
 spec:
@@ -16,6 +20,7 @@ spec:
       containers:
         - name: turso-migrations
           image: "{{ .Values.api.migration.image.repository }}:{{ .Values.api.migration.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.api.migration.image.imagePullPolicy }}
           {{- with .Values.api.migration.env }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -23,13 +28,12 @@ spec:
           command: ["/usr/local/bin/migrate"]
           securityContext:
             {{- toYaml .Values.api.migration.securityContext | nindent 12 }}
-          {{- with .Values.api.migration.volumeMounts }}
           volumeMounts:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-      {{- with .Values.api.migration.volumes }}
+            - name: api-data
+              mountPath: /data
       volumes:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        - name: api-data
+          persistentVolumeClaim:
+            claimName: {{ include "chart.fullname" . }}-data
       restartPolicy: Never
   backoffLimit: 4

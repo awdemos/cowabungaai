@@ -36,8 +36,10 @@ variables:
     pvc_storage_class: "local-path"
 
 
+  cowabunga-api:
+    model: ThinkingCap-Qwen4-35B-A3B-Q4_K_M
+    model_base_url: ""
+    grpc_models: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M=http://vllm-model.cowabunga.svc.cluster.local:50051"
+
   cowabunga-ui:
-    subdomain: ai
-    domain: uds.dev
-    model: vllm
-    disable_keycloak: false # If this package is deployed as a bundle, keycloak is assumed default
+    model: ThinkingCap-Qwen4-35B-A3B-Q4_K_M

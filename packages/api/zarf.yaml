@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/zarf.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/zarf.schema.json
 
 kind: ZarfPackageConfig
 metadata:
@@ -11,14 +11,23 @@ constants:
     value: "###ZARF_PKG_TMPL_IMAGE_VERSION###"
 
 variables:
-  - name: EXPOSE_API
-    default: "false"
-    description: "Flag to expose the OpenAPI schema for debugging."
   - name: DEFAULT_EMBEDDINGS_MODEL
     default: "text-embeddings"
   - name: DEV
     default: "false"
-    description: "Flag to enable development endpoints."
+    description: "Legacy dev flag (non-dev auth uses COWABUNGA_DEV_MODE=0)."
+  - name: MODEL
+    default: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M"
+    prompt: false
+    description: "Public client-facing model ID registered by the API (COWABUNGA_MODEL). For gRPC bundles must match a public name key in GRPC_MODELS and the UI MODEL value."
+  - name: MODEL_BASE_URL
+    default: ""
+    prompt: false
+    description: "Optional OpenAI-compatible HTTP base URL (/v1, e.g. http://host:port/v1) override for OpenAiCompatBackend (COWABUNGA_MODEL_BASE_URL). Default empty enables gRPC-only mode when GRPC_MODELS is set. Must be a real reachable HTTP endpoint when set, never a bare host:port or placeholder."
+  - name: GRPC_MODELS
+    default: ""
+    prompt: false
+    description: "Comma-separated gRPC model map name=http://host:port,... (COWABUNGA_GRPC_MODELS). Each value must be a full http:// or https:// URI. Each name is the public client-facing model ID registered in model_registry and looked up by GrpcBackend for chat model requests."
 
 components:
   - name: cowabunga-api

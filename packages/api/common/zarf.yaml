@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/zarf.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/zarf.schema.json
 
 kind: ZarfPackageConfig
 metadata:
@@ -20,9 +20,11 @@ components:
     actions:
       onDeploy:
         after:
+          # Migration Job is a Helm pre-install/pre-upgrade hook and completes
+          # before Helm finishes; wait here for API Deployment availability.
           - wait:
               cluster:
-                kind: Job
-                name: cowabunga-api-migrations-###ZARF_PKG_TMPL_IMAGE_VERSION###
+                kind: Deployment
+                name: cowabunga-api
                 namespace: cowabungaai
-                condition: complete
+                condition: Available

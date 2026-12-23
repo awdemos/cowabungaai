@@ -1,0 +1,76 @@
+name: rust-ui-checks
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          rustup toolchain install 1.85 --profile minimal --component rustfmt,clippy
+
+      - name: JS syntax check (ESM)
+        # Intentionally uses GitHub runner host node (>= 18), matching the pre-commit language: system hook.
+        run: |
+          while IFS= read -r f; do
+            node --input-type=module --check < "$f"
+          done < <(git ls-files '*.js' '*.mjs')
+
+      - name: Rust format check (workspace cargo fmt)
+        working-directory: rust
+        run: cargo +1.85 fmt --all -- --check
+
+      - name: Rust clippy
+        working-directory: rust
+        run: cargo +1.85 clippy -p cowabunga-api -p cowabunga-ui --all-targets
+
+      - name: Install PyYAML for chart render tests
+        run: python3 -m pip install pyyaml
+      - name: Rust tests
+        working-directory: rust
+        run: cargo +1.85 test -p cowabunga-api -p cowabunga-ui
+
+  packaging-and-uds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Helm and Python YAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+
+      - uses: azure/setup-helm@v4
+
+      - name: Install pre-commit
+        run: pipx install pre-commit
+
+      - name: Run local pre-commit gates
+        run: |
+          pre-commit run js-syntax-check --all-files
+          pre-commit run rust-fmt-check --all-files
+          pre-commit run uds-config-vars --all-files
+          pre-commit run chart-config-render-check --all-files
+          pre-commit run download-zarf-schema --all-files
+          pre-commit run download-uds-schema --all-files
+          pre-commit run download-tasks-schema --all-files
+          pre-commit run check-jsonschema --all-files
+
+      - name: Helm lint and render assertions
+        run: |
+          helm lint packages/ui/chart
+          helm lint packages/api/chart
+          python3 .github/scripts/check_model_and_chart_config.py

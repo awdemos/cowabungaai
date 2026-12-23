@@ -24,7 +24,14 @@ COPY rust/.cargo ./.cargo
 COPY rust/deny.toml ./
 RUN cargo build -p cowabunga-ui --release
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
+FROM debian:bookworm-slim AS runtime
+
+# Bookworm builder links glibc 2.36 and OpenSSL 3; ship matching runtime libs.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 nonroot \
+    && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin nonroot
 
 # Add CowabungaAI labels
 LABEL org.opencontainers.image.title="CowabungaAI UI"
@@ -39,11 +46,12 @@ LABEL maintainer="CowabungaAI Team"
 
 COPY --from=builder /cowabungaai/target/release/cowabunga-ui /usr/local/bin/cowabunga-ui
 # Ship the lockfile so image SBOM scanners (syft) can attribute crate-level deps
-# to the statically stripped binary.
+# to the compiled release binary.
 COPY --from=builder /cowabungaai/Cargo.lock /usr/local/share/cowabunga/Cargo.lock
 
-ENV LEPTOS_SITE_ADDR=0.0.0.0:3000
-ENV LEPTOS_OUTPUT_NAME=cowabunga-ui
+ENV COWABUNGA_UI_BIND=0.0.0.0:3000
+
+USER 65532:65532
 
 EXPOSE 3000
 

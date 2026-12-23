@@ -165,8 +165,83 @@ async fn chat_completions_stream_with_auth() {
 
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(text.contains("data:"));
-    assert!(text.contains("[DONE]"));
+
+    let mut data_payloads: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert!(data_payloads.len() >= 3);
+    assert_eq!(data_payloads.last().copied(), Some("[DONE]"));
+    data_payloads.pop();
+
+    let mut expected_id: Option<String> = None;
+    let mut content_text = String::new();
+    let mut terminal_reasons = Vec::new();
+
+    for payload in &data_payloads {
+        let val: Value = serde_json::from_str(payload).expect("SSE data must be JSON");
+        assert_eq!(val["object"], "chat.completion.chunk");
+        let id = val["id"].as_str().expect("chunk id").to_string();
+        if let Some(ref prev) = expected_id {
+            assert_eq!(&id, prev, "chunk id must be consistent");
+        } else {
+            expected_id = Some(id);
+        }
+        if let Some(parts) = val["choices"].as_array() {
+            for c in parts {
+                if let Some(piece) = c["delta"]["content"].as_str() {
+                    content_text.push_str(piece);
+                }
+                if !c["finish_reason"].is_null() {
+                    terminal_reasons.push(c["finish_reason"].as_str().unwrap().to_string());
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        content_text,
+        "Hello user-1, this is a stub stream for model stub-model."
+    );
+    assert_eq!(terminal_reasons, vec!["stop".to_string()]);
+}
+
+#[tokio::test]
+async fn chat_completions_stream_with_include_usage() {
+    let body = json!({
+        "model": "stub-model",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+    let response = app()
+        .await
+        .oneshot(
+            Request::post("/openai/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer test-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let chunks: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|p| *p != "[DONE]")
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect();
+
+    let usage_chunks: Vec<&Value> = chunks.iter().filter(|c| !c["usage"].is_null()).collect();
+    assert_eq!(usage_chunks.len(), 1);
+    assert_eq!(usage_chunks[0]["choices"], json!([]));
+    let usage = &usage_chunks[0]["usage"];
+    assert!(usage["prompt_tokens"].as_i64().unwrap() > 0);
+    assert!(usage["completion_tokens"].as_i64().unwrap() > 0);
 }
 
 #[tokio::test]
@@ -188,4 +263,7 @@ async fn chat_completions_rejects_unknown_model() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = body_json(response).await;
+    assert!(body["error"]["message"].is_string());
+    assert_eq!(body["error"]["type"], "invalid_request_error");
 }

@@ -22,6 +22,23 @@ $(if $(filter true,$(MODEL_DATA)),$(1),.build/$(notdir $(1)))
 endef
 ######################################################################################
 
+.PHONY: build-forge build-ui-forge test-forge run-forge run-ui-forge
+build-forge: ## Build the Rust API natively with Forge (https://forge.prismsdk.dev)
+	cd rust && forge build --release -p cowabunga-api
+
+build-ui-forge: ## Build the Rust WebUI natively with Forge
+	cd rust && forge build --release -p cowabunga-ui
+
+test-forge: ## Run Rust API tests compiled with Forge
+	cd rust && forge test --release -p cowabunga-api
+
+run-forge: build-forge ## Run API locally for dev (COWABUNGA_DEV_MODE=1 seeds test-key unless COWABUNGA_API_KEY overrides)
+	cd rust && COWABUNGA_DEV_MODE=$${COWABUNGA_DEV_MODE:-1} COWABUNGA_MODEL_BASE_URL=$${COWABUNGA_MODEL_BASE_URL:-http://127.0.0.1:8330/v1} ./target/release/cowabunga-api
+
+.PHONY: run-ui-forge
+run-ui-forge: build-ui-forge ## Run Rust WebUI on loopback :3000 (OPENAI_API_KEY defaults to dev test-key)
+	cd rust && COWABUNGA_API_BASE_URL=$${COWABUNGA_API_BASE_URL:-http://127.0.0.1:8080} COWABUNGA_UI_BIND=$${COWABUNGA_UI_BIND:-127.0.0.1:3000} OPENAI_API_KEY=$${OPENAI_API_KEY:-test-key} ./target/release/cowabunga-ui
+
 .PHONY: help
 help: ## Display this help information
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -111,14 +128,9 @@ docker-ui:
 	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION} -f packages/ui/Dockerfile .
 	docker tag ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
 
-	## Build the migration container for the version of the UI
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION} -f Dockerfile.migrations .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION}
-
 build-ui: local-registry docker-ui ## Build the cowabunga-ui Rust container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
 	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/ui --flavor ${FLAVOR} -a ${ARCH} -o packages/ui --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
@@ -222,65 +234,55 @@ include packages/k3d-gpu/Makefile
 
 silent-build-api-parallel:
 	@echo "API build started"
-	@mkdir -p .logs
-	@$(MAKE) build-api DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-api.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-api DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-api.log 2>&1
 	@echo "API build completed"
 
 silent-build-turso-parallel:
 	@echo "Turso build started"
-	@mkdir -p .logs
-	@$(MAKE) build-turso DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-turso.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-turso DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-turso.log 2>&1
 	@echo "Turso build completed"
 
 silent-build-ui-parallel:
 	@echo "UI build started"
-	@mkdir -p .logs
-	@$(MAKE) build-ui DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-ui.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-ui DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-ui.log 2>&1
 	@echo "UI build completed"
 
 silent-build-vllm-parallel:
 	@echo "VLLM build started"
-	@mkdir -p .logs
-	@$(MAKE) build-vllm DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-vllm.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-vllm DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-vllm.log 2>&1
 	@echo "VLLM build completed"
 
 silent-build-llama-cpp-python-parallel:
 	@echo "llama-cpp-python build started"
-	@mkdir -p .logs
-	@$(MAKE) build-llama-cpp-python DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-llama-cpp-python.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-llama-cpp-python DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-llama-cpp-python.log 2>&1
 	@echo "llama-cpp-python build completed"
 
 silent-build-text-embeddings-parallel:
 	@echo "text-embeddings build started"
-	@mkdir -p .logs
-	@$(MAKE) build-text-embeddings DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-text-embeddings.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-text-embeddings DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-text-embeddings.log 2>&1
 	@echo "text-embeddings build completed"
 
 silent-build-whisper-parallel:
 	@echo "whisper build started"
-	@mkdir -p .logs
-	@$(MAKE) build-whisper DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-whisper.log 2>&1
+	@mkdir -p .logs && $(MAKE) build-whisper DOCKER_FLAGS="$(DOCKER_FLAGS) $(SILENT_DOCKER_FLAGS)" ZARF_FLAGS="$(ZARF_FLAGS) $(SILENT_ZARF_FLAGS)" > .logs/build-whisper.log 2>&1
 	@echo "whisper build completed"
 
 silent-build-all:
 	@echo "Starting parallel builds..."
 	@echo "Logs at .logs/*.log"
-	@mkdir -p .logs
-	@$(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-vllm-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
+	@mkdir -p .logs && $(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-vllm-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
 	@echo "All builds completed"
 
 silent-build-gpu:
 	@echo "Starting parallel builds..."
 	@echo "Logs at .logs/*.log"
-	@mkdir -p .logs
-	@$(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-vllm-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
+	@mkdir -p .logs && $(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-vllm-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
 	@echo "All builds completed"
 
 silent-build-cpu:
 	@echo "Starting parallel builds..."
 	@echo "Logs at .logs/*.log"
-	@mkdir -p .logs
-	@$(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
+	@mkdir -p .logs && $(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-ui-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
 	@echo "All builds completed"
 
 # Define individual deployment targets
@@ -293,7 +295,7 @@ silent-deploy-turso-package:
 silent-deploy-api-package:
 	@echo "Starting API deployment..."
 	@mkdir -p .logs
-	@uds zarf package deploy packages/api/zarf-package-cowabunga-api-${ARCH}-${LOCAL_VERSION}.tar.zst ${ZARF_FLAGS} --confirm > .logs/deploy-api.log 2>&1
+	@uds zarf package deploy packages/api/zarf-package-cowabunga-api-${ARCH}-${LOCAL_VERSION}-*.tar.zst ${ZARF_FLAGS} --confirm > .logs/deploy-api.log 2>&1
 	@echo "API deployment completed"
 
 silent-deploy-ui-package:
@@ -348,7 +350,7 @@ silent-deploy-gpu:
 		silent-deploy-text-embeddings-package ZARF_FLAGS="${ZARF_FLAGS} ${SILENT_ZARF_FLAGS} --set=GPU_RUNTIME='nvidia'" \
 		silent-deploy-whisper-package ZARF_FLAGS="${ZARF_FLAGS} ${SILENT_ZARF_FLAGS} --set=GPU_RUNTIME='nvidia'"
 	@echo "Deploying UI..."
-	@$(MAKE) silent-deploy-ui-package ZARF_FLAGS="${ZARF_FLAGS} ${SILENT_ZARF_FLAGS} --set=MODEL='vllm'"
+	@$(MAKE) silent-deploy-ui-package ZARF_FLAGS="${ZARF_FLAGS} ${SILENT_ZARF_FLAGS}"
 	@echo "All deployments completed"
 
 silent-fresh-cowabunga-gpu:
@@ -365,8 +367,8 @@ silent-fresh-cowabunga-gpu:
 	@echo "Deploying all packages..."
 	@$(MAKE) silent-deploy-gpu
 	@echo "Done!"
-	@echo "UI is available at https://ai.uds.dev"
-	@echo "API is available at https://cowabunga-api.uds.dev"
+	@echo "UI deployed in namespace cowabunga (use zarf connect or kubectl port-forward to access)"
+	@echo "API deployed in namespace cowabungaai on port 8080 (use zarf connect or kubectl port-forward)"
 
 silent-fresh-cowabunga-cpu:
 	@echo "Cleaning up previous artifacts..."
@@ -380,15 +382,14 @@ silent-fresh-cowabunga-cpu:
 	@echo "Deploying all packages..."
 	@$(MAKE) silent-deploy-cpu
 	@echo "Done!"
-	@echo "UI is available at https://ai.uds.dev"
-	@echo "API is available at https://cowabunga-api.uds.dev"
+	@echo "UI deployed in namespace cowabunga (use zarf connect or kubectl port-forward to access)"
+	@echo "API deployed in namespace cowabungaai on port 8080 (use zarf connect or kubectl port-forward)"
 
 # Turso-specific targets (alternative to Supabase)
 silent-build-cpu-turso:
 	@echo "Starting parallel builds (Turso variant)..."
 	@echo "Logs at .logs/*.log"
-	@mkdir -p .logs
-	@$(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-turso-parallel silent-build-ui-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
+	@mkdir -p .logs && $(MAKE) -j${MAX_JOBS} silent-build-api-parallel silent-build-turso-parallel silent-build-ui-parallel silent-build-llama-cpp-python-parallel silent-build-text-embeddings-parallel silent-build-whisper-parallel
 	@echo "All builds completed"
 
 silent-deploy-cpu-turso:
@@ -417,6 +418,6 @@ silent-fresh-cowabunga-cpu-turso:
 	@echo "Deploying all packages..."
 	@$(MAKE) silent-deploy-cpu-turso
 	@echo "Done!"
-	@echo "UI is available at https://ai.uds.dev"
-	@echo "API is available at https://cowabunga-api.uds.dev"
+	@echo "UI deployed in namespace cowabunga (use zarf connect or kubectl port-forward to access)"
+	@echo "API deployed in namespace cowabungaai on port 8080 (use zarf connect or kubectl port-forward)"
 	@echo "Turso database is available at turso.cowabungaai.svc.cluster.local:8080"

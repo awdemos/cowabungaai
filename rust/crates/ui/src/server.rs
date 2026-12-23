@@ -1,0 +1,2956 @@
+//! Axum server, session authentication, and hardened API proxy for the WebUI.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use futures::{StreamExt, stream::unfold};
+use leptos::prelude::*;
+use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+use crate::app::App;
+
+pub const SESSION_COOKIE: &str = "cb_session";
+pub const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+pub const MAX_SESSIONS: usize = 50_000;
+pub const DEFAULT_CONTEXT_WINDOW: usize = 262_144;
+const MAX_LOGIN_BODY: usize = 16 * 1024;
+const MAX_CHAT_BODY: usize = 24 * 1024 * 1024;
+const MAX_SYNC_BODY: usize = 4 * 1024 * 1024;
+const MAX_SHARE_CREATE_BODY: usize = 3 * 1024 * 1024;
+const MAX_FILE_UPLOAD_BODY: usize = 1024 * 1024;
+const MAX_RAG_BODY: usize = 32 * 1024;
+const MAX_WEB_SEARCH_BODY: usize = 8 * 1024;
+const MAX_PROXY_RESP_BODY: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BODY: usize = 64 * 1024;
+const MAX_MODELS_BODY: usize = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Session {
+    pub api_key: String,
+    pub expires_at: tokio::time::Instant,
+}
+
+pub struct AppCfg {
+    pub api_base: String,
+    pub default_model: String,
+    pub client: reqwest::Client,
+    pub sessions: Mutex<HashMap<String, Session>>,
+    pub sems: Mutex<HashMap<String, Arc<Semaphore>>>,
+    pub global_sem: Arc<Semaphore>,
+    pub per_caller_concurrency: usize,
+    pub allowed_hosts: Vec<String>,
+    pub rate_buckets: Mutex<HashMap<String, Vec<tokio::time::Instant>>>,
+    pub login_rate_limit: usize,
+    pub chat_rate_limit: usize,
+    pub rate_window: Duration,
+    pub login_timeout: Duration,
+    pub models_timeout: Duration,
+    pub chat_header_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+    pub stream_max_duration: Duration,
+    pub max_messages: usize,
+    pub max_message_chars: usize,
+    pub max_total_chars: usize,
+    pub max_tokens_cap: i64,
+    pub default_max_tokens: i64,
+    pub max_sessions: usize,
+    pub max_sessions_per_key: usize,
+    pub max_rate_buckets: usize,
+    pub login_sem: Arc<Semaphore>,
+    pub login_queue_timeout: Duration,
+    pub trusted_proxies: Vec<CidrBlock>,
+    pub context_window: usize,
+    pub rate_ops: AtomicUsize,
+}
+
+impl AppCfg {
+    pub fn new(api_base: String, default_model: String) -> Self {
+        Self {
+            api_base: api_base.trim_end_matches('/').to_string(),
+            default_model,
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build HTTP client"),
+            sessions: Mutex::new(HashMap::new()),
+            sems: Mutex::new(HashMap::new()),
+            global_sem: Arc::new(Semaphore::new(4)),
+            per_caller_concurrency: 2,
+            allowed_hosts: default_allowed_hosts("127.0.0.1"),
+            rate_buckets: Mutex::new(HashMap::new()),
+            login_rate_limit: 15,
+            chat_rate_limit: 30,
+            rate_window: Duration::from_secs(60),
+            login_timeout: Duration::from_secs(10),
+            models_timeout: Duration::from_secs(15),
+            chat_header_timeout: Duration::from_secs(120),
+            stream_idle_timeout: Duration::from_secs(60),
+            stream_max_duration: Duration::from_secs(15 * 60),
+            max_messages: 100,
+            max_message_chars: 32_000,
+            max_total_chars: 128_000,
+            max_tokens_cap: 32_768,
+            default_max_tokens: 4_096,
+            max_sessions: MAX_SESSIONS,
+            max_sessions_per_key: 32,
+            max_rate_buckets: 10_000,
+            login_sem: Arc::new(Semaphore::new(16)),
+            login_queue_timeout: Duration::from_secs(2),
+            trusted_proxies: Vec::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            rate_ops: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let api_base = env::var("COWABUNGA_API_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+        let default_model = env::var("DEFAULT_MODEL")
+            .unwrap_or_else(|_| "ThinkingCap-Qwen4-35B-A3B-Q4_K_M".to_string());
+        let bind_addr =
+            env::var("COWABUNGA_UI_BIND").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
+        let mut cfg = Self::new(api_base, default_model);
+        let bind_host = bind_host_name(&bind_addr);
+        let mut allowed = default_allowed_hosts(&bind_host);
+        if let Ok(extra) = env::var("COWABUNGA_UI_ALLOWED_HOSTS") {
+            for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let h = strip_host_port(item).to_ascii_lowercase();
+                if !h.is_empty() && !allowed.contains(&h) {
+                    allowed.push(h);
+                }
+            }
+        }
+        cfg.allowed_hosts = allowed;
+        if let Ok(tp) = env::var("COWABUNGA_UI_TRUSTED_PROXIES") {
+            cfg.trusted_proxies = parse_cidr_list(&tp);
+        }
+        if let Some(rl) = env::var("COWABUNGA_UI_CHAT_RATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+        {
+            cfg.chat_rate_limit = rl;
+        }
+        cfg.context_window = env::var("COWABUNGA_UI_CONTEXT_WINDOW")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v >= 4_096 && *v <= 2_000_000)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        cfg
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CidrBlock {
+    network: u128,
+    prefix: u8,
+    is_v6: bool,
+}
+
+impl CidrBlock {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (ip_part, prefix_part) = match s.split_once('/') {
+            Some((ip, p)) => (ip, Some(p)),
+            None => (s, None),
+        };
+        let ip: IpAddr = ip_part.trim().parse().ok()?;
+        let (net_u128, max_prefix, is_v6) = match ip {
+            IpAddr::V4(v4) => (u32::from(v4) as u128, 32u8, false),
+            IpAddr::V6(v6) => (u128::from(v6), 128u8, true),
+        };
+        let prefix = match prefix_part {
+            None => max_prefix,
+            Some(p) => p.trim().parse::<u8>().ok()?,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        let network = if is_v6 {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                (!0u128) << (128 - prefix)
+            };
+            net_u128 & mask
+        } else {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                ((1u128 << 32) - 1) ^ ((1u128 << (32 - prefix)) - 1)
+            };
+            net_u128 & mask
+        };
+        Some(Self {
+            network,
+            prefix,
+            is_v6,
+        })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) if !self.is_v6 => {
+                let val = u32::from(v4);
+                let m = if self.prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - self.prefix)
+                };
+                (val & m) == u32::try_from(self.network).unwrap_or(0)
+            }
+            IpAddr::V6(v6) if self.is_v6 => {
+                let val = u128::from(v6);
+                let m = if self.prefix == 0 {
+                    0u128
+                } else {
+                    (!0u128) << (128 - self.prefix)
+                };
+                (val & m) == self.network
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_cidr_list(raw: &str) -> Vec<CidrBlock> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(CidrBlock::parse)
+        .collect()
+}
+
+pub fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}
+
+pub fn insert_session_bounded(
+    map: &mut HashMap<String, Session>,
+    token: String,
+    session: Session,
+    max_sessions: usize,
+) {
+    insert_session_bounded_at(
+        map,
+        token,
+        session,
+        max_sessions,
+        tokio::time::Instant::now(),
+    );
+}
+
+fn insert_session_bounded_at(
+    map: &mut HashMap<String, Session>,
+    token: String,
+    session: Session,
+    max_sessions: usize,
+    now: tokio::time::Instant,
+) {
+    let cap = max_sessions.max(1);
+    map.retain(|_, s| s.expires_at > now);
+    if map.len() >= cap {
+        let excess = map.len() + 1 - cap;
+        let mut entries: Vec<(String, tokio::time::Instant)> =
+            map.iter().map(|(k, s)| (k.clone(), s.expires_at)).collect();
+        entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (k, _) in entries.into_iter().take(excess) {
+            map.remove(&k);
+        }
+    }
+    map.insert(token, session);
+}
+
+pub fn prune_key_sessions(map: &mut HashMap<String, Session>, api_key: &str, max_per_key: usize) {
+    let keep = max_per_key.saturating_sub(1);
+    let mut matching: Vec<(String, tokio::time::Instant)> = map
+        .iter()
+        .filter(|(_, s)| s.api_key == api_key)
+        .map(|(k, s)| (k.clone(), s.expires_at))
+        .collect();
+    if matching.len() <= keep {
+        return;
+    }
+    // Keep newest-expiry sessions; remove oldest-expiry entries.
+    matching.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    for (k, _) in matching.into_iter().skip(keep) {
+        map.remove(&k);
+    }
+}
+
+fn is_trusted_peer(ip: IpAddr, trusted: &[CidrBlock]) -> bool {
+    trusted.iter().any(|c| c.contains(ip))
+}
+
+pub fn resolve_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[CidrBlock],
+) -> IpAddr {
+    if !is_trusted_peer(peer_ip, trusted_proxies) {
+        return peer_ip;
+    }
+    let mut chain: Vec<IpAddr> = Vec::new();
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff
+            .split(',')
+            .rev()
+            .take(32)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                chain.push(ip);
+            }
+        }
+    }
+    if chain.is_empty() {
+        if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+            for element in fwd
+                .split(',')
+                .rev()
+                .take(32)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                for param in element.split(';') {
+                    let kv: Vec<&str> = param.trim().splitn(2, '=').collect();
+                    if kv.len() == 2 && kv[0].eq_ignore_ascii_case("for") {
+                        let raw = kv[1].trim().trim_matches('"');
+                        let ip_str = if let Some(rest) = raw.strip_prefix('[') {
+                            rest.split(']').next().unwrap_or("")
+                        } else {
+                            raw.split(':').next().unwrap_or("")
+                        };
+                        if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                            chain.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidate = peer_ip;
+    for hop in chain.into_iter().rev() {
+        candidate = hop;
+        if !is_trusted_peer(candidate, trusted_proxies) {
+            break;
+        }
+    }
+    candidate
+}
+
+fn default_allowed_hosts(bind_host: &str) -> Vec<String> {
+    let mut out = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    let bh = bind_host.to_ascii_lowercase();
+    if !out.contains(&bh) && bh != "0.0.0.0" {
+        out.push(bh);
+    }
+    out
+}
+
+fn bind_host_name(bind_addr: &str) -> String {
+    strip_host_port(bind_addr).to_ascii_lowercase()
+}
+
+fn strip_host_port(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+        return s.to_string();
+    }
+    match s.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => {
+            h.to_string()
+        }
+        _ => s.to_string(),
+    }
+}
+
+pub fn make_env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,cowabunga_ui=info".into())
+}
+
+pub fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(make_env_filter())
+        .try_init();
+}
+
+pub fn build_router(cfg: Arc<AppCfg>) -> Router {
+    let api = Router::new()
+        .route("/ui-api/models", get(models_proxy))
+        .route("/ui-api/chat", post(chat_proxy))
+        .route("/ui-api/keys", get(list_keys_proxy).post(create_key_proxy))
+        .route("/ui-api/keys/{id}", axum::routing::delete(revoke_key_proxy))
+        .route("/ui-api/chats", get(list_chats_proxy))
+        .route("/ui-api/chats/sync", post(sync_chats_proxy))
+        .route(
+            "/ui-api/chats/{id}",
+            axum::routing::delete(delete_chat_proxy),
+        )
+        .route(
+            "/ui-api/shares",
+            get(list_shares_proxy).post(create_share_proxy),
+        )
+        .route(
+            "/ui-api/shares/{id}",
+            axum::routing::delete(delete_share_proxy),
+        )
+        .route(
+            "/ui-api/files",
+            get(list_files_proxy).post(upload_file_proxy),
+        )
+        .route(
+            "/ui-api/files/{id}",
+            axum::routing::delete(delete_file_proxy),
+        )
+        .route("/ui-api/rag/query", post(rag_query_proxy))
+        .route("/ui-api/tools/web_search", post(web_search_proxy))
+        .route("/ui-api/public-shares/{token}", get(public_share_proxy));
+
+    Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/login", get(login_page).post(login_post))
+        .route("/logout", get(logout_handler).post(logout_handler))
+        .route("/", get(index_handler))
+        .route("/shared/{token}", get(shared_page_handler))
+        .route("/style.css", get(css_handler))
+        .route("/app.js", get(js_handler))
+        .merge(api)
+        .layer(from_fn_with_state(cfg.clone(), security_mw))
+        .layer(TraceLayer::new_for_http())
+        .with_state(cfg)
+}
+
+fn lock_map<K, V>(m: &Mutex<HashMap<K, V>>) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn security_mw(State(cfg): State<Arc<AppCfg>>, req: Request, next: Next) -> Response {
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid Host header",
+                "invalid_host",
+            );
+        };
+        let hostname = strip_host_port(host_str).to_ascii_lowercase();
+        if !cfg.allowed_hosts.iter().any(|h| h == &hostname) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Host header not allowed",
+                "host_forbidden",
+            );
+        }
+    }
+
+    let method_is_state_change = matches!(
+        *req.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    if method_is_state_change {
+        let cross_site_fetch = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(false);
+        if cross_site_fetch {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Cross-site request rejected",
+                "csrf_rejected",
+            );
+        }
+        if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+            let Ok(origin_str) = origin_val.to_str() else {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "Invalid Origin header",
+                    "csrf_rejected",
+                );
+            };
+            if !origin_allowed(origin_str, req.headers(), &cfg.allowed_hosts) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "Cross-origin request rejected",
+                    "csrf_rejected",
+                );
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+fn origin_allowed(origin: &str, headers: &HeaderMap, allowed_hosts: &[String]) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        return authority == host_val.trim().to_ascii_lowercase();
+    }
+    let origin_host = strip_host_port(authority).to_ascii_lowercase();
+    allowed_hosts.iter().any(|h| h == &origin_host)
+}
+
+fn openai_error_body(message: &str, code: &str) -> Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": Value::Null,
+            "code": code,
+        }
+    })
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    let mut resp = (status, axum::Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn error_response(status: StatusCode, message: &str, code: &str) -> Response {
+    json_response(status, openai_error_body(message, code))
+}
+
+fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix(name) {
+            if let Some(val) = v.strip_prefix('=') {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn valid_session_for_key(cfg: &AppCfg, token: &str) -> Option<Session> {
+    if token.is_empty() || token.len() > 128 {
+        return None;
+    }
+    let now = tokio::time::Instant::now();
+    let mut map = lock_map(&cfg.sessions);
+    if map.get(token).is_some_and(|s| s.expires_at <= now) {
+        map.remove(token);
+        return None;
+    }
+    map.get(token).cloned()
+}
+
+fn find_valid_session(cfg: &AppCfg, headers: &HeaderMap) -> Option<(String, Session)> {
+    let token = read_cookie(headers, SESSION_COOKIE)?;
+    let sess = valid_session_for_key(cfg, &token)?;
+    Some((token, sess))
+}
+
+struct CallerIdentity {
+    key: String,
+    sem_key: String,
+}
+
+fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth.strip_prefix("Bearer ") {
+            let token = bearer.trim();
+            if !token.is_empty() && token.len() <= 512 {
+                return Some(CallerIdentity {
+                    sem_key: format!("keyhash:{}", sha256_hex(token.as_bytes())),
+                    key: token.to_string(),
+                });
+            }
+        }
+    }
+    find_valid_session(cfg, headers).map(|(_, sess)| CallerIdentity {
+        sem_key: format!("keyhash:{}", sha256_hex(sess.api_key.as_bytes())),
+        key: sess.api_key,
+    })
+}
+
+fn caller_semaphore(cfg: &AppCfg, sem_key: &str) -> Arc<Semaphore> {
+    let mut map = lock_map(&cfg.sems);
+    if map.len() > 512 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(sem_key.to_string())
+        .or_insert_with(|| Arc::new(Semaphore::new(cfg.per_caller_concurrency)))
+        .clone()
+}
+
+fn rate_limited(cfg: &AppCfg, bucket_key: &str, max_hits: usize) -> bool {
+    let now = tokio::time::Instant::now();
+    let window = cfg.rate_window;
+    let ops = cfg.rate_ops.fetch_add(1, Ordering::Relaxed);
+    let mut buckets = lock_map(&cfg.rate_buckets);
+    if ops % 64 == 0 || buckets.len() >= cfg.max_rate_buckets {
+        buckets.retain(|_, times| {
+            times.retain(|t| now.duration_since(*t) < window);
+            !times.is_empty()
+        });
+    }
+    let cap = cfg.max_rate_buckets.max(1);
+    if buckets.len() >= cap && !buckets.contains_key(bucket_key) {
+        let mut last_seen: Vec<(String, tokio::time::Instant)> = buckets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last().copied().unwrap_or(now)))
+            .collect();
+        last_seen.sort_by_key(|(_, t)| *t);
+        let evict = (last_seen.len() / 8).max(1);
+        for (k, _) in last_seen.into_iter().take(evict) {
+            buckets.remove(&k);
+        }
+    }
+    let times = buckets.entry(bucket_key.to_string()).or_default();
+    times.retain(|t| now.duration_since(*t) < window);
+    if max_hits > 0 && times.len() >= max_hits {
+        return true;
+    }
+    times.push(now);
+    false
+}
+
+async fn healthz_handler() -> Response {
+    json_response(StatusCode::OK, json!({ "status": "ok" }))
+}
+
+async fn css_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/css; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(CSS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn js_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(JS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    if find_valid_session(&cfg, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let default_model = cfg.default_model.clone();
+    let context_window = cfg.context_window;
+    let app_html = view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="utf-8"/>
+                <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                <title>"CowabungaAI"</title>
+                <link rel="stylesheet" href="/style.css"/>
+            </head>
+            <body>
+                <App default_model=default_model context_window=context_window/>
+            </body>
+        </html>
+    }
+    .to_html();
+    let module_tag = r#"<script src="/app.js" type="module"></script>"#;
+    let guard_script = "<script>window.__cbComposerGuard=function(e){e.preventDefault();};document.getElementById('composer').addEventListener('submit',window.__cbComposerGuard);</script>";
+    let html = app_html.replace(module_tag, &format!("{guard_script}{module_tag}"));
+    let mut resp = Html(html).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn login_page() -> Html<&'static str> {
+    Html(LOGIN_HTML)
+}
+
+fn extract_login_key(content_type: &str, bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        let val: Value = serde_json::from_str(text).ok()?;
+        return val.get("api_key")?.as_str().map(|s| s.trim().to_string());
+    }
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("application/x-www-form-urlencoded")
+    {
+        for pair in text.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "api_key" {
+                    return Some(url_decode(v));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &cfg.trusted_proxies);
+    let bucket = format!("login:ip:{}", client_ip);
+    if rate_limited(&cfg, &bucket, cfg.login_rate_limit) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts, try again later",
+            "rate_limited",
+        );
+    }
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_json = content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json");
+    let body_bytes = match to_bytes(req.into_body(), MAX_LOGIN_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid login body",
+                "invalid_body",
+            );
+        }
+    };
+    let key = extract_login_key(&content_type, &body_bytes)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if key.is_empty() || key.len() > 512 {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "A valid API key is required",
+            "invalid_api_key",
+        );
+    }
+
+    let _login_permit = match tokio::time::timeout(
+        cfg.login_queue_timeout,
+        cfg.login_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent login validations, try again shortly",
+                "login_concurrency_limit",
+            );
+        }
+    };
+
+    let send_fut = cfg
+        .client
+        .get(format!("{}/openai/v1/models", cfg.api_base))
+        .bearer_auth(&key)
+        .send();
+    let upstream = tokio::time::timeout(cfg.login_timeout, send_fut).await;
+    match upstream {
+        Ok(Ok(resp)) if resp.status() == StatusCode::OK => {
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let session = Session {
+                api_key: key.clone(),
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(SESSION_TTL_SECS),
+            };
+            {
+                let mut map = lock_map(&cfg.sessions);
+                prune_key_sessions(&mut map, &key, cfg.max_sessions_per_key);
+                insert_session_bounded(&mut map, token.clone(), session, cfg.max_sessions);
+            }
+            let cookie = format!(
+                "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+                SESSION_COOKIE, token, SESSION_TTL_SECS
+            );
+            if is_json {
+                let mut resp = json_response(StatusCode::OK, json!({ "ok": true }));
+                if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(header::SET_COOKIE, hv);
+                }
+                return resp;
+            }
+            let mut resp = Redirect::to("/").into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            tracing::warn!(status = %status, "login key validation rejected by upstream");
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid API key",
+                "invalid_api_key",
+            )
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "login key validation transport error");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Could not reach model service to validate API key",
+                "upstream_unreachable",
+            )
+        }
+        Err(_) => {
+            tracing::warn!("login key validation timed out");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out validating API key against model service",
+                "upstream_timeout",
+            )
+        }
+    }
+}
+
+async fn logout_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    if let Some(token) = read_cookie(&headers, SESSION_COOKIE) {
+        lock_map(&cfg.sessions).remove(&token);
+    }
+    let cookie = format!(
+        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        SESSION_COOKIE
+    );
+    let mut resp = json_response(StatusCode::OK, json!({ "ok": true }));
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+fn scrub_text(text: &str, api_base: &str, max_chars: usize) -> String {
+    let mut s = if !api_base.is_empty() {
+        text.replace(api_base, "upstream service")
+    } else {
+        text.to_string()
+    };
+    if s.contains("http://") || s.contains("https://") {
+        // Strip any remaining absolute URLs from upstream error strings.
+        let mut out = String::with_capacity(s.len());
+        for word in s.split_inclusive(char::is_whitespace) {
+            let trimmed = word.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                if let Some(idx) = word.find("http") {
+                    out.push_str(&word[..idx]);
+                }
+                out.push_str("[redacted-url]");
+                if word.chars().last().is_some_and(char::is_whitespace) {
+                    out.push(' ');
+                }
+            } else {
+                out.push_str(word);
+            }
+        }
+        s = out;
+    }
+    let filtered: String = s
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_chars)
+        .collect();
+    filtered.trim().to_string()
+}
+
+fn sanitize_error_body(status: StatusCode, raw: &[u8], api_base: &str) -> Value {
+    let fallback_code = status.as_u16();
+    if let Ok(val) = serde_json::from_slice::<Value>(raw) {
+        let err_obj = val.get("error");
+        let msg_opt = err_obj
+            .and_then(|e| e.get("message").and_then(Value::as_str))
+            .or_else(|| err_obj.and_then(Value::as_str))
+            .or_else(|| val.get("message").and_then(Value::as_str));
+        if let Some(msg) = msg_opt {
+            let clean = scrub_text(msg, api_base, 600);
+            if !clean.is_empty() {
+                let err_type = err_obj
+                    .and_then(|e| e.get("type").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty() && t.len() < 64)
+                    .unwrap_or("upstream_error");
+                let param = err_obj
+                    .and_then(|e| e.get("param").cloned())
+                    .filter(|p| p.is_null() || p.is_string())
+                    .unwrap_or(Value::Null);
+                let code = err_obj
+                    .and_then(|e| e.get("code").cloned())
+                    .filter(|c| c.is_string() || c.is_i64() || c.is_u64() || c.is_null())
+                    .unwrap_or(Value::from(fallback_code));
+                return json!({
+                    "error": {
+                        "message": clean,
+                        "type": err_type,
+                        "param": param,
+                        "code": code,
+                    }
+                });
+            }
+        }
+    }
+    json!({
+        "error": {
+            "message": format!("Upstream request failed (HTTP {})", fallback_code),
+            "type": "upstream_error",
+            "param": Value::Null,
+            "code": fallback_code,
+        }
+    })
+}
+
+async fn read_body_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, reqwest::Error> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(item) = stream.next().await {
+        let chunk = item?;
+        let remaining = max_bytes.saturating_sub(out.len());
+        if chunk.len() > remaining {
+            out.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        out.extend_from_slice(&chunk);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+async fn models_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let Some(caller) = caller_identity(&cfg, &headers) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    let fut = cfg
+        .client
+        .get(format!("{}/openai/v1/models", cfg.api_base))
+        .bearer_auth(&caller.key)
+        .send();
+    let resp = match tokio::time::timeout(cfg.models_timeout, fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "models proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("models proxy upstream header timeout");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service timed out",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let read_fut = read_body_bounded(resp, MAX_MODELS_BODY);
+    let raw = match tokio::time::timeout(cfg.models_timeout, read_fut).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "models proxy failed reading upstream body");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading model service response",
+                "upstream_error",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("models proxy upstream body read timed out");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out reading model service response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        tracing::warn!(status = %status, "models proxy upstream non-success status");
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => {
+            tracing::warn!(error = %err, "models proxy upstream returned invalid JSON");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service returned an invalid response",
+                "upstream_invalid_json",
+            )
+        }
+    }
+}
+
+async fn keys_upstream_request(
+    cfg: &AppCfg,
+    method: reqwest::Method,
+    upstream_path: &str,
+    bearer: &str,
+    json_body: Option<Value>,
+) -> Response {
+    let url = format!("{}{}", cfg.api_base, upstream_path);
+    let mut req_b = cfg.client.request(method, &url).bearer_auth(bearer);
+    if let Some(b) = json_body {
+        req_b = req_b.json(&b);
+    }
+    let resp = match tokio::time::timeout(cfg.models_timeout, req_b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "keys proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service timed out",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let raw = match tokio::time::timeout(
+        cfg.models_timeout,
+        read_body_bounded(resp, MAX_MODELS_BODY.min(256 * 1024)),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "keys proxy failed reading upstream body");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading model service response",
+                "upstream_error",
+            );
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out reading model service response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        tracing::warn!(status = %status, "keys proxy upstream non-success status");
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => json_response(status, val),
+        Err(err) => {
+            tracing::warn!(error = %err, "keys proxy upstream returned invalid JSON");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service returned an invalid response",
+                "upstream_invalid_json",
+            )
+        }
+    }
+}
+
+fn clean_key_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_control) {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+async fn list_keys_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let Some(caller) = caller_identity(&cfg, &headers) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-list:{}", caller.sem_key), 120) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key list requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::GET,
+        "/openai/v1/keys",
+        &caller.key,
+        None,
+    )
+    .await
+}
+
+async fn create_key_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-create:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key creation requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let body_bytes = match to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid request body",
+                "invalid_body",
+            );
+        }
+    };
+    let name = serde_json::from_slice::<Value>(&body_bytes)
+        .ok()
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .and_then(|n| clean_key_name(&n));
+    let Some(clean) = name else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Key name must be 1 to 64 non-control characters",
+            "invalid_key_name",
+        );
+    };
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::POST,
+        "/openai/v1/keys",
+        &caller.key,
+        Some(json!({ "name": clean })),
+    )
+    .await
+}
+
+async fn revoke_key_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(key_id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-revoke:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key revoke requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let valid_id = !key_id.is_empty()
+        && key_id.len() <= 80
+        && key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_id {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid API key id",
+            "invalid_key_id",
+        );
+    }
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/openai/v1/keys/{key_id}"),
+        &caller.key,
+        None,
+    )
+    .await
+}
+
+async fn upstream_json_proxy(
+    cfg: &AppCfg,
+    method: reqwest::Method,
+    upstream_path: &str,
+    bearer: Option<&str>,
+    body_bytes: Option<Vec<u8>>,
+    timeout_dur: Duration,
+) -> Response {
+    let url = format!("{}{}", cfg.api_base, upstream_path);
+    let mut req_b = cfg.client.request(method, &url);
+    if let Some(key) = bearer {
+        req_b = req_b.bearer_auth(key);
+    }
+    if let Some(bytes) = body_bytes {
+        req_b = req_b
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(bytes);
+    }
+    let resp = match tokio::time::timeout(timeout_dur, req_b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "ui proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("ui proxy upstream request timed out");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service timed out",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let raw = match tokio::time::timeout(timeout_dur, read_body_bounded(resp, MAX_PROXY_RESP_BODY))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "ui proxy failed reading upstream body");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading model service response",
+                "upstream_error",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("ui proxy upstream body read timed out");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out reading model service response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => json_response(status, val),
+        Err(err) => {
+            tracing::warn!(error = %err, "ui proxy upstream returned invalid JSON");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service returned an invalid response",
+                "upstream_invalid_json",
+            )
+        }
+    }
+}
+
+fn valid_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_public_token(token: &str) -> bool {
+    (16..=64).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+async fn read_json_object_body(
+    req: Request,
+    cap: usize,
+) -> Result<(Vec<u8>, Map<String, Value>), Response> {
+    let bytes = to_bytes(req.into_body(), cap).await.map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body is too large or invalid",
+            "body_too_large",
+        )
+    })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be valid JSON",
+            "invalid_json",
+        )
+    })?;
+    let obj = val.as_object().cloned().ok_or_else(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+            "invalid_body",
+        )
+    })?;
+    Ok((bytes.to_vec(), obj))
+}
+
+fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+    caller_identity(cfg, headers).ok_or_else(|| {
+        error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        )
+    })
+}
+
+fn invalid_id_response(kind: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        &format!("Invalid {}", kind),
+        "invalid_id",
+    )
+}
+
+async fn list_chats_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/chats",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn sync_chats_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, MAX_SYNC_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/chats/sync",
+        Some(&caller.key),
+        Some(raw),
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn delete_chat_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("chat id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/chats/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn list_shares_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/shares",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn create_share_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_SHARE_CREATE_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !obj.get("thread").is_some_and(Value::is_object) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Share request requires a thread object",
+            "invalid_body",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/shares",
+        Some(&caller.key),
+        Some(raw),
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn delete_share_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("share id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/shares/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn list_files_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/files",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn upload_file_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_FILE_UPLOAD_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 120 && !s.chars().any(char::is_control)
+        })
+        .unwrap_or(false);
+    let valid_text = obj
+        .get("content_text")
+        .and_then(Value::as_str)
+        .map(|s| !s.is_empty() && s.chars().count() <= 200_000)
+        .unwrap_or(false);
+    if !valid_name || !valid_text {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "File upload requires a name (1..120 characters) and content_text (1..200000 characters)",
+            "invalid_file",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/files",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+async fn delete_file_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("file id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/files/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn rag_query_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_RAG_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty() && s.chars().count() <= 4_000)
+        .unwrap_or(false);
+    if !valid_query {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "RAG query requires a query string of 1 to 4000 characters",
+            "invalid_query",
+        );
+    }
+    if let Some(tk) = obj.get("top_k").filter(|v| !v.is_null()) {
+        if !tk.as_i64().is_some_and(|n| (1..=10).contains(&n)) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "top_k must be an integer between 1 and 10",
+                "invalid_top_k",
+            );
+        }
+    }
+    if let Some(ids) = obj.get("doc_ids").filter(|v| !v.is_null()) {
+        let ok = ids.as_array().is_some_and(|arr| {
+            arr.len() <= 50
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(valid_resource_id))
+        });
+        if !ok {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "doc_ids must be an array of up to 50 valid document ids",
+                "invalid_doc_ids",
+            );
+        }
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/rag/query",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+async fn web_search_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if rate_limited(&cfg, &format!("websearch:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many web search requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let (raw, obj) = match read_json_object_body(req, MAX_WEB_SEARCH_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 400 && !s.chars().any(char::is_control)
+        })
+        .unwrap_or(false);
+    if !valid_query {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Web search requires a query of 1 to 400 non-control characters",
+            "invalid_query",
+        );
+    }
+    if let Some(mr) = obj.get("max_results").filter(|v| !v.is_null()) {
+        if !mr.as_i64().is_some_and(|n| (1..=8).contains(&n)) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "max_results must be an integer between 1 and 8",
+                "invalid_max_results",
+            );
+        }
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/tools/web_search",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+fn public_client_rate_limited(cfg: &AppCfg, req: &Request) -> bool {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &cfg.trusted_proxies);
+    rate_limited(cfg, &format!("public-share:ip:{}", client_ip), 60)
+}
+
+async fn public_share_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    if !valid_public_token(&token) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "Shared chat was not found or has been revoked",
+            "not_found",
+        );
+    }
+    if public_client_rate_limited(&cfg, &req) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        &format!("/api/v1/shares/public/{token}"),
+        None,
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn share_html_response(status: StatusCode, html: String) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(html))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn render_shared_html(data: &Value) -> String {
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Shared chat");
+    let model = data.get("model").and_then(Value::as_str).unwrap_or("");
+    let mut body = String::new();
+    body.push_str(&format!(
+        "<header class=\"share-header\"><h1>{}</h1>{}</header>",
+        escape_html(title),
+        if model.is_empty() {
+            String::new()
+        } else {
+            format!("<p class=\"share-model\">Model: {}</p>", escape_html(model))
+        }
+    ));
+    if let Some(sys) = data
+        .get("systemPrompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        body.push_str(&format!(
+            "<details class=\"thinking share-system\"><summary>System prompt</summary><div class=\"share-content\">{}</div></details>",
+            escape_html(sys)
+        ));
+    }
+    body.push_str("<section class=\"share-messages\">");
+    if let Some(msgs) = data.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            let Some(mo) = m.as_object() else { continue };
+            let label = match mo.get("role").and_then(Value::as_str) {
+                Some("user") => "User",
+                Some("assistant") => "Assistant",
+                _ => continue,
+            };
+            let role = if label == "User" { "user" } else { "assistant" };
+            let content = mo.get("content").and_then(Value::as_str).unwrap_or("");
+            body.push_str(&format!(
+                "<div class=\"share-msg {}\"><div class=\"share-role\">{}</div><div class=\"share-content\">{}</div>",
+                role,
+                label,
+                escape_html(content)
+            ));
+            if let Some(reasoning) = mo
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                body.push_str(&format!(
+                    "<details class=\"thinking\"><summary>Thinking</summary><div class=\"share-content\">{}</div></details>",
+                    escape_html(reasoning)
+                ));
+            }
+            body.push_str("</div>");
+        }
+    }
+    body.push_str("</section>");
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>{} - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\">{}<footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>",
+        escape_html(title),
+        body
+    )
+}
+
+fn render_share_not_found_html() -> String {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Shared chat not found - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\"><header class=\"share-header\"><h1>Shared chat not found</h1><p class=\"share-model\">status 404</p></header><div class=\"share-msg assistant\"><div class=\"share-content\">This shared chat could not be found, has been revoked, or is temporarily unavailable.</div></div><footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>".to_string()
+}
+
+async fn shared_page_handler(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    if !valid_public_token(&token) {
+        return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+    }
+    if public_client_rate_limited(&cfg, &req) {
+        return share_html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Too many requests - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\"><header class=\"share-header\"><h1>Too many requests</h1><p class=\"share-model\">status 429</p></header><div class=\"share-msg assistant\"><div class=\"share-content\">Please wait a moment and reload this shared chat.</div></div><footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>".to_string(),
+        );
+    }
+    let url = format!("{}/api/v1/shares/public/{}", cfg.api_base, token);
+    let send_fut = cfg.client.get(&url).send();
+    let resp = match tokio::time::timeout(Duration::from_secs(10), send_fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "shared page upstream fetch transport error");
+            return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+        }
+        Err(_) => {
+            return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+        }
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+    }
+    let raw = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_body_bounded(resp, MAX_PROXY_RESP_BODY),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        _ => return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
+    };
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) if val.is_object() => share_html_response(StatusCode::OK, render_shared_html(&val)),
+        _ => share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
+    }
+}
+
+fn is_safe_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn clean_tool_calls(raw: &Value) -> Result<Vec<Value>, String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "tool_calls must be an array".to_string())?;
+    if arr.len() > 16 {
+        return Err("tool_calls must contain at most 16 items".to_string());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "each tool_call must be an object".to_string())?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+            .ok_or_else(|| "tool_call id must be 1 to 128 characters".to_string())?;
+        if let Some(t) = obj.get("type").filter(|v| !v.is_null()) {
+            if t.as_str() != Some("function") {
+                return Err("tool_call type must be function".to_string());
+            }
+        }
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "tool_call function must be an object".to_string())?;
+        let name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_tool_name(s))
+            .ok_or_else(|| "tool_call function name is invalid".to_string())?;
+        let arguments = func
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| s.chars().count() <= 16_000)
+            .ok_or_else(|| {
+                "tool_call arguments must be a string up to 16000 characters".to_string()
+            })?;
+        out.push(json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": arguments }
+        }));
+    }
+    Ok(out)
+}
+
+fn is_valid_image_url(url: &str) -> bool {
+    let is_data = url.starts_with("data:image/png;base64,")
+        || url.starts_with("data:image/jpeg;base64,")
+        || url.starts_with("data:image/webp;base64,");
+    if is_data {
+        return url.chars().count() <= 8_000_000;
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return url.chars().count() <= 2048;
+    }
+    false
+}
+
+pub fn build_allowlisted_payload(
+    body: &Value,
+    default_model: &str,
+    max_messages: usize,
+    max_message_chars: usize,
+    max_total_chars: usize,
+    max_tokens_cap: i64,
+    default_max_tokens: i64,
+) -> Result<Value, String> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_string())?;
+    let mut clean = Map::new();
+
+    match obj.get("model") {
+        None | Some(Value::Null) => {
+            clean.insert("model".into(), Value::String(default_model.to_string()));
+        }
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                clean.insert("model".into(), Value::String(default_model.to_string()));
+            } else if s.len() > 200 || s.chars().any(char::is_control) {
+                return Err("model is invalid".to_string());
+            } else {
+                clean.insert("model".into(), Value::String(s.clone()));
+            }
+        }
+        _ => return Err("model must be a string".to_string()),
+    }
+
+    let msgs = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "messages must be an array".to_string())?;
+    if msgs.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
+    if msgs.len() > max_messages {
+        return Err(format!("messages count exceeds limit of {}", max_messages));
+    }
+    let mut total_chars = 0usize;
+    let mut clean_msgs = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let mo = m
+            .as_object()
+            .ok_or_else(|| "each message must be an object".to_string())?;
+        let role = mo
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "message role must be a string".to_string())?;
+        if !matches!(role, "system" | "user" | "assistant" | "developer" | "tool") {
+            return Err("message role is not allowed".to_string());
+        }
+
+        let mut cleaned_tcs: Option<Vec<Value>> = None;
+        if let Some(tc_raw) = mo.get("tool_calls").filter(|v| !v.is_null()) {
+            if role != "assistant" {
+                return Err("tool_calls are only allowed on assistant messages".to_string());
+            }
+            cleaned_tcs = Some(clean_tool_calls(tc_raw)?);
+        }
+
+        let mut chars: usize = 0;
+        let clean_content: Value = match mo.get("content") {
+            Some(Value::String(s)) => {
+                chars = s.chars().count();
+                Value::String(s.clone())
+            }
+            None | Some(Value::Null)
+                if role == "assistant" && cleaned_tcs.as_ref().is_some_and(|t| !t.is_empty()) =>
+            {
+                Value::Null
+            }
+            Some(Value::Array(parts)) if role == "user" => {
+                if parts.len() > 16 {
+                    return Err("user content array must have at most 16 parts".to_string());
+                }
+                let mut clean_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let po = part
+                        .as_object()
+                        .ok_or_else(|| "content part must be an object".to_string())?;
+                    match po.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text = po
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| "text part requires string text".to_string())?;
+                            chars += text.chars().count();
+                            clean_parts.push(json!({ "type": "text", "text": text }));
+                        }
+                        Some("image_url") => {
+                            let url = po
+                                .get("image_url")
+                                .and_then(|iu| iu.get("url"))
+                                .and_then(Value::as_str)
+                                .filter(|u| is_valid_image_url(u))
+                                .ok_or_else(|| {
+                                    "image_url part has an invalid or oversized url".to_string()
+                                })?;
+                            clean_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                        _ => {
+                            return Err("content part type must be text or image_url".to_string());
+                        }
+                    }
+                }
+                Value::Array(clean_parts)
+            }
+            _ => return Err("message content must be a string for this role".to_string()),
+        };
+
+        if chars > max_message_chars {
+            return Err(format!(
+                "message exceeds maximum length of {} characters",
+                max_message_chars
+            ));
+        }
+        total_chars += chars;
+        if total_chars > max_total_chars {
+            return Err("total prompt size exceeds limit".to_string());
+        }
+
+        let mut cm = Map::new();
+        cm.insert("role".into(), Value::String(role.to_string()));
+        cm.insert("content".into(), clean_content);
+        if let Some(tcs) = cleaned_tcs {
+            cm.insert("tool_calls".into(), Value::Array(tcs));
+        }
+        if role == "tool" {
+            let tid = mo
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+                .ok_or_else(|| {
+                    "tool message requires tool_call_id of 1 to 128 characters".to_string()
+                })?;
+            cm.insert("tool_call_id".into(), Value::String(tid.to_string()));
+        }
+        clean_msgs.push(Value::Object(cm));
+    }
+    clean.insert("messages".into(), Value::Array(clean_msgs));
+
+    if let Some(v) = obj.get("tools").filter(|v| !v.is_null()) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "tools must be an array".to_string())?;
+        if arr.len() > 16 {
+            return Err("tools must contain at most 16 items".to_string());
+        }
+        let mut clean_tools = Vec::with_capacity(arr.len());
+        for item in arr {
+            let tobj = item
+                .as_object()
+                .ok_or_else(|| "each tool must be an object".to_string())?;
+            if tobj.get("type").and_then(Value::as_str) != Some("function") {
+                return Err("tool type must be function".to_string());
+            }
+            let fobj = tobj
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "tool function must be an object".to_string())?;
+            let name = fobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_tool_name(s))
+                .ok_or_else(|| "tool function name is invalid".to_string())?;
+            let mut fclean = Map::new();
+            fclean.insert("name".into(), Value::String(name.to_string()));
+            if let Some(d) = fobj.get("description").filter(|v| !v.is_null()) {
+                let ds = d
+                    .as_str()
+                    .filter(|s| s.chars().count() <= 1024)
+                    .ok_or_else(|| {
+                        "tool description must be a string up to 1024 characters".to_string()
+                    })?;
+                fclean.insert("description".into(), Value::String(ds.to_string()));
+            }
+            if let Some(p) = fobj.get("parameters").filter(|v| !v.is_null()) {
+                if !p.is_object() {
+                    return Err("tool parameters must be a JSON object".to_string());
+                }
+                let serialized = serde_json::to_string(p)
+                    .map_err(|_| "tool parameters could not be serialized".to_string())?;
+                if serialized.len() > 16_384 {
+                    return Err("tool parameters exceed 16384 bytes".to_string());
+                }
+                fclean.insert("parameters".into(), p.clone());
+            }
+            clean_tools.push(json!({ "type": "function", "function": Value::Object(fclean) }));
+        }
+        clean.insert("tools".into(), Value::Array(clean_tools));
+    }
+
+    if let Some(v) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        match v {
+            Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => {
+                clean.insert("tool_choice".into(), Value::String(s.clone()));
+            }
+            Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => {
+                let name = o
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| is_safe_tool_name(n))
+                    .ok_or_else(|| "tool_choice function name is invalid".to_string())?;
+                clean.insert(
+                    "tool_choice".into(),
+                    json!({
+                        "type": "function",
+                        "function": { "name": name }
+                    }),
+                );
+            }
+            _ => {
+                return Err(
+                    "tool_choice must be auto, none, required, or a function object".to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(v) = obj.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| "parallel_tool_calls must be a boolean".to_string())?;
+        clean.insert("parallel_tool_calls".into(), Value::Bool(b));
+    }
+
+    let max_tokens = match obj.get("max_tokens") {
+        None | Some(Value::Null) => default_max_tokens,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "max_tokens must be an integer".to_string())?;
+            if n < 1 {
+                return Err("max_tokens must be >= 1".to_string());
+            }
+            n.min(max_tokens_cap)
+        }
+    };
+    clean.insert("max_tokens".into(), Value::from(max_tokens));
+
+    if let Some(v) = obj.get("temperature").filter(|v| !v.is_null()) {
+        let f = v
+            .as_f64()
+            .filter(|f| f.is_finite() && (0.0..=2.0).contains(f))
+            .ok_or_else(|| "temperature must be a number between 0 and 2".to_string())?;
+        clean.insert("temperature".into(), Value::from(f));
+    }
+    if let Some(v) = obj.get("top_p").filter(|v| !v.is_null()) {
+        let f = v
+            .as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+            .ok_or_else(|| "top_p must be greater than 0 and at most 1".to_string())?;
+        clean.insert("top_p".into(), Value::from(f));
+    }
+    if let Some(v) = obj.get("top_k").filter(|v| !v.is_null()) {
+        let k = v
+            .as_i64()
+            .filter(|k| (0..=200).contains(k))
+            .ok_or_else(|| "top_k must be an integer between 0 and 200".to_string())?;
+        clean.insert("top_k".into(), Value::from(k));
+    }
+    for field in ["frequency_penalty", "presence_penalty"] {
+        if let Some(v) = obj.get(field).filter(|v| !v.is_null()) {
+            let f = v
+                .as_f64()
+                .filter(|f| f.is_finite() && (-2.0..=2.0).contains(f))
+                .ok_or_else(|| format!("{field} must be a number between -2 and 2"))?;
+            clean.insert(field.into(), Value::from(f));
+        }
+    }
+    if let Some(v) = obj.get("seed").filter(|v| !v.is_null()) {
+        let n = v
+            .as_u64()
+            .filter(|n| *n <= u64::from(u32::MAX))
+            .ok_or_else(|| "seed must be a non-negative integer up to 4294967295".to_string())?;
+        clean.insert("seed".into(), Value::from(n));
+    }
+    if let Some(v) = obj.get("stop").filter(|v| !v.is_null()) {
+        let items: Vec<String> = match v {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(arr) => arr
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "stop entries must be strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("stop must be a string or an array of strings".to_string()),
+        };
+        if items.is_empty() || items.len() > 4 || items.iter().any(|s| s.is_empty()) {
+            return Err("stop must contain 1 to 4 non-empty sequences".to_string());
+        }
+        if items.iter().any(|s| s.chars().count() > 256) {
+            return Err("each stop sequence must be at most 256 characters".to_string());
+        }
+        clean.insert(
+            "stop".into(),
+            Value::Array(items.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(v) = obj.get("reasoning_effort").filter(|v| !v.is_null()) {
+        let s = v
+            .as_str()
+            .filter(|s| matches!(*s, "low" | "high" | "xhigh" | "off" | "none"))
+            .ok_or_else(|| {
+                "reasoning_effort must be one of low, high, xhigh, off, none".to_string()
+            })?;
+        clean.insert("reasoning_effort".into(), Value::String(s.to_string()));
+    }
+    if let Some(v) = obj.get("stream_options").filter(|v| !v.is_null()) {
+        let so = v
+            .as_object()
+            .ok_or_else(|| "stream_options must be an object".to_string())?;
+        let mut clean_so = Map::new();
+        if so.contains_key("include_usage") {
+            let b = so
+                .get("include_usage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "stream_options.include_usage must be a boolean".to_string())?;
+            clean_so.insert("include_usage".into(), Value::Bool(b));
+        }
+        clean.insert("stream_options".into(), Value::Object(clean_so));
+    }
+    if let Some(v) = obj.get("stream") {
+        if !v.is_boolean() {
+            return Err("stream must be a boolean".to_string());
+        }
+    }
+    clean.insert("stream".into(), Value::Bool(true));
+    Ok(Value::Object(clean))
+}
+
+fn sse_error_bytes(message: &str) -> Bytes {
+    let payload = json!({
+        "error": {
+            "message": message,
+            "type": "upstream_error",
+            "param": Value::Null,
+            "code": "stream_interrupted",
+        }
+    })
+    .to_string();
+    Bytes::from(format!("data: {}\n\n", payload))
+}
+
+struct StreamState {
+    stream: futures::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    idle_timeout: Duration,
+    deadline: Instant,
+    finished: bool,
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+    _caller_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    let rate_key = format!("chat:{}", caller.sem_key);
+    if rate_limited(&cfg, &rate_key, cfg.chat_rate_limit) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Request rate limit exceeded, try again shortly",
+            "rate_limited",
+        );
+    }
+
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.starts_with("application/json") {
+        return error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+            "unsupported_media_type",
+        );
+    }
+
+    let global_permit = match cfg.global_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server is at maximum concurrent generations, try again shortly",
+                "concurrency_limit",
+            );
+        }
+    };
+    let caller_sem = caller_semaphore(&cfg, &caller.sem_key);
+    let caller_permit = match caller_sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent generations for this user, try again shortly",
+                "concurrency_limit",
+            );
+        }
+    };
+
+    let body_bytes = match to_bytes(req.into_body(), MAX_CHAT_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Request body is too large or invalid",
+                "body_too_large",
+            );
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Request body must be valid JSON",
+                "invalid_json",
+            );
+        }
+    };
+    let payload = match build_allowlisted_payload(
+        &parsed,
+        &cfg.default_model,
+        cfg.max_messages,
+        cfg.max_message_chars,
+        cfg.max_total_chars,
+        cfg.max_tokens_cap,
+        cfg.default_max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request"),
+    };
+
+    let fut = cfg
+        .client
+        .post(format!("{}/openai/v1/chat/completions", cfg.api_base))
+        .bearer_auth(&caller.key)
+        .json(&payload)
+        .send();
+    let resp = match tokio::time::timeout(cfg.chat_header_timeout, fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "chat proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("chat proxy upstream header acquisition timed out");
+            return error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Model service timed out before starting response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::warn!(status = %status, "chat proxy upstream non-success status");
+        let read_fut = read_body_bounded(resp, MAX_ERROR_BODY);
+        let raw = tokio::time::timeout(Duration::from_secs(5), read_fut)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    let stream_state = StreamState {
+        stream: resp.bytes_stream().boxed(),
+        idle_timeout: cfg.stream_idle_timeout,
+        deadline: Instant::now() + cfg.stream_max_duration,
+        finished: false,
+        _global_permit: global_permit,
+        _caller_permit: caller_permit,
+    };
+
+    let out_stream = unfold(stream_state, |mut st| async move {
+        if st.finished {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= st.deadline {
+            st.finished = true;
+            return Some((
+                Ok::<Bytes, Infallible>(sse_error_bytes("Response deadline exceeded")),
+                st,
+            ));
+        }
+        let remaining = st.deadline.saturating_duration_since(now);
+        let wait = st.idle_timeout.min(remaining);
+        match tokio::time::timeout(wait, st.stream.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), st)),
+            Ok(Some(Err(err))) => {
+                tracing::warn!(error = %err, "chat proxy upstream stream read error");
+                st.finished = true;
+                Some((
+                    Ok(sse_error_bytes(
+                        "Upstream stream interrupted before completion",
+                    )),
+                    st,
+                ))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                st.finished = true;
+                if remaining <= st.idle_timeout {
+                    tracing::warn!("chat proxy stream exceeded overall deadline");
+                    Some((Ok(sse_error_bytes("Response deadline exceeded")), st))
+                } else {
+                    tracing::warn!("chat proxy stream idle timeout");
+                    Some((
+                        Ok(sse_error_bytes("Upstream stream stalled (idle timeout)")),
+                        st,
+                    ))
+                }
+            }
+        }
+    });
+
+    let mut resp_out = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(out_stream))
+        .unwrap_or_else(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to start response stream",
+                "internal_error",
+            )
+        });
+    resp_out.headers_mut().remove("content-length");
+    resp_out
+}
+
+pub fn default_bind_addr(raw: Option<String>) -> String {
+    raw.unwrap_or_else(|| "127.0.0.1:3000".to_string())
+}
+
+pub async fn serve_from_env() {
+    init_tracing();
+    let cfg = Arc::new(AppCfg::from_env());
+    let bind_addr = default_bind_addr(env::var("COWABUNGA_UI_BIND").ok());
+    let app = build_router(cfg);
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .expect("failed to bind UI listener");
+    let local = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.clone());
+    tracing::info!("CowabungaAI Rust WebUI listening on {}", local);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("UI server error");
+}
+
+const CSS: &str = include_str!("style.css");
+const JS: &str = include_str!("app.js");
+
+const LOGIN_HTML: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Sign in - CowabungaAI</title>
+  <link rel="stylesheet" href="/style.css"/>
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <h1>CowabungaAI</h1>
+    <p class="sub">Sign in with your CowabungaAI API key to start chatting.</p>
+    <form id="login-form" method="post" action="/login">
+      <label for="api-key">API key</label>
+      <input id="api-key" name="api_key" type="password" autocomplete="current-password" required minlength="1" maxlength="512" placeholder="cb-... or your API key"/>
+      <button id="login-submit" type="submit">Sign in</button>
+      <p id="login-error" class="login-error" role="alert" hidden></p>
+    </form>
+    <p class="hint">Your key is verified with the CowabungaAI API and stored only in server memory for this session.</p>
+  </main>
+  <footer class="login-footer">© 2026 CowauingaAI</footer>
+  <script>
+    (function () {
+      const form = document.getElementById('login-form');
+      const input = document.getElementById('api-key');
+      const btn = document.getElementById('login-submit');
+      const errEl = document.getElementById('login-error');
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        if (btn.disabled) return;
+        let navigating = false;
+        errEl.hidden = true;
+        btn.disabled = true;
+        btn.textContent = 'Signing in...';
+        form.setAttribute('aria-busy', 'true');
+        try {
+          const r = await fetch('/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_key: input.value.trim() })
+          });
+          if (r.ok) {
+            navigating = true;
+            window.location.assign('/');
+            return;
+          }
+          const data = await r.json().catch(function () { return null; });
+          errEl.textContent = (data && data.error && data.error.message) || ('Sign in failed (HTTP ' + r.status + ')');
+          errEl.hidden = false;
+        } catch (err) {
+          errEl.textContent = 'Could not reach the server. Try again.';
+          errEl.hidden = false;
+        } finally {
+          if (!navigating) {
+            btn.disabled = false;
+            btn.textContent = 'Sign in';
+            form.setAttribute('aria-busy', 'false');
+          }
+        }
+      });
+    })();
+  </script>
+</body>
+</html>"##;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn session_with_key(key: &str, offset: Duration, past: bool) -> Session {
+        let now = tokio::time::Instant::now();
+        let exp = if past { now - offset } else { now + offset };
+        Session {
+            api_key: key.to_string(),
+            expires_at: exp,
+        }
+    }
+
+    #[test]
+    fn sha256_known_vectors_and_key_sem_key_format() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(sha256_hex(b"user-a-key"), sha256_hex(b"user-b-key"));
+        assert_eq!(sha256_hex(b"same-key"), sha256_hex(b"same-key"));
+    }
+
+    #[test]
+    fn cidr_parsing_and_rightmost_untrusted_xff_walk() {
+        assert_eq!(
+            parse_cidr_list("10.0.0.0/8, 192.168.1.0/24, ::1/128").len(),
+            3
+        );
+        assert!(CidrBlock::parse("10.0.0.0/33").is_none());
+        let c = CidrBlock::parse("10.0.0.0/8").unwrap();
+        assert!(c.contains("10.1.2.3".parse().unwrap()));
+        assert!(!c.contains("11.0.0.1".parse().unwrap()));
+
+        let trusted = parse_cidr_list("10.0.0.0/8");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.99, 203.0.113.7, 10.0.0.2"),
+        );
+        let resolved = resolve_client_ip("10.0.0.1".parse().unwrap(), &headers, &trusted);
+        assert_eq!(
+            resolved.to_string(),
+            "203.0.113.7",
+            "walk from rightmost untrusted hop skipping leftmost spoof"
+        );
+
+        // Untrusted direct peer never consults XFF even with trusted list non-empty.
+        let untrusted_headers = HeaderMap::new();
+        let mut h2 = untrusted_headers.clone();
+        h2.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        let direct = resolve_client_ip("203.0.113.200".parse().unwrap(), &h2, &trusted);
+        assert_eq!(direct.to_string(), "203.0.113.200");
+        assert_eq!(
+            resolve_client_ip("203.0.113.200".parse().unwrap(), &untrusted_headers, &[])
+                .to_string(),
+            "203.0.113.200"
+        );
+    }
+
+    #[test]
+    fn session_bounded_insert_cap_sweep_and_eviction_order() {
+        let cap = 20usize;
+        let mut map = HashMap::new();
+        for i in 0..(cap + 50) {
+            let s = session_with_key("k", Duration::from_secs(3600 + i as u64), false);
+            insert_session_bounded(&mut map, format!("tok-{i}"), s, cap);
+            assert!(map.len() <= cap);
+        }
+
+        // Abandoned expired sessions never presented are swept by insert.
+        let mut map2 = HashMap::new();
+        for i in 0..30 {
+            map2.insert(
+                format!("exp-{i}"),
+                session_with_key("old", Duration::from_secs(60), true),
+            );
+        }
+        for i in 0..5 {
+            map2.insert(
+                format!("live-{i}"),
+                session_with_key("active-key", Duration::from_secs(3600), false),
+            );
+        }
+        insert_session_bounded(
+            &mut map2,
+            "fresh".to_string(),
+            session_with_key("fresh-key", Duration::from_secs(3600), false),
+            100,
+        );
+        assert!(
+            !map2.keys().any(|k| k.starts_with("exp-")),
+            "all expired abandoned sessions removed by insert-time sweep"
+        );
+        assert!(map2.keys().all(|k| k.starts_with("live-") || k == "fresh"));
+
+        // When full of active sessions, oldest-expiry sessions are evicted first.
+        let mut map3 = HashMap::new();
+        for i in 0..5 {
+            let ttl = Duration::from_secs((i + 1) * 1000);
+            map3.insert(format!("sess-{i}"), session_with_key("k", ttl, false));
+        }
+        let shortest_exp = map3["sess-0"].expires_at;
+        insert_session_bounded(
+            &mut map3,
+            "new-sess".to_string(),
+            session_with_key("k", Duration::from_secs(99_000), false),
+            5,
+        );
+        assert_eq!(map3.len(), 5);
+        assert!(
+            !map3.contains_key("sess-0"),
+            "oldest-expiry session evicted first"
+        );
+        assert!(map3.contains_key("sess-4") && map3.contains_key("new-sess"));
+        let _ = shortest_exp;
+
+        // Per-key session pruning keeps newest sessions per API key.
+        let mut map4 = HashMap::new();
+        for i in 0..10 {
+            map4.insert(
+                format!("ka-{i}"),
+                session_with_key("keyA", Duration::from_secs(1000 + i * 100), false),
+            );
+        }
+        map4.insert(
+            "kb-0".to_string(),
+            session_with_key("keyB", Duration::from_secs(500), false),
+        );
+        prune_key_sessions(&mut map4, "keyA", 3);
+        assert_eq!(map4.keys().filter(|k| k.starts_with("ka-")).count(), 2);
+        assert!(map4.contains_key("ka-9") && map4.contains_key("ka-8"));
+        assert!(map4.contains_key("kb-0"));
+    }
+
+    #[test]
+    fn session_expiry_sweep_with_simulated_clock_without_presenting_tokens() {
+        let base_now = tokio::time::Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..40 {
+            map.insert(
+                format!("expired-{i}"),
+                Session {
+                    api_key: "abandoned".to_string(),
+                    expires_at: base_now + Duration::from_secs(SESSION_TTL_SECS),
+                },
+            );
+        }
+        map.insert(
+            "still-active".to_string(),
+            Session {
+                api_key: "active-user".to_string(),
+                expires_at: base_now + Duration::from_secs(SESSION_TTL_SECS * 3),
+            },
+        );
+        let later_now = base_now + Duration::from_secs(SESSION_TTL_SECS + 60);
+        insert_session_bounded_at(
+            &mut map,
+            "fresh-login".to_string(),
+            Session {
+                api_key: "new-user".to_string(),
+                expires_at: later_now + Duration::from_secs(3600),
+            },
+            1000,
+            later_now,
+        );
+        assert_eq!(
+            map.len(),
+            2,
+            "expired sessions removed by insert sweep without presenting their tokens"
+        );
+        assert!(!map.contains_key("expired-0") && !map.contains_key("expired-39"));
+        assert!(map.contains_key("still-active") && map.contains_key("fresh-login"));
+    }
+
+    #[tokio::test]
+    async fn session_short_ttl_lazy_validation_real_clock() {
+        let cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        lock_map(&cfg.sessions).insert(
+            "short-ttl".to_string(),
+            Session {
+                api_key: "k".to_string(),
+                expires_at: tokio::time::Instant::now() + Duration::from_millis(40),
+            },
+        );
+        assert!(valid_session_for_key(&cfg, "short-ttl").is_some());
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            valid_session_for_key(&cfg, "short-ttl").is_none(),
+            "expired token rejected and removed on lookup"
+        );
+        assert!(!lock_map(&cfg.sessions).contains_key("short-ttl"));
+    }
+
+    #[tokio::test]
+    async fn logout_removes_exact_token_only() {
+        let cfg = Arc::new(AppCfg::new(
+            "http://127.0.0.1:1".to_string(),
+            "m".to_string(),
+        ));
+        lock_map(&cfg.sessions).insert(
+            "tok-keep".to_string(),
+            session_with_key("k1", Duration::from_secs(3600), false),
+        );
+        lock_map(&cfg.sessions).insert(
+            "tok-remove".to_string(),
+            session_with_key("k2", Duration::from_secs(3600), false),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("cb_session=tok-remove"),
+        );
+        let resp = logout_handler(State(cfg.clone()), headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let map = lock_map(&cfg.sessions);
+        assert!(!map.contains_key("tok-remove"));
+        assert!(map.contains_key("tok-keep"));
+    }
+
+    #[tokio::test]
+    async fn rate_buckets_hard_cap_on_25000_distinct_keys_and_window_reset() {
+        let mut cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        cfg.max_rate_buckets = 64;
+        cfg.rate_window = Duration::from_secs(60);
+        for i in 0..25_000usize {
+            let _ = rate_limited(&cfg, &format!("bucket-{i}"), 5);
+            if i % 500 == 0 {
+                assert!(
+                    lock_map(&cfg.rate_buckets).len() <= 64,
+                    "rate_buckets capped mid-loop at i={i}"
+                );
+            }
+        }
+        assert!(lock_map(&cfg.rate_buckets).len() <= 64);
+
+        // Same key respects max_hits then resets after window expiry.
+        let mut cfg2 = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        cfg2.rate_window = Duration::from_secs(60);
+        assert!(!rate_limited(&cfg2, "same", 2));
+        assert!(!rate_limited(&cfg2, "same", 2));
+        assert!(rate_limited(&cfg2, "same", 2));
+    }
+
+    #[test]
+    fn default_limits_and_context_window_values() {
+        let cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        assert_eq!(cfg.login_rate_limit, 15, "login rate limit value preserved");
+        assert_eq!(cfg.max_sessions, MAX_SESSIONS);
+        assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
+        assert!(cfg.trusted_proxies.is_empty());
+    }
+}

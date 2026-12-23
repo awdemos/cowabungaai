@@ -73,4 +73,4 @@ The CowabungaAI SDK offers a standardized collection of Protobuf and Python util
 
 ### User Interface
 
-CowabungaAI offers user-friendly interfaces tailored for common use-cases, including chat, summarization, and transcription, providing accessible options for users to initiate these tasks. Please see the [CowabungaAI UI](https://github.com/defenseunicorns/leapfrogai/tree/main/src/leapfrogai_ui) GitHub repository for additional information.
+CowabungaAI provides a Rust WebUI for general chat against the CowabungaAI API, with browser-local conversation history and server-side auth (no Keycloak login in the WebUI). Please see the [Rust WebUI source](https://github.com/awdemos/cowabungaai/tree/main/rust/crates/ui) and the [UI Zarf and Helm package](https://github.com/awdemos/cowabungaai/tree/main/packages/ui) in the CowabungaAI repository for additional information.

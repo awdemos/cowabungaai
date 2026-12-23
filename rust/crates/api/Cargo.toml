@@ -9,6 +9,7 @@ rust-version.workspace = true
 cowabunga-sdk = { path = "../sdk" }
 cowabunga-db = { path = "../db" }
 cowabunga-models = { path = "../models" }
+libsql = { workspace = true }
 
 axum = { workspace = true }
 tokio = { workspace = true }
@@ -26,9 +27,11 @@ chrono = { workspace = true }
 tokio-stream = { workspace = true }
 futures = { workspace = true }
 sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 hex = "0.4"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 http-body-util = "0.1"
 cowabunga-repeater = { path = "../repeater" }

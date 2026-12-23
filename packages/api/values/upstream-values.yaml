@@ -3,7 +3,8 @@ api:
     repository: "ghcr.io/defenseunicorns/cowabungaai/cowabunga-api"
     tag: "###ZARF_CONST_IMAGE_VERSION###"
 
-  expose: "###ZARF_VAR_EXPOSE_API###"
+  modelBaseUrl: "###ZARF_VAR_MODEL_BASE_URL###"
+  grpcModels: "###ZARF_VAR_GRPC_MODELS###"
 
   env:
     - name: COWABUNGA_LOG_LEVEL
@@ -16,16 +17,20 @@ api:
       value: "###ZARF_VAR_DEFAULT_EMBEDDINGS_MODEL###"
     - name: DEV
       value: "###ZARF_VAR_DEV###"
-    - name: PORT
-      value: "8080"
+    - name: COWABUNGA_DEV_MODE
+      value: "0"
+    - name: FILE_STORAGE_PATH
+      value: "/tmp/cowabunga_files"
     - name: TURSO_URL
-      value: "http://turso.cowabungaai.svc.cluster.local:8080"
+      value: "/data/cowabunga.db"
     - name: TURSO_AUTH_TOKEN
       valueFrom:
         secretKeyRef:
           name: turso-auth
           key: token
           optional: true
+    - name: COWABUNGA_MODEL
+      value: "###ZARF_VAR_MODEL###"
 
   migration:
     image:
