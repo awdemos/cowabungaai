@@ -567,6 +567,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.8.9",
+ "base64 0.22.1",
  "chrono",
  "cowabunga-db",
  "cowabunga-models",
@@ -588,6 +589,7 @@ dependencies = [
  "tower-http 0.6.11",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

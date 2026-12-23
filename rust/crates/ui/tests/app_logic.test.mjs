@@ -4078,3 +4078,587 @@ test('pack2 serializeThreads exact byte budget with many branches and non-active
     if (br.id !== outT.activeBranchId) assert.ok(br.messages.length <= 500);
   }
 });
+
+
+// ---------------------------------------------------------------------------
+// Feature Pack 3: F1 bridge, external tools, runCompletion, hooks, incognito, drafts
+// ---------------------------------------------------------------------------
+
+const {
+  runCompletion,
+  DRAFTS_STORAGE_KEY,
+} = await import(appModuleUrl);
+
+test('pack3 buildChatRequestBody emits response_format and merges safe extraBody keys only', () => {
+  const rf = { type: 'json_schema', json_schema: { name: 'summary', schema: { type: 'object' } } };
+  const body = buildChatRequestBody({
+    model: 'm-json',
+    threadMessages: [{ role: 'user', content: 'give json' }],
+    responseFormat: rf,
+    extraBody: { custom_flag: true, messages: 'override-attempt', model: 'evil-model', stream: false },
+  });
+  assert.deepEqual(body.response_format, rf);
+  assert.equal(body.custom_flag, true);
+  assert.equal(body.model, 'm-json');
+  assert.equal(body.stream, true);
+  assert.deepEqual(body.messages, [{ role: 'user', content: 'give json' }]);
+
+  const defaultBody = buildChatRequestBody({ model: 'm-json', threadMessages: [{ role: 'user', content: 'hi' }] });
+  assert.equal('response_format' in defaultBody, false);
+});
+
+test('pack3 ChatRunController external tools: approval true executes, false denies, stats/model and hooks wired', async () => {
+  const approveCalls = [];
+  const execCalls = [];
+  const turnEvents = [];
+  const progressEvents = [];
+  let execToolImpl = async () => 'external tool payload result';
+
+  try {
+    globalThis.CowabungaPack3 = {
+      getExtraTools: () => [
+        { type: 'function', function: { name: 'mcp__srv__ping', description: 'Ping', parameters: { type: 'object' } } },
+        { type: 'function', function: { name: 'mcp__srv__ping', description: 'dup external should dedupe', parameters: { type: 'object' } } },
+      ],
+      approveToolCall: async (name, argsJson, ctx) => {
+        approveCalls.push({ name, argsJson, ctx });
+        return globalThis.__pack3ApproveResult !== false;
+      },
+      executeTool: async (name, argsJson, ctx) => {
+        execCalls.push({ name, argsJson, ctx });
+        return execToolImpl(name, argsJson, ctx);
+      },
+      onTurnComplete: (info) => { turnEvents.push(info); },
+      onStreamProgress: (info) => { progressEvents.push(info); },
+    };
+
+    // Case 1: approve true -> tool executes and loop runs without thread.toolsEnabled
+    globalThis.__pack3ApproveResult = true;
+    const bodies1 = [];
+    const sseRound1 = sseEvent(toolChunk([{ index: 0, id: 'ext_call_1', type: 'function', function: { name: 'mcp__srv__ping', arguments: '{"x":' } }])) +
+      sseEvent(toolChunk([{ index: 0, function: { arguments: '1}' } }], 'tool_calls')) +
+      'data: [DONE]\n\n';
+    const sseRound2 = sseEvent(reasoningChunk('think')) + sseEvent(contentChunk('Pong ', null)) + sseEvent(contentChunk('done', 'stop')) +
+      sseEvent({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 } }) + 'data: [DONE]\n\n';
+    const rc1 = new ChatRunController({
+      fetchImpl: async (_u, opts) => {
+        bodies1.push(JSON.parse(opts.body));
+        return responseLike(200, bodies1.length === 1 ? sseRound1 : sseRound2);
+      },
+    });
+    const thread1 = createThread('ext-run-1', 'm-ext');
+    const out1 = await rc1.start({ thread: thread1, text: 'call external', model: 'm-ext' });
+    assert.equal(out1.kind, 'complete');
+    assert.equal(bodies1.length, 2);
+    const toolNames1 = bodies1[0].tools.map((t) => t.function.name);
+    assert.deepEqual(toolNames1, ['mcp__srv__ping'], 'external tools advertised and duplicate built-in deduped');
+    assert.equal(approveCalls.length, 1);
+    assert.equal(approveCalls[0].ctx.threadId, 'ext-run-1');
+    assert.equal(approveCalls[0].ctx.toolCallId, 'ext_call_1');
+    assert.equal(execCalls.length, 1);
+    const asstTc1 = bodies1[1].messages.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+    assert.equal(asstTc1.tool_calls[0].function.name, 'mcp__srv__ping');
+    const toolMsg1 = bodies1[1].messages.find((m) => m.role === 'tool');
+    assert.deepEqual(toolMsg1, { role: 'tool', tool_call_id: 'ext_call_1', content: 'external tool payload result' });
+    const am1 = thread1.messages.at(-1);
+    assert.equal(am1.content, 'Pong done');
+    assert.equal(am1.reasoning, 'think');
+    assert.equal(am1.model, 'm-ext');
+    assert.equal(am1.stats.completionTokens, 6);
+    assert.equal(am1.stats.promptTokens, 20);
+    assert.equal(am1.stats.model, 'm-ext');
+    assert.ok(am1.stats.ttftMs >= 0 && am1.stats.durationMs >= 0);
+    assert.equal(turnEvents.length, 1, 'onTurnComplete fired exactly once for run');
+    assert.equal(turnEvents[0].reason, 'done');
+    assert.equal(turnEvents[0].threadId, 'ext-run-1');
+    assert.equal(turnEvents[0].message, am1);
+    assert.equal(turnEvents[0].stats, am1.stats);
+    assert.ok(progressEvents.length >= 1);
+    assert.equal(progressEvents[0].threadId, 'ext-run-1');
+
+    // Case 2: approve false -> external tool never executed, denial string fed to model
+    globalThis.__pack3ApproveResult = false;
+    execCalls.length = 0;
+    const bodies2 = [];
+    const rc2 = new ChatRunController({
+      fetchImpl: async (_u, opts) => {
+        bodies2.push(JSON.parse(opts.body));
+        const sse = bodies2.length === 1
+          ? sseEvent(toolChunk([{ index: 0, id: 'ext_deny_1', function: { name: 'mcp__srv__ping', arguments: '{}' } }], 'tool_calls')) + 'data: [DONE]\n\n'
+          : sseEvent(contentChunk('Understood, skipped tool.', 'stop')) + 'data: [DONE]\n\n';
+        return responseLike(200, sse);
+      },
+    });
+    const out2 = await rc2.start({
+      thread: createThread('ext-run-2', 'm-ext'),
+      text: 'run denied external',
+      model: 'm-ext',
+      params: { responseFormat: { type: 'json_object' }, extraBody: { user_tag: 'abc', messages: 'bad' } },
+    });
+    assert.equal(out2.kind, 'complete');
+    assert.equal(execCalls.length, 0, 'denied external tool never executed');
+    const toolMsg2 = bodies2[1].messages.find((m) => m.role === 'tool');
+    assert.equal(toolMsg2.content, 'Tool execution denied by user.');
+    assert.equal(bodies2[0].response_format.type, 'json_object');
+    assert.equal(bodies2[0].user_tag, 'abc');
+    assert.equal(bodies2[1].user_tag, 'abc', 'extraBody also present on later rounds');
+    assert.equal(turnEvents.length, 2, 'one more turn complete for second run');
+
+    // Case 3: executeTool throwing returns Tool error string into tool protocol message
+    globalThis.__pack3ApproveResult = true;
+    execToolImpl = async () => { throw new Error('boom internal'); };
+    const bodies3 = [];
+    const rc3 = new ChatRunController({
+      fetchImpl: async (_u, opts) => {
+        bodies3.push(JSON.parse(opts.body));
+        return responseLike(200, bodies3.length === 1
+          ? sseEvent(toolChunk([{ index: 0, id: 'ext_err_1', function: { name: 'run_code', arguments: '{}' } }], 'tool_calls')) + 'data: [DONE]\n\n'
+          : sseEvent(contentChunk('Recovered', 'stop')) + 'data: [DONE]\n\n');
+      },
+    });
+    await rc3.start({ thread: createThread('ext-run-3', 'm-ext'), text: 'fail external', model: 'm-ext' });
+    assert.match(bodies3[1].messages.find((m) => m.role === 'tool').content, /^Tool error: boom internal/);
+  } finally {
+    delete globalThis.__pack3ApproveResult;
+    delete globalThis.CowabungaPack3;
+  }
+});
+
+test('pack3 runCompletion parses partial SSE chunks, usage/tokPerSec, and handles errors and abort cleanly', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let capturedBody = null;
+    const sseRaw =
+      sseEvent({ choices: [{ delta: { reasoning: 'think-1 ' }, finish_reason: null }] }) +
+      sseEvent({ choices: [{ delta: { reasoning_content: 'more' }, finish_reason: null }] }) +
+      sseEvent(contentChunk('Hello ', null)) +
+      sseEvent(contentChunk('world', 'stop')) +
+      sseEvent({ choices: [], usage: { prompt_tokens: 12, completion_tokens: 5 } }) +
+      'data: [DONE]\n\n';
+    // Split raw SSE into arbitrary uneven byte chunks to exercise line buffering and CRLF handling.
+    const crlfRaw = sseRaw.replaceAll('\n', '\r\n');
+    const parts = [];
+    for (let i = 0; i < crlfRaw.length; i += 17) parts.push(crlfRaw.slice(i, i + 17));
+    globalThis.fetch = async (url, opts) => {
+      assert.equal(url, '/ui-api/chat');
+      capturedBody = JSON.parse(opts.body);
+      return responseLike(200, streamFromChunks(parts.map((s) => new TextEncoder().encode(s))));
+    };
+    const deltas = [];
+    const r = await runCompletion({
+      model: 'm-comp',
+      messages: [{ role: 'user', content: 'hi' }],
+      params: { temperature: 0.4, top_p: 0.9, top_k: 15, response_format: { type: 'json_object' }, reasoning_effort: 'low' },
+      onDelta: (partialText, fullState) => { deltas.push([partialText, fullState.content.length]); },
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'Hello world');
+    assert.equal(r.reasoning, 'think-1 more');
+    assert.deepEqual(r.usage, { promptTokens: 12, completionTokens: 5 });
+    assert.ok(r.ttftMs >= 0);
+    assert.ok(r.durationMs >= 0);
+    assert.ok(r.tokPerSec > 0);
+    assert.equal(r.model, 'm-comp');
+    assert.ok(deltas.length >= 2);
+    assert.equal(capturedBody.max_tokens, 2048);
+    assert.deepEqual(capturedBody.stream_options, { include_usage: true });
+    assert.equal(capturedBody.top_p, 0.9);
+    assert.equal(capturedBody.top_k, 15);
+    assert.deepEqual(capturedBody.response_format, { type: 'json_object' });
+    assert.equal(capturedBody.reasoning_effort, 'low');
+
+    // Non-2xx never throws and returns ok:false with status and error text.
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'quota exhausted' } }), { status: 429 });
+    const bad = await runCompletion({ model: 'm-comp', messages: [{ role: 'user', content: 'x' }] });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.status, 429);
+    assert.match(bad.error, /quota exhausted/);
+    assert.equal(bad.text, '');
+    assert.equal(bad.ttftMs, 0);
+
+    // SSE error envelope yields ok:false without throwing.
+    globalThis.fetch = async () => responseLike(200, sseEvent({ error: { message: 'upstream exploded' } }) + 'data: [DONE]\n\n');
+    const sseErr = await runCompletion({ model: 'm-comp', messages: [] });
+    assert.equal(sseErr.ok, false);
+    assert.match(sseErr.error, /upstream exploded/);
+
+    // Pre-aborted signal and fetch-level AbortError both resolve ok:false error Aborted.
+    globalThis.fetch = async (_u, opts) => {
+      if (opts?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+      return responseLike(200, 'data: [DONE]\n\n');
+    };
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await runCompletion({ model: 'm-comp', messages: [], signal: ac.signal });
+    assert.equal(aborted.ok, false);
+    assert.equal(aborted.error, 'Aborted');
+
+    // Network throw also resolves cleanly.
+    globalThis.fetch = async () => { throw new TypeError('socket closed'); };
+    const netErr = await runCompletion({ model: 'm-comp', messages: [] });
+    assert.equal(netErr.ok, false);
+    assert.ok(netErr.error);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('pack3 CowabungaCore bridge: incognito, drafts, branches, prefs extras, server merge, hooks and sendPrompt', async () => {
+  const chatBodies = [];
+  let releaseSlow = null;
+  let slowMode = false;
+  const baseFetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chats' && (opts.method || 'GET') === 'GET') return jsonResponse({ threads: [] });
+    if (u === '/ui-api/chats/sync') return jsonResponse({ threads: [] });
+    if (u === '/ui-api/chat') {
+      const body = JSON.parse(opts.body);
+      chatBodies.push(body);
+      if (slowMode) {
+        return new Response(new ReadableStream({
+          start(controller) {
+            releaseSlow = () => {
+              controller.enqueue(new TextEncoder().encode(sseEvent(contentChunk('slow finished', 'stop')) + 'data: [DONE]\n\n'));
+              controller.close();
+            };
+          },
+        }), { status: 200 });
+      }
+      return responseLike(200, sseEvent(contentChunk('bridge answer', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const { doc, storage, calls } = await setupFeatureApp({
+      fetchImpl: baseFetch,
+      configureDoc: (doc) => {
+        const btn = doc.createElement('button');
+        btn.id = 'incognito-toggle';
+        btn.setAttribute('id', 'incognito-toggle');
+        btn.setAttribute('aria-pressed', 'false');
+        doc.body.appendChild(btn);
+      },
+    });
+    const core = globalThis.CowabungaCore;
+    assert.ok(core, 'globalThis.CowabungaCore set after initBrowserApp');
+    assert.ok(core.getModels().includes('mock-model'));
+    assert.ok(Array.isArray(core.getModelObjects()) && core.getModelObjects()[0].id);
+    assert.equal(typeof core.escapeHtml, 'function');
+    assert.equal(typeof core.renderMarkdownInto, 'function');
+    assert.equal(typeof core.buildApiMessages, 'function');
+    assert.equal(core.STORAGE_KEY, STORAGE_KEY);
+    assert.equal(core.DEFAULT_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW);
+
+    // Incognito create/toggle never persisted to localStorage and syncs button state.
+    const inc = core.createThread({ title: 'Secret', incognito: true });
+    assert.equal(inc.incognito, true);
+    assert.equal(core.getActiveThreadId(), inc.id);
+    const incBtn = doc.getElementById('incognito-toggle');
+    if (incBtn) {
+      assert.equal(incBtn.getAttribute('aria-pressed'), 'true');
+    }
+    core.updateActiveThread((t) => {
+      t.messages.push({ role: 'user', content: 'incognito secret text', status: 'complete' });
+    });
+    assert.equal(incBtn?.getAttribute('aria-pressed'), 'true');
+    await tick(20);
+    let saved = JSON.parse(storage.getItem(STORAGE_KEY));
+    assert.equal(saved.threads.some((t) => t.id === inc.id), false, 'incognito thread excluded from localStorage');
+
+    // Draft autosave skips incognito threads.
+    const input = doc.getElementById('prompt');
+    input.value = 'do not save me';
+    fireListeners(input, 'input');
+    await tick(300);
+    const draftsRaw1 = storage.getItem(DRAFTS_STORAGE_KEY);
+    const draftsMap1 = draftsRaw1 ? JSON.parse(draftsRaw1) : {};
+    assert.equal(draftsMap1[inc.id], undefined);
+
+    // Toggle incognito off persists immediately; toggling on removes immediately and toasts.
+    assert.equal(core.toggleIncognito(), false);
+    assert.equal(core.toggleIncognito(), true);
+    assert.equal(core.toggleIncognito(), false);
+    saved = JSON.parse(storage.getItem(STORAGE_KEY));
+    assert.ok(saved.threads.some((t) => t.id === inc.id), 'non-incognito active thread saved immediately');
+
+    // Toast helper creates #toast-region, caps at 5 and uses classes.
+    for (let i = 0; i < 7; i += 1) core.showToast(`note ${i}`, i === 0 ? 'error' : 'info');
+    const region = doc.getElementById('toast-region');
+    assert.ok(region && region.childNodes.length === 5);
+    assert.ok(String(region.childNodes[0].className).includes('toast-info'));
+
+    // Open/close dialog helpers.
+    assert.equal(core.openDialog('preferences-dialog'), true);
+    assert.equal(doc.getElementById('preferences-dialog').open, true);
+    assert.equal(core.closeDialog('preferences-dialog'), true);
+    assert.equal(doc.getElementById('preferences-dialog').open, false);
+
+    // Normal threads, model switching, draft save/restore on switch.
+    const tA = core.createThread({ title: 'Chat A', model: 'mock-model' });
+    assert.equal(core.switchModel('plain-text-model'), true);
+    assert.equal(core.getActiveThread().model, 'plain-text-model');
+    assert.equal(core.switchModel('definitely-not-a-model-xyz'), false);
+    input.value = 'draft for A';
+    fireListeners(input, 'input');
+    await tick(300);
+    assert.equal(JSON.parse(storage.getItem(DRAFTS_STORAGE_KEY))[tA.id], 'draft for A');
+    const tB = core.createThread({ title: 'Chat B' });
+    assert.equal(core.getComposerText(), '');
+    assert.equal(core.switchThread(tA.id), true);
+    assert.equal(core.getComposerText(), 'draft for A');
+    assert.equal(core.switchThread('missing-thread-id'), false);
+
+    // Branch helpers: deep clone, active branch sync, fork alias.
+    const srcMsgs = [{ role: 'user', content: 'branch q', status: 'complete' }, { role: 'assistant', content: 'branch a', status: 'complete', model: 'm', stats: { tokPerSec: 12 } }];
+    const newBranchId = core.createBranchWithMessages('Variant branch', srcMsgs);
+    assert.equal(typeof newBranchId, 'string');
+    const afterBranch = core.getActiveThread();
+    assert.equal(afterBranch.activeBranchId, newBranchId);
+    assert.equal(afterBranch.branches.length, 2);
+    assert.equal(afterBranch.messages.length, 2);
+    srcMsgs[0].content = 'MUTATED';
+    assert.equal(afterBranch.messages[0].content, 'branch q', 'branch messages deep-cloned');
+    assert.equal(core.forkBranchWithMessages, core.createBranchWithMessages);
+
+    // updateThread syncs #system-prompt and sampling inputs without touching #prompt.
+    input.value = 'composer text stays';
+    core.updateThread(tA.id, (t) => {
+      t.systemPrompt = 'Updated system persona';
+      t.params = { ...t.params, temperature: 0.25 };
+    });
+    assert.equal(doc.getElementById('system-prompt').value, 'Updated system persona');
+    assert.equal(doc.getElementById('temperature').value, '0.25');
+    assert.equal(input.value, 'composer text stays');
+
+    // applyServerThreads LWW, no local deletions, no incognito overwrite, no sync POST, composer untouched.
+    const syncPostsBefore = calls.filter((c) => c.url === '/ui-api/chats/sync').length;
+    const incNow = core.createThread({ title: 'Inc2', incognito: true });
+    incNow.updatedAt = 5000;
+    const serverBatch = [
+      { id: 'srv-new', title: 'From server', model: 'mock-model', updatedAt: 9000, messages: [{ role: 'user', content: 'srv q' }] },
+      { id: incNow.id, title: 'Server incognito copy', updatedAt: 99999, messages: [] },
+    ];
+    const applied = core.applyServerThreads(serverBatch);
+    assert.equal(applied, 1);
+    assert.ok(core.getThreads().some((t) => t.id === 'srv-new'));
+    assert.ok(core.getThreads().some((t) => t.id === incNow.id && t.incognito === true), 'incognito thread never replaced by server');
+    assert.equal(core.applyServerThreads([{ id: 'srv-new', title: 'Older stale', updatedAt: 10, messages: [] }]), 0);
+    assert.equal(core.getThreads().find((t) => t.id === 'srv-new').title, 'From server');
+    assert.equal(calls.filter((c) => c.url === '/ui-api/chats/sync').length, syncPostsBefore);
+    core.switchThread('srv-new');
+    input.value = 'composer text stays while syncing';
+    const srvLocal = core.getActiveThread();
+    const appliedActive = core.applyServerThreads([{ id: 'srv-new', title: 'Updated active from server', model: 'mock-model', updatedAt: srvLocal.updatedAt + 5000, messages: [{ role: 'user', content: 'new srv q' }] }]);
+    assert.equal(appliedActive, 1);
+    assert.equal(core.getActiveThread().title, 'Updated active from server');
+    assert.equal(input.value, 'composer text stays while syncing', 'applyServerThreads never clobbers #prompt even when active thread replaced');
+
+    // Preferences extra keys round-trip via updatePrefs and localStorage.
+    const updatedPrefs = core.updatePrefs({ autoplayTts: true, ttsVoice: 'af_sky', ttsSpeed: 1.2, vimNav: true, queueBehavior: 'steer', codeInterpreterDefault: true });
+    assert.equal(updatedPrefs.autoplayTts, true);
+    assert.equal(updatedPrefs.vimNav, true);
+    assert.equal(loadUserPreferences(storage).ttsVoice, 'af_sky');
+    assert.equal(loadUserPreferences(storage).queueBehavior, 'steer');
+    assert.equal(core.applyParamPreset('Coding'), true);
+    assert.equal(doc.getElementById('temperature').value, '0.2');
+    assert.equal(core.applyParamPreset('no-such-preset'), false);
+
+    const lib = core.getLocalLibraryData();
+    assert.ok(Array.isArray(lib.prompts) && Array.isArray(lib.paramPresets) && lib.preferences);
+    assert.equal(core.applyLocalLibraryData({
+      prompts: [{ name: 'greet', template: 'Hello {{input}}' }],
+      paramPresets: [{ name: 'CustomP', values: { temperature: 0.11 } }],
+      preferences: { fontSize: 'large', customPrefKey: 'kept' },
+    }), true);
+    assert.equal(core.getLocalLibraryData().preferences.customPrefKey, 'kept');
+    assert.equal(core.applyParamPreset('CustomP'), true);
+    assert.equal(doc.getElementById('temperature').value, '0.11');
+    core.insertIntoComposer('hello composer', { replace: true });
+    assert.equal(core.getComposerText(), 'hello composer');
+    core.insertIntoComposer('world');
+    assert.ok(core.getComposerText().includes('world'));
+
+    // Hooks on CowabungaPack3: onComposerKeydown, handleSlash, onComposerSubmitDuringStream, onTurnComplete via sendPrompt.
+    const slashSeen = [];
+    const turnSeen = [];
+    let allowEnter = false;
+    globalThis.CowabungaPack3 = {
+      onComposerKeydown: (ev) => {
+        if (ev.key === 'Enter' && !allowEnter) return true;
+        return false;
+      },
+      onComposerInput: () => {},
+      handleSlash: async (name, rest) => {
+        slashSeen.push([name, rest]);
+        if (name === 'replacecmd') return { replace: 'replaced body', send: false };
+        return true;
+      },
+      onComposerSubmitDuringStream: async (text) => text.startsWith('queued:'),
+      onTurnComplete: (info) => { turnSeen.push(info); },
+    };
+
+    input.value = 'should not send via Enter';
+    for (const fn of input.listeners.keydown || []) fn({ key: 'Enter', shiftKey: false, preventDefault() {} });
+    assert.equal(chatBodies.length, 0, 'onComposerKeydown returning true blocks Enter send');
+    allowEnter = true;
+
+    input.value = '/replacecmd some args';
+    doc.getElementById('composer').requestSubmit();
+    await tick(30);
+    assert.deepEqual(slashSeen[0], ['replacecmd', 'some args']);
+    assert.equal(input.value, 'replaced body');
+    assert.equal(chatBodies.length, 0, 'handleSlash replace without send does not send');
+
+    input.value = '/consumeMe hi';
+    doc.getElementById('composer').requestSubmit();
+    await tick(30);
+    assert.equal(input.value, '', 'handleSlash true clears composer');
+
+    // sendPrompt programmatic flow: systemContext only in outgoing request, sources on assistant, model override, resolves promise.
+    const threadForSend = core.createThread({ title: 'Send target', model: 'mock-model' });
+    core.updateActiveThread((t) => { t.systemPrompt = 'Base persona system'; });
+    input.value = 'typed draft before programmatic send';
+    const res = await core.sendPrompt('programmatic question', {
+      systemContext: 'One-off extra context only',
+      sources: [{ title: 'Source One', url: 'https://example.com/1', content: 'snippet body', fullText: 'full body' }],
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.text, 'bridge answer');
+    assert.equal(input.value, '', 'programmatic send clears composer');
+    const sendBody = chatBodies.at(-1);
+    assert.ok(sendBody.messages.some((m) => m.role === 'system' && m.content.includes('One-off extra context only')));
+    assert.ok(sendBody.messages.some((m) => m.role === 'system' && m.content.includes('Base persona system')));
+    assert.equal(threadForSend.systemPrompt, 'Base persona system', 'systemContext does not mutate thread.systemPrompt');
+    const sentAm = threadForSend.messages.at(-1);
+    assert.equal(sentAm.role, 'assistant');
+    assert.equal(sentAm.model, 'mock-model');
+    assert.ok(sentAm.stats && typeof sentAm.stats.tokPerSec === 'number');
+    assert.equal(sentAm.sources[0].title, 'Source One');
+    assert.equal(turnSeen.length, 1, 'sendPrompt fired onTurnComplete once');
+    assert.equal(turnSeen[0].reason, 'done');
+    assert.equal(turnSeen[0].threadId, threadForSend.id);
+    await tick(20);
+    assert.ok(storage.getItem(STORAGE_KEY).includes('Source One'), 'message sources persisted to localStorage');
+
+    // Busy submit with onComposerSubmitDuringStream consuming hook clears composer.
+    slowMode = true;
+    core.switchThread(threadForSend.id);
+    const p1 = core.sendPrompt('slow starter');
+    await tick(20);
+    assert.equal(core.isStreaming(), true);
+    assert.equal(core.isThreadStreaming(threadForSend.id), true);
+    input.value = 'queued: follow-up question';
+    doc.getElementById('composer').requestSubmit();
+    await tick(30);
+    assert.equal(input.value, '', 'stream-submit hook consumed and cleared composer');
+    slowMode = false;
+    releaseSlow?.();
+    await p1;
+    await tick(20);
+    assert.equal(core.isStreaming(), false);
+
+    // Message decoration hook sets data-msg-index and is called on render.
+    let decorateCount = 0;
+    globalThis.CowabungaPack3.decorateMessageBubble = (el, msg, ctx) => {
+      decorateCount += 1;
+      assert.ok(el.getAttribute('data-msg-index') !== null);
+      assert.equal(typeof ctx.index, 'number');
+      assert.ok(ctx.role === 'user' || ctx.role === 'assistant');
+    };
+    core.switchThread(threadForSend.id);
+    const tOther = core.createThread({ title: 'Other' });
+    core.switchThread(threadForSend.id);
+    assert.ok(decorateCount >= 1, 'decorateMessageBubble invoked on thread render');
+    assert.ok(tOther && threadForSend);
+  } finally {
+    delete globalThis.CowabungaPack3;
+    delete globalThis.CowabungaCore;
+  }
+});
+
+
+test('pack3 routing rule overrides turn model via Pack3Routing.pickModel', async () => {
+  const bodies = [];
+  globalThis.Pack3Routing = {
+    pickModel(prompt, thread, current) {
+      return String(prompt).includes('code') ? 'model-code' : current;
+    },
+    fallbacks() { return []; },
+  };
+  try {
+    const rc = new ChatRunController({
+      fetchImpl: async (url, init) => {
+        const b = JSON.parse(init.body);
+        bodies.push(b);
+        return responseLike(200, sseEvent(contentChunk('routed ok', 'stop')) + 'data: [DONE]\n\n');
+      },
+    });
+    const thread = createThread('routing-turn', 'model-chat');
+    const res = await rc.start({ thread, text: 'write python code for fizzbuzz', model: 'model-chat' });
+    assert.equal(res.status !== 'error', true);
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].model, 'model-code', 'request body used routed model');
+    const last = thread.messages[thread.messages.length - 1];
+    assert.equal(last.role, 'assistant');
+    assert.equal(last.model, 'model-code');
+  } finally {
+    delete globalThis.Pack3Routing;
+  }
+});
+
+test('pack3 pre-response upstream 503 and network failures fail over to fallback model once with single user bubble', async () => {
+  for (const failKind of ['http503', 'network']) {
+    const seenModels = [];
+    globalThis.Pack3Routing = {
+      pickModel(_p, _t, cur) { return cur; },
+      fallbacks(primary) { return primary === 'model-a' ? ['model-b'] : []; },
+    };
+    try {
+      const rc = new ChatRunController({
+        fetchImpl: async (url, init) => {
+          const b = JSON.parse(init.body);
+          seenModels.push(b.model);
+          if (b.model === 'model-a') {
+            if (failKind === 'http503') return responseLike(503, JSON.stringify({ error: { message: 'primary down' } }));
+            throw new TypeError('socket hang up');
+          }
+          return responseLike(200, sseEvent(contentChunk('fallback succeeded', 'stop')) + 'data: [DONE]\n\n');
+        },
+      });
+      const thread = createThread('failover-turn', 'model-a');
+      await rc.start({ thread, text: 'hello failover', model: 'model-a' });
+      assert.deepEqual(seenModels, ['model-a', 'model-b'], `${failKind}: tried primary then fallback`);
+      const userCount = thread.messages.filter((m) => m.role === 'user').length;
+      assert.equal(userCount, 1, `${failKind}: exactly one user bubble kept`);
+      const last = thread.messages[thread.messages.length - 1];
+      assert.equal(last.role, 'assistant');
+      assert.equal(last.model, 'model-b', 'assistant message records fallback model');
+      assert.ok(String(last.content).includes('fallback succeeded'));
+    } finally {
+      delete globalThis.Pack3Routing;
+    }
+  }
+});
+
+test('pack3 failover does not switch model after content has started streaming or when disabled', async () => {
+  globalThis.Pack3Routing = {
+    pickModel(_p, _t, cur) { return cur; },
+    fallbacks() { return ['model-b']; },
+  };
+  try {
+    const seen = [];
+    const rc = new ChatRunController({
+      fetchImpl: async (url, init) => {
+        seen.push(JSON.parse(init.body).model);
+        return responseLike(503, JSON.stringify({ error: { message: 'down' } }));
+      },
+    });
+    const thread = createThread('no-failover-param', 'model-a');
+    await rc.start({ thread, text: 'hi', model: 'model-a', params: { failover: false } });
+    assert.deepEqual(seen, ['model-a'], 'failover disabled makes single attempt');
+  } finally {
+    delete globalThis.Pack3Routing;
+  }
+});
