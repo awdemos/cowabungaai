@@ -3002,6 +3002,7 @@ function buildFeatureDom(defaultModelId = 'mock-model') {
   const shareBox = mk('div', 'share-link-box', root, 'created-key-box hidden');
   mk('code', 'share-link-value', shareBox);
   mk('button', 'copy-share-link-btn', shareBox);
+  mk('button', 'revoke-share-btn', shareBox);
 
   mk('button', 'image-attach-btn');
   mk('input', 'image-file-input', root, 'hidden');
@@ -3636,10 +3637,15 @@ test('pack2 sync while a run is active preserves in-flight active thread and doe
 test('pack2 share link create, origin URL display, copy button, and visible error message', async () => {
   let shareMode = 'ok';
   const shareBodies = [];
+  const revokedUrls = [];
   const clipboardTexts = [];
   const fetchImpl = async (url, opts = {}) => {
     const u = String(url);
     if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u.startsWith('/ui-api/shares/') && opts.method === 'DELETE') {
+      revokedUrls.push(u);
+      return jsonResponse({ deleted: true });
+    }
     if (u === '/ui-api/shares') {
       shareBodies.push(JSON.parse(opts.body));
       if (shareMode === 'bad') return jsonResponse({ error: { message: 'Shared chat has no messages' } }, 400);
@@ -3672,6 +3678,11 @@ test('pack2 share link create, origin URL display, copy button, and visible erro
   const paramsErr = doc.getElementById('params-error');
   assert.equal(paramsErr.classList.contains('hidden'), false, 'error shown visibly in #params-error');
   assert.match(paramsErr.textContent, /Shared chat has no messages/);
+
+  await Promise.all(fireListeners(doc.getElementById('revoke-share-btn'), 'click'));
+  assert.deepEqual(revokedUrls, ['/ui-api/shares/share-1']);
+  assert.equal(doc.getElementById('share-link-value').textContent, '', 'revoked link cleared');
+  assert.equal(doc.getElementById('share-link-box').classList.contains('hidden'), true, 'revoked share box hidden');
 });
 
 test('pack2 files/RAG dialog upload size guard, auto attach, doc checkbox toggle, delete, and RAG chat context', async () => {

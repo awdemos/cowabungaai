@@ -3336,6 +3336,7 @@ async fn pack2_template_renders_all_required_ids_once_and_in_order() {
         "share-link-box",
         "share-link-value",
         "copy-share-link-btn",
+        "revoke-share-btn",
         "image-attach-btn",
         "image-file-input",
         "voice-input-btn",
@@ -3392,7 +3393,7 @@ async fn pack2_template_renders_all_required_ids_once_and_in_order() {
         "window.__cbComposerGuard",
         "Reusable prompts. Use {{input}} in a template",
         "Summarize this: {{input}}",
-        "Public read-only link. Revoke from the link manager if shared by mistake.",
+        "Public read-only link. Anyone with this URL can view the snapshot until revoked.",
     ] {
         assert!(html.contains(marker), "missing marker {marker}");
     }
