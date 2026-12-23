@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/api"
+          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/cowabunga-api"
           docker buildx build \
             --platform linux/amd64 \
             -f packages/api/Dockerfile \
@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/ui"
+          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/cowabunga-ui"
           docker buildx build \
             --platform linux/amd64 \
             -f packages/ui/Dockerfile \
@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/migrations"
+          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/api-migrations"
           docker buildx build \
             --platform linux/amd64 \
             -f Dockerfile.migrations \

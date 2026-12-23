@@ -17,6 +17,8 @@ Optional deployment paths include OCI containers on Chainguard base images, Helm
 - [Quick Start (Native Rust)](#quick-start-native-rust)
 - [Configuration](#configuration)
 - [Authentication and Security](#authentication-and-security)
+- [Resumable Runs, Routing, and Structured Outputs](#resumable-runs-routing-and-structured-outputs)
+- [Observability, Cost, and Eval Gates](#observability-cost-and-eval-gates)
 - [HTTP API](#http-api)
 - [WebUI](#webui)
 - [macOS Sidecars (Vision, Embeddings, Voice, Sandbox)](#macos-sidecars-vision-embeddings-voice-sandbox)
@@ -33,7 +35,7 @@ Optional deployment paths include OCI containers on Chainguard base images, Helm
 - **Optional gRPC model SDK**: the Rust `cowabunga-sdk` and `cowabunga-repeater` crates support gRPC model backends via `COWABUNGA_GRPC_MODELS`. A gRPC model ID owns its name in the registry and cannot be shadowed by an HTTP model.
 - **Multi-model operations**: model Arena (blind A/B with win-rate and throughput leaderboard), Council synthesis, multi-candidate compare, user-defined routing rules, and pre-response automatic failover chains.
 - **Inference service guardrails**: SHA-256 hashed API keys, per-key request/token quotas, sliding-window rate limits, stream and non-stream concurrency caps, `max_tokens` ceilings, and non-stream timeouts.
-- **Persistent per-principal state**: libSQL (local file, `libsql://` or `https://` Turso URLs) with transactional versioned migrations (`V1` through `V5`), per-user chat sync, documents, embeddings, shares, schedules, feedback, and preferences.
+- **Persistent per-principal state**: libSQL (local file, `libsql://` or `https://` Turso URLs) with transactional versioned migrations (`V1` through `V6`), per-user chat sync, documents, embeddings, shares, schedules, feedback, and preferences.
 - **WebUI**: branching and edit-and-resend, inline rename, folders/pins/tags, Prompt Editor with live variable preview and revision history, personas, JSON Schema output with Repair JSON, hybrid BM25 plus embedding RAG with collections and `@` mentions, web search citations with SearXNG, MCP/OpenAPI/sandboxed Python tools with human approval, neural TTS/STT and hands-free voice mode, live share links with comments, SSE cross-browser sync, Incognito mode, schedules, backup/restore, admin dashboard, eval harness, Zen mode, themes, and PWA offline shell.
 - **Inference backends on supported platforms**: `llama.cpp`, vLLM, or external OpenAI-compatible endpoints. Legacy gRPC Python model backend packages remain in `packages/` for existing Zarf deployments.
 
@@ -117,7 +119,7 @@ cd rust && COWABUNGA_DEV_MODE=0 \
   cargo run --release -p cowabunga-api
 ```
 
-On startup, local-file `LibsqlStorage` runs migrations `V1` through `V5` and seeds `COWABUNGA_API_KEY` with SHA-256 hash storage (`name = 'env-bootstrap'`). Rotating `COWABUNGA_API_KEY` revokes earlier `env-bootstrap` rows without touching operator-created keys, and revocations survive restart. All `env-bootstrap` keys map to one canonical operator `user_id` (preserving the pre-existing bootstrap `user_id` on upgrade) with `users.is_admin = TRUE`.
+On startup, local-file `LibsqlStorage` runs migrations `V1` through `V6` and seeds `COWABUNGA_API_KEY` with SHA-256 hash storage (`name = 'env-bootstrap'`). Rotating `COWABUNGA_API_KEY` revokes earlier `env-bootstrap` rows without touching operator-created keys, and revocations survive restart. All `env-bootstrap` keys map to one canonical operator `user_id` (preserving the pre-existing bootstrap `user_id` on upgrade) with `users.is_admin = TRUE`.
 
 ### Faster builds with Forge
 
@@ -145,10 +147,17 @@ make run-ui-forge     # build and run Rust WebUI with Forge
 | `COWABUNGA_UPSTREAM_MODEL` | `COWABUNGA_MODEL` | Upstream model string sent to the HTTP backend. |
 | `COWABUNGA_MODEL_BASE_URL` | `http://127.0.0.1:8330/v1` (no gRPC) | Base `/v1` URL of the primary OpenAI-compatible HTTP inference server. Leave unset only for pure gRPC mode. |
 | `COWABUNGA_MODEL_API_KEY` | `qwen4` | Bearer token sent to upstream HTTP backends (many local servers ignore it). |
-| `COWABUNGA_HTTP_MODELS` | unset | Extra HTTP models as `public=url` or `public=url@upstream_id`, comma-separated. Example: `spark=http://192.168.2.4:8320/v1,vision=http://127.0.0.1:8340/v1`. |
+| `COWABUNGA_HTTP_MODELS` | unset | Extra HTTP models as `public=url` or `public=url@upstream_id`, comma-separated. For multi-replica prefix-affinity routing, put a pipe character between replica URLs (see example block below). |
 | `COWABUNGA_VISION_MODELS` | unset | Comma-separated model IDs allowed to accept image attachments. |
 | `COWABUNGA_MODEL_CONTEXTS` | unset | Per-model context window overrides `name=tokens`, for example `qwen4=262144,vision=16384`. |
 | `COWABUNGA_GRPC_MODELS` | unset | gRPC model endpoints as `name=http://host:port,...` (`http://`/`https://` URI required). |
+
+Multi-replica URL syntax uses a vertical bar (`|`) between replica base URLs (`;` separates models in `COWABUNGA_MODEL_REPLICAS`, `@upstream_id` optional after URLs in `COWABUNGA_HTTP_MODELS`):
+
+```bash
+export COWABUNGA_HTTP_MODELS='qwen4-replicas=http://127.0.0.1:8320/v1|http://127.0.0.1:8321/v1|http://127.0.0.1:8322/v1@ThinkingCap-Qwen4-35B-A3B-Q4_K_M'
+export COWABUNGA_MODEL_REPLICAS='other-model=http://127.0.0.1:9100/v1|http://127.0.0.1:9101/v1'
+```
 
 ### Chat guard limits (per API key)
 
@@ -209,6 +218,119 @@ To add browser single sign-on with a small IdP such as [PocketID](https://github
 
 When enabled, `/login` shows both the provider SSO button and the API-key form so access still works if the IdP is offline. The flow uses PKCE S256, one-time state and nonce checks (5-minute expiry), RS256 or ES256 ID token signature verification against the IdP JWKS (HS256 and `none` are rejected), and `iss`, `aud`, `exp`, and `nonce` validation. Discovery and JWKS documents are cached for 10 minutes with refetch on unknown `kid`. OIDC identities map to deterministic `user_id`s; each browser login mints a dedicated session API key revoked on logout (logging out one browser session does not revoke other sessions or user API keys). Without OIDC configured, `/login/oidc/start` and `/login/oidc/callback` return 404 and the login page shows only the API-key form.
 
+### Passkeys (WebAuthn)
+
+Passkeys let users sign in with Touch ID, Windows Hello, or a hardware security key without typing an API key. They require `COWABUNGA_INTERNAL_SESSION_SECRET` on both `cowabunga-api` and `cowabunga-ui` (persistent session storage and the internal key minter) and a secure browser context (`https://` or `http://localhost`).
+
+- Enrollment: sign in normally, click **Passkeys & teams** in the sidebar, then **Register passkey** and give the credential a label (maximum 20 passkeys per user). Credentials are verified with `webauthn-rs` and stored as serialized `Passkey` JSON in `webauthn_credentials` via secret-guarded `/internal/passkeys/*` API endpoints; raw public key material is never exposed back to list endpoints.
+- Username-less login: click **Sign in with Passkey (Touch ID)** on `/login`. The UI verifies the assertion challenge, exact origin, `rpIdHash`, user verification and presence flags, `userHandle` binding to the user, and monotonic signature counter (rejects cloned-counter regressions) with ECDSA P-256 signature verification. Passkey sessions persist in libSQL and use a dedicated session API key (`revokeOnLogout: true`) that is revoked on logout.
+- Relying party defaults: `rpId` and origin are derived from the validated request `Host` and `x-forwarded-proto` (plain HTTP only allowed for `localhost`/`127.0.0.1`/`::1`). Optional overrides: `WEBAUTHN_RP_ID` and `WEBAUTHN_RP_ORIGIN` on `cowabunga-ui`. For LAN access over plain HTTP passkeys are intentionally disabled; use `http://localhost:<port>` over an SSH port-forward (`ssh -L <port>:127.0.0.1:3000 ...`) or an HTTPS endpoint with a DNS hostname (`WEBAUTHN_RP_ID=<hostname>`) for Touch ID enrollment.
+- Build note: `cowabunga-ui` links OpenSSL (`openssl-sys`) for WebAuthn. Native macOS builds use Homebrew OpenSSL (`export OPENSSL_DIR=/opt/homebrew/opt/openssl@3` and `PKG_CONFIG_PATH=/opt/homebrew/opt/openssl@3/lib/pkgconfig` if automatic discovery does not find it). `packages/ui/Dockerfile` installs Wolfi `openssl-dev` in the builder and copies `libssl.so.4` and `libcrypto.so.4` into the Chainguard `glibc-dynamic` runtime.
+
+### Scoped API keys and network/model allowlists
+
+Keys created without policy fields keep full (`scopes` omitted) access. Scoped keys store policy arrays on `api_keys` and are evaluated on every Bearer request:
+
+- `scopes` (JSON array on `POST /openai/v1/keys`, or `POST`/`PUT /openai/v1/keys/{id}/policy`): subset of `models:read`, `chat:write`, `tools:execute`, `keys:manage`, `admin:read`. Omitting `scopes` creates an unrestricted key (or inherits the caller's scopes when the caller is scoped). Explicit scopes on a scoped key must be a subset of the caller's scopes; a scoped key can never mint a full-access key. `/api/v1/me` is always reachable by any valid key and returns `userId`, `keyId`, `isAdmin`, `scopes`, `allowedModels`, `allowedCidrs`, and `workspaceId`.
+- `allowedModels`: array of allowed model IDs. `/openai/v1/models` is filtered to allowed models, disallowed `/openai/v1/models/{id}` lookups return 404, and disallowed chat models return `403` (`model_not_allowed`). Fallback models also respect the caller's model allowlist. Scoped callers pass a non-empty subset of their own `allowedModels` (or inherit it).
+- `allowedCidrs`: array of CIDRs or bare IPs (canonicalized to network CIDRs). Requests from a non-matching `client_ip` return `403` (`ip_not_allowed`). Callers with non-empty `allowedCidrs` always propagate their CIDR restriction to keys they create.
+- Policy updates via `/openai/v1/keys/{id}/policy` apply immediately on the next API request (no token cache lag). `GET /openai/v1/keys?workspaceId=<id>` lists keys bound to a workspace for its members.
+
+### Workspaces (shared team principals)
+
+Workspaces group API keys under a shared principal (`api_keys.user_id` = workspace ID and `workspace_id` column set) so chats, KV, documents, and runs created with workspace keys are shared across members of that workspace while remaining isolated from each member's personal keys.
+
+- `GET`/`POST /api/v1/workspaces` and `GET`/`DELETE /api/v1/workspaces/{id}` manage workspaces. `GET /api/v1/workspaces/{id}` returns workspace metadata, `members` (`userId`, `role`, `createdAt`), and workspace API keys for members.
+- `POST /api/v1/workspaces/{id}/members` (`{"userId": "...", "role": "member" | "admin"}`) adds or updates a member. Only the owner or an admin-role member can add members. `DELETE /api/v1/workspaces/{id}/members/{user_id}` removes a member (or lets a member self-leave); the `owner` role can never be removed. `owner` can only be deleted by the workspace owner (or platform admin); deleting a workspace clears `workspace_id` from bound keys without deactivating keys.
+- Bind a key at creation with `{"name": "...", "workspaceId": "..."}` (caller must be a member) and manage members in the WebUI **Passkeys & teams -> Workspaces & teams** tab.
+
+## Resumable Runs, Routing, and Structured Outputs
+
+### Resumable and background runs
+
+Passing a client-generated `runId` (6..80 chars `[A-Za-z0-9_-]`) or `background: true` in `POST /openai/v1/chat/completions` registers a server-side run managed by `RunManager`. The detached producer owns upstream generation, so closing the browser tab or dropping the SSE connection does not stop inference.
+
+- **Run SSE wire format**: `event: run_meta` with `id: 1`, followed by OpenAI chunk `data:` frames each carrying an incrementing SSE `id: <seq>` header, and `data: [DONE]` on every terminal state (`completed`, `error`, `cancelled`). Errors emit `event: error` before `[DONE]`. A `run_completed` event is also published on `GET /api/v1/events` (SSE) for the owning user.
+- **Resume**: reconnect to `GET /api/v1/runs/{run_id}/stream?after=<last_seq>` (or send `Last-Event-ID: <seq>`) to replay buffered events with `seq > after` and follow live events. Reconnects never re-run the model or double-count token usage/cost. Completed runs persist in `api_runs` and can be replayed or inspected after an API restart.
+- **Background submission**: `{"model": ..., "messages": [...], "background": true}` returns `202` immediately with `{"runId", "status": "running", ...}` while the model finishes server-side. Poll `GET /api/v1/runs/{run_id}` (returns `status`, `response` final OpenAI JSON, `error`, `lastSeq`) or subscribe to `/stream`.
+- **Idempotency and lifecycle**: `(user_id, run_id)` deduplicates concurrent/retried submissions so one run never triggers two upstream generations. `POST /api/v1/runs/{run_id}/cancel` stops the run and records partial output; `GET /api/v1/runs` lists recent runs for the caller. All run endpoints enforce `user_id` ownership (cross-user lookups return 404). Incognito browser chats never attach `runId`, so incognito prompts are not persisted as runs.
+- **WebUI**: normal non-incognito sends attach a `runId`, automatically reconnect dropped streams up to 3 times (500ms/1s/2s backoff) into the same assistant bubble, call server cancel on explicit Stop, reattach/merge completed background runs idempotently on load and on `run_completed` events, and show a topbar runs badge only while background runs are active.
+
+Run routes (UI proxies mirror them under `/ui-api/runs*` including raw SSE `/ui-api/runs/{run_id}/stream`):
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/runs` | List the caller's 50 most recent runs (summary, status, preview). |
+| `GET /api/v1/runs/{run_id}` | Full run status and final/assembled `response` JSON. |
+| `GET /api/v1/runs/{run_id}/stream` | Resumable SSE stream supporting `?after=` and `Last-Event-ID`. |
+| `POST /api/v1/runs/{run_id}/cancel` | Cancel a running run (idempotent on finished runs). |
+
+### Inference-aware routing, queues, and circuit breakers
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `COWABUNGA_HTTP_MODELS` multi-URL | single URL | Multiple replica base URLs per model (URLs separated by pipe characters, see example below) enable prefix-affinity replica selection. |
+| `COWABUNGA_MODEL_REPLICAS` | unset | Extra replica map (`model=` plus pipe-separated URLs; `;` separates models, see example below). |
+| `COWABUNGA_MODEL_FALLBACKS` | unset | Server-side fallback chains `modelA=modelB,modelC;modelB=modelD` tried on pre-content 429/5xx/transport errors (up to 4 candidate attempts, respecting model allowlists). |
+| `COWABUNGA_MODEL_CONCURRENCY` | unset | Per-model upstream concurrency limits `modelA=4;modelB=8`. |
+| `COWABUNGA_MODEL_CONCURRENCY_DEFAULT` | `32` | Default per-model concurrency cap (separate from per-API-key chat guard caps). |
+| `COWABUNGA_MODEL_QUEUE_TIMEOUT_MS` | `30000` | Max wait in per-model queue before HTTP `429` with `code: "model_queue_timeout"` and `Retry-After: 2`. |
+| `COWABUNGA_CB_FAILURE_THRESHOLD` | `3` | Consecutive retryable failures before a backend circuit opens. |
+| `COWABUNGA_CB_COOLDOWN_SECS` | `30` | Cooldown before one half-open probe request is allowed; success closes circuit. |
+
+Prefix affinity hashes prompt checkpoints (cumulative early-message prefixes >= 64 chars, SHA-256) and prefers replicas that already saw matching prefixes, breaking ties by least in-flight load and circuit availability. Circuits are tracked per backend target with a single half-open probe at a time.
+
+### Strict JSON schema outputs
+
+`ChatCompletionRequest` forwards OpenAI `response_format` (`json_object` or `json_schema`) to vLLM/llama.cpp grammar-constrained decoding. `json_schema.schema` definitions are validated up front (keywords, types, regex `pattern`, local `$ref` only; invalid definitions return `400` even without strict mode). Non-stream requests with `response_format.json_schema.strict: true` OR top-level `schemaStrict: true` (supported in WebUI proxy allowlist) are validated server-side against the JSON Schema, retried once with a repair prompt on failure, and returned with canonical compact JSON plus `schema_validated: true` on success or HTTP `422` with code `schema_validation_failed` when the repair also fails. Non-strict requests and SSE streams are never buffered or repaired by the server.
+
+## Observability, Cost, and Eval Gates
+
+### OpenTelemetry traces and cost accounting
+
+The API propagates W3C `traceparent` context end to end: browsers send `traceparent` on `/ui-api/chat`, the WebUI validates/propagates it, the API extracts/creates a `trace_id`, and `CURRENT_TRACEPARENT` task-local context adds child `traceparent` headers to upstream HTTP backend requests (`OpenAiCompatBackend`). Each completed or failed upstream execution records a `RequestTelemetry` span with model, backend, status, TTFT, total latency, tokens, tokens/sec, queue wait, route reason, and estimated cost into an in-memory ring and libSQL `api_request_metrics` (migration V6, 30-day retention), deduplicated across stream reconnects.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Full OTLP/HTTP traces URL (e.g. `http://collector:4318/v1/traces`) enabling JSON OTLP export. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Base OTLP URL fallback (appends `/v1/traces`). |
+| `OTEL_SERVICE_NAME` | `cowabunga-api` | OTLP `service.name` resource attribute. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | unset | Extra OTLP HTTP headers `k1=v1,k2=v2`. |
+| `COWABUNGA_MODEL_PRICES` | unset (cost `0`) | USD price per 1M tokens `model=in:out` entries separated by `;` or `,` (optional `*=in:out` wildcard default). Example: `model=0.5:1.5,*=0.2:0.6`. |
+
+Admin-only endpoints (`users.is_admin = TRUE`, else `403`):
+
+- `GET /api/v1/admin/observability?hours=24` (`hours` clamped 1..720): returns `summary` (request count, error count/rate, token totals, `totalCostUsd`, avg/p50/p95 TTFT, avg total ms, avg tokens/sec), `byModel`, `byKey`, `recentRequests` (latest 50 with `traceId`), `routing` (queue depths, concurrency limits, circuit breaker states, prefix cache counts), `activeRuns`, and `otlpEnabled`. Data merges libSQL rows with unflushed in-memory metrics so the dashboard is real-time without double counting.
+- `GET /api/v1/admin/traces/{trace_id}`: returns all recorded spans for a 32-hex `traceId` with parent links and per-request attributes.
+
+In the WebUI **Admin dashboard**, the **Observability & cost** section shows KPI cards, per-model and per-key cost tables, circuit breaker and queue status, and recent requests with click-to-view trace span details. The **Eval** results panel also includes a **Check eval gate** button comparing an eval run's pass rate and regressions against a threshold.
+
+### CI eval gates and supply-chain signing
+
+`scripts/run_eval_gates.py` (Python stdlib only) runs the WebUI's exact eval scoring algorithm (`scoreEvalAnswer` parity verified in tests against Node) on suites from `--suite-file` (repeatable) or saved WebUI KV suites (`--from-kv` reading `/api/v1/kv/eval_suite`), or fully offline from `--offline-fixture`. It supports optional deterministic `check` types `exact`, `regex`, and `json_schema`, bounded concurrency, and baseline regression gates:
+
+```bash
+# Offline deterministic gate (no model or server needed)
+python3 scripts/run_eval_gates.py \
+  --suite-file scripts/fixtures/eval_suite_sample.json \
+  --offline-fixture scripts/fixtures/eval_fixture.json \
+  --min-pass-rate 1.0 --max-regressions 0 --output eval-report.json
+
+# Live gate against an API using saved WebUI eval suites, compared with a previous baseline
+python3 scripts/run_eval_gates.py \
+  --api-base http://127.0.0.1:8080 --api-key "$COWABUNGA_API_KEY" \
+  --model ThinkingCap-Qwen4-35B-A3B-Q4_K_M --from-kv \
+  --min-pass-rate 0.8 --max-regressions 0 \
+  --baseline prev-report.json --output report.json
+```
+
+`--min-pass-rate` accepts a fraction (`0.8`) or percentage (`80`). Gate passes exit `0`; threshold or regression failures exit `1`; invalid arguments/unreadable or malformed files/KV fetch failures exit `2`. A regression is an item that passed in `--baseline` and now fails; regressions fail the gate whenever they exceed `--max-regressions` even if `--min-pass-rate` is `0.0`. `make test-eval-gates` runs the unit/Node parity/live-server test suite; `make eval-gates ARGS="..."` runs the CLI.
+
+GitHub Actions workflows:
+
+- `.github/workflows/eval-gates.yml`: on every PR and push to `main` runs Python unit tests plus cross-language `scoreEvalAnswer` parity tests against Node, executes the offline fixture gate at 100% pass rate, uploads the JSON report artifact, and asserts that a synthetic pass-to-fail regression exits exactly `1` even with `--min-pass-rate 0.0`. Manual `workflow_dispatch` with `live: true` runs against live repo vars `COWABUNGA_EVAL_BASE_URL`, `COWABUNGA_EVAL_MODEL` and secret `COWABUNGA_EVAL_API_KEY` using saved `eval_suite` KV suites.
+- `.github/workflows/supply-chain.yml`: on PRs and pushes generates SPDX JSON SBOM artifacts for `rust` and `packages` (via SHA-pinned `anchore/sbom-action`). On push to `main` or `workflow_dispatch` (`build-sign-publish` job with job-scoped `packages: write` and `id-token: write`) it builds and pushes `cowabunga-api`, `cowabunga-ui`, and `api-migrations` images under `ghcr.io/<owner>/cowabungaai/...` tagged by commit SHA and `latest`, signs each image digest with keyless Sigstore cosign (`id-token: write`, no private keys), generates per-image SPDX SBOMs, attaches SBOM attestations with `cosign attest`, and verifies signatures and attestations with `cosign verify`. New GHCR packages may default to private visibility until adjusted in GitHub package settings.
+
 ## HTTP API
 
 Public endpoints (no auth):
@@ -220,16 +342,18 @@ Public endpoints (no auth):
 Authenticated endpoints (`Authorization: Bearer`):
 
 - Inference and models: `POST /openai/v1/chat/completions` (SSE or JSON), `GET /openai/v1/models`, `GET /openai/v1/models/{model}`. Responses carry `usage`, and model list entries include `context_window` and `capabilities`.
-- Keys: `GET`/`POST /openai/v1/keys`, `DELETE`/`POST /openai/v1/keys/{id}`.
+- Keys and identity: `GET /api/v1/me`, `GET`/`POST /openai/v1/keys`, `POST`/`PUT`/`DELETE /openai/v1/keys/{id}` (`POST`/`PUT /openai/v1/keys/{id}/policy` updates scopes/allowlists).
+- Runs: `GET /api/v1/runs`, `GET /api/v1/runs/{run_id}`, `GET /api/v1/runs/{run_id}/stream` (resumable SSE), `POST /api/v1/runs/{run_id}/cancel`.
+- Workspaces: `GET`/`POST /api/v1/workspaces`, `GET`/`DELETE /api/v1/workspaces/{id}`, `POST /api/v1/workspaces/{id}/members`, `DELETE /api/v1/workspaces/{id}/members/{user_id}`.
 - Legacy OpenAI-compatible groups: `/openai/v1/threads`, `/openai/v1/messages`, `/openai/v1/assistants`, `/openai/v1/files`.
 - Audio: `POST /openai/v1/audio/transcriptions` (JSON `audioBase64` converted to multipart for Whisper server) and `POST /openai/v1/audio/speech` (returns binary `audio/wav` bytes).
 - Sync and shares: `GET /api/v1/chats`, `POST /api/v1/chats/sync` (transactional LWW merge and tombstone deletes), `DELETE /api/v1/chats/{id}`, `GET`/`POST /api/v1/shares`, `PUT`/`DELETE /api/v1/shares/{id}` (supports `live` links).
 - Documents and RAG: `GET`/`POST /api/v1/files` (upload indexes embeddings best-effort and returns `embeddings: bool`), `DELETE /api/v1/files/{id}`, `POST /api/v1/rag/query` (`method: "hybrid"` or `"bm25"`), and `/api/v1/collections` CRUD.
 - Tools and MCP: `POST /api/v1/tools/web_search`, `POST /api/v1/tools/run_code`, `/api/v1/mcp/servers` CRUD plus `/{id}/test`, `/api/v1/mcp/tools/list`, `/api/v1/mcp/call`, and `/api/v1/tools/openapi` import/list/call/delete.
-- Automation and ops: `/api/v1/schedules` CRUD plus `POST /api/v1/schedules/{id}/run`, `GET /api/v1/events` (SSE per-principal events), `GET`/`PUT /api/v1/preferences`, `GET /api/v1/backup`, `POST /api/v1/restore`, `/api/v1/feedback` (`/export`), `/api/v1/admin/overview`, and `POST /api/v1/admin/quotas`.
+- Automation and ops: `/api/v1/schedules` CRUD plus `POST /api/v1/schedules/{id}/run`, `GET /api/v1/events` (SSE per-principal events), `GET`/`PUT /api/v1/preferences`, `GET /api/v1/backup`, `POST /api/v1/restore`, `/api/v1/feedback` (`/export`), `/api/v1/admin/overview`, `POST /api/v1/admin/quotas`, `GET /api/v1/admin/observability`, and `GET /api/v1/admin/traces/{trace_id}` (admin role).
 - Whitelisted generic KV: `/api/v1/kv/{kind}` and `/api/v1/kv/{kind}/{id}` for `persona`, `routing_rule`, `eval_suite`, `eval_run`.
 
-The WebUI proxies these same-origin under `/ui-api/*` for logged-in cookie sessions or Bearer callers (including binary `/ui-api/audio/speech` and SSE `/ui-api/events`).
+The WebUI proxies these same-origin under `/ui-api/*` for logged-in cookie sessions or Bearer callers (including binary `/ui-api/audio/speech`, SSE `/ui-api/events` and `/ui-api/runs/{id}/stream`, `/ui-api/runs*`, `/ui-api/workspaces*`, `/ui-api/passkeys`, and `/ui-api/admin/observability`/`traces/*`). Public passkey login endpoints live at `/login/passkey/auth/start` and `/login/passkey/auth/finish`; authenticated registration at `/login/passkey/register/start` and `/login/passkey/register/finish` (all require persistent session secret).
 
 ## WebUI
 
@@ -264,13 +388,15 @@ Rust service and migration images use Chainguard public base images pinned by di
 - Builders: `cgr.dev/chainguard/rust` (`latest-dev`, includes `cargo-auditable` wrapper and `apk`).
 - Runtimes: `cgr.dev/chainguard/glibc-dynamic` (`latest`) running as non-root `65532:65532`. `packages/api/Dockerfile` pre-creates and copies a `65532`-owned `/data` directory for local libSQL PVC mounts.
 - Helper images: `cgr.dev/chainguard/curl` (`latest-dev`, pinned by digest in Turso migration job and Zarf `images` list) and pre-existing pinned `cgr.dev/chainguard/bash` init containers in backend charts.
-- Python sidecar images: `packages/llm-stub/Dockerfile.tz-bridge` and `packages/turso/Dockerfile` use `cgr.dev/chainguard/python` (pinned by digest). The Turso wrapper is pure Python stdlib with zero pip installs and handles SIGTERM cleanly as PID 1.
+- Rust UI image: `packages/ui/Dockerfile` installs Wolfi `openssl-dev` in the builder and copies `libssl.so.4` and `libcrypto.so.4` into `glibc-dynamic` for WebAuthn.
+- Repeater image: `packages/repeater/Dockerfile` builds the native Rust `cowabunga-repeater` gRPC echo backend (`~14 MB` runtime) on Chainguard Rust with graceful SIGTERM/SIGINT shutdown, replacing the Python repeater image packaging.
+- Python sidecar images: `packages/turso/Dockerfile`, `packages/llm-stub/Dockerfile.tz-bridge`, and `packages/llm-stub/Dockerfile` use Chainguard Python (`python:latest` and `python:latest-dev`, pinned by digest). The Turso wrapper is pure stdlib; `llm-stub` installs verified cp315 `grpcio`/`protobuf` wheels and the local `cowabunga_sdk` from `legacy/cowabunga_sdk` and stops cleanly on SIGTERM.
 
 Remaining non-Chainguard base or runtime images are intentional and limited to cases where public Chainguard does not offer a compatible anonymous-pull image:
 
 | Component | Image / source | Reason it stays |
 | --- | --- | --- |
-| ML gRPC backends (`packages/llama-cpp-python`, `text-embeddings`, `text-embeddings-tiny`, `whisper`, `repeater`, `llm-stub/Dockerfile`, `legacy/cowabunga_sdk/Dockerfile`) | `ghcr.io/defenseunicorns/leapfrogai/python:3.11` and `3.11-dev` | These are minimal Wolfi-based Python 3.11 images. Backend wheels (`torch`, `numpy==1.26.4`, `onnxruntime==1.18.1`, `llama-cpp-python`) are pinned to the CPython 3.11 ABI and hardcode `python3.11` paths. Public Chainguard `python` is currently Python 3.15 (`python:3.11` tags are Chainguard Enterprise). |
+| ML gRPC backends (`packages/llama-cpp-python`, `text-embeddings`, `text-embeddings-tiny`, `whisper`, `legacy/cowabunga_sdk/Dockerfile`) | `ghcr.io/defenseunicorns/leapfrogai/python:3.11` and `3.11-dev` | Wheels such as `onnxruntime==1.18.1`, `torch`, and `numpy==1.26.4` are CPython 3.11 ABI-pinned and `onnxruntime` publishes no `cp315` wheels (verified); Wolfi's `python-3.11` repo package also requires `GLIBC_2.44` while `wolfi-base:latest` ships `2.43`. Public Chainguard `python` tags (`latest`, `latest-dev`) are Python 3.15. |
 | GPU vLLM backend (`packages/vllm/Dockerfile`) | `nvidia/cuda` | Requires vendor CUDA runtime/toolkit layers for GPU PyTorch/vLLM builds; public anonymous Chainguard catalog has no CUDA base image. |
 | Kubernetes GPU node image (`packages/k3d-gpu/Dockerfile`) | `rancher/k3s`, `nvidia/cuda` | Vendor k3s and CUDA node/device stack images. |
 | libSQL server (`packages/turso` chart) | `ghcr.io/tursodatabase/libsql-server` | Official vendor Rust libSQL server image. |
@@ -304,7 +430,7 @@ cowabungaai/
 │   │   ├── models/         # Model registry configuration
 │   │   ├── sdk/            # Rust protobuf/gRPC model SDK crate (cowabunga-sdk)
 │   │   └── repeater/       # Minimal Rust gRPC echo backend for tests
-│   ├── migrations/refinery # Embedded SQL migrations (V1..V5)
+│   ├── migrations/refinery # Embedded SQL migrations (V1..V6)
 │   └── proto/              # Protobuf definitions for gRPC SDK
 ├── packages/               # Helm charts and Zarf packages (optional deploy path)
 ├── scripts/

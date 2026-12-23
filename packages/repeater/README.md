@@ -22,9 +22,8 @@ Runtime properties:
 
 - Entrypoint: `["/usr/local/bin/cowabunga-repeater"]` (no shell or curl in
   runtime, so no shell `HEALTHCHECK`).
-- Shutdown note: the Rust `serve()` loop does not install a SIGTERM
-  graceful-stop handler; container stop falls back to SIGKILL after the
-  configured stop grace period (measured `podman stop -t 5` exit code 137).
+- Shutdown: graceful SIGTERM/SIGINT shutdown via `serve_with_shutdown`,
+  so containers stop cleanly on `podman stop` / `docker stop`.
 - User: `65532:65532`.
 - Port: `50051` (`REPEATER_BIND` defaults to `0.0.0.0:50051`, override with
   `REPEATER_BIND` env).
