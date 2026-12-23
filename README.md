@@ -33,7 +33,7 @@ Optional deployment paths include OCI containers on Chainguard base images, Helm
 - **Optional gRPC model SDK**: the Rust `cowabunga-sdk` and `cowabunga-repeater` crates support gRPC model backends via `COWABUNGA_GRPC_MODELS`. A gRPC model ID owns its name in the registry and cannot be shadowed by an HTTP model.
 - **Multi-model operations**: model Arena (blind A/B with win-rate and throughput leaderboard), Council synthesis, multi-candidate compare, user-defined routing rules, and pre-response automatic failover chains.
 - **Inference service guardrails**: SHA-256 hashed API keys, per-key request/token quotas, sliding-window rate limits, stream and non-stream concurrency caps, `max_tokens` ceilings, and non-stream timeouts.
-- **Persistent per-principal state**: libSQL (local file, `libsql://` or `https://` Turso URLs) with transactional versioned migrations (`V1` through `V4`), per-user chat sync, documents, embeddings, shares, schedules, feedback, and preferences.
+- **Persistent per-principal state**: libSQL (local file, `libsql://` or `https://` Turso URLs) with transactional versioned migrations (`V1` through `V5`), per-user chat sync, documents, embeddings, shares, schedules, feedback, and preferences.
 - **WebUI**: branching and edit-and-resend, inline rename, folders/pins/tags, Prompt Editor with live variable preview and revision history, personas, JSON Schema output with Repair JSON, hybrid BM25 plus embedding RAG with collections and `@` mentions, web search citations with SearXNG, MCP/OpenAPI/sandboxed Python tools with human approval, neural TTS/STT and hands-free voice mode, live share links with comments, SSE cross-browser sync, Incognito mode, schedules, backup/restore, admin dashboard, eval harness, Zen mode, themes, and PWA offline shell.
 - **Inference backends on supported platforms**: `llama.cpp`, vLLM, or external OpenAI-compatible endpoints. Legacy gRPC Python model backend packages remain in `packages/` for existing Zarf deployments.
 
@@ -117,7 +117,7 @@ cd rust && COWABUNGA_DEV_MODE=0 \
   cargo run --release -p cowabunga-api
 ```
 
-On startup, local-file `LibsqlStorage` runs migrations `V1` through `V4` and seeds `COWABUNGA_API_KEY` with SHA-256 hash storage (`name = 'env-bootstrap'`). Rotating `COWABUNGA_API_KEY` revokes earlier `env-bootstrap` rows without touching operator-created keys, and revocations survive restart.
+On startup, local-file `LibsqlStorage` runs migrations `V1` through `V5` and seeds `COWABUNGA_API_KEY` with SHA-256 hash storage (`name = 'env-bootstrap'`). Rotating `COWABUNGA_API_KEY` revokes earlier `env-bootstrap` rows without touching operator-created keys, and revocations survive restart. All `env-bootstrap` keys map to one canonical operator `user_id` (preserving the pre-existing bootstrap `user_id` on upgrade) with `users.is_admin = TRUE`.
 
 ### Faster builds with Forge
 
@@ -178,14 +178,36 @@ All default to loopback and can point to any reachable compatible service:
 
 ## Authentication and Security
 
-- **WebUI login**: `/login` accepts an API key (validated against the API) and sets an in-memory session cookie (`cb_session`). It does not require Keycloak or an external SSO server. Sessions expire and logout removes only the presented token.
-- **Bearer API access**: `/openai/v1/*` and `/api/v1/*` protected endpoints require `Authorization: Bearer <key>`.
-- **Key management**: `POST /openai/v1/keys` creates named keys for the caller's principal (`cb-` plus 64 hex characters). Plaintext is returned once; only the SHA-256 hash is persisted. Keys can be listed and revoked via the API or the WebUI API keys dialog. Maximum 50 active keys per user principal.
-- **Principal isolation**: each key maps to a deterministic `user_id` derived from key identity. Synced chats, documents, embeddings, collections, KV items, shares, schedules, and quotas are scoped to the owning `user_id` and cannot be read or mutated by other users.
+The platform is Keycloak-free by default. Core inference authentication is Cowabunga API keys; UDS/Keycloak is only relevant if you explicitly deploy into a UDS Core environment.
+
+- **WebUI login**: `/login` accepts an API key (validated against the API) and sets a session cookie (`cb_session`, `HttpOnly`, `SameSite=Lax`, plus `Secure` automatically on HTTPS). It never requires Keycloak. Logout deletes the session and clears only the presented cookie.
+- **Persistent libSQL sessions**: set `COWABUNGA_INTERNAL_SESSION_SECRET` (high-entropy random hex) to the same value on `cowabunga-api` and `cowabunga-ui` to persist browser sessions in libSQL (`webui_sessions` table, migration V5). Cookie values are random tokens and only their SHA-256 hashes are used as lookup keys. The UI keeps a local in-memory cache for fast requests and falls back to `POST /internal/sessions/lookup` on the API after a UI restart, so restarting the WebUI does not log users out. When the secret is unset, sessions stay in-memory per UI process and internal endpoints return 404.
+- **Internal session endpoints**: `/internal/sessions/put`, `/internal/sessions/lookup`, `/internal/sessions/delete`, and `/internal/oidc/session` live outside normal `auth_middleware` and require header `x-cowabunga-internal-secret` verified by constant-time SHA-256 comparison. Bind and restrict network exposure to trusted loopback/VPN.
+- **Bearer API access**: `/openai/v1/*` and `/api/v1/*` protected endpoints require `Authorization: Bearer <key>` (or cookie/Bearer via `/ui-api/*`).
+- **Key management**: `POST /openai/v1/keys` creates named keys for the caller's principal (`cb-` plus 64 hex characters). Plaintext is returned once; only the SHA-256 hash is persisted in `api_keys`. Maximum 50 active keys per user principal; the OIDC/session minter prunes old session keys to stay well below that limit.
+- **Unified operator principal and roles**: `env-bootstrap` keys share one canonical operator `user_id` (preserving the existing active operator `user_id` on upgrade so stored chats and documents remain attached) and an `is_admin = TRUE` row in `users`. Non-bootstrap keys created for a user share that user's `user_id`. Global admin endpoints `GET /api/v1/admin/overview` and `POST /api/v1/admin/quotas` require `users.is_admin = TRUE` and return `403` otherwise; daily per-key quota enforcement in chat still applies to all users.
+- **Principal isolation**: synced chats, documents, embeddings, collections, KV items, shares, schedules, and quotas are scoped to the owning `user_id` and cannot be read or mutated by other users. Because keys created under an admin `user_id` inherit account membership, use separate non-admin users for untrusted tools or teammates.
 - **Storage fail-closed rules**: non-dev refuses `http://` or `ws://` remote database URLs and never auto-enables RAM storage. In-memory storage in non-dev requires both `COWABUNGA_ALLOW_INMEMORY=1` and a non-empty `COWABUNGA_API_KEY`.
 - **Outbound SSRF defenses**: web search full-page fetches, OpenAPI URL imports/calls, and webhook URLs validate scheme and DNS-resolved IP ranges, block cloud metadata addresses and loopback/private ranges unless `allowPrivate` is explicitly enabled for a user-configured local integration, never follow cross-host redirects blindly (`redirect(Policy::none())`), and cap response bytes.
 - **UI proxy safety**: the WebUI applies Host allowlist checks (`COWABUNGA_UI_ALLOWED_HOSTS`) and Origin/Fetch-Site CSRF checks on state-changing requests, builds an allowlisted chat payload (bounded `tools`, `top_k`, penalties, `stop`, `response_format`, image content parts), and scrubs upstream error bodies.
 - **Browser secure contexts**: browsers allow `getUserMedia` and service workers only on HTTPS or `localhost`. Plain LAN HTTP still serves chat; use HTTPS or an SSH port-forward to `http://localhost:3000` for microphone and PWA install features.
+
+### Optional OIDC SSO (Authorization Code + PKCE, off by default)
+
+To add browser single sign-on with a small IdP such as [PocketID](https://github.com/pocket-id/pocket-id) or [Authelia](https://www.authelia.com/), or any standard OIDC provider, set the following on `cowabunga-ui` (and set `COWABUNGA_INTERNAL_SESSION_SECRET` on BOTH services so OIDC users receive sessions and session API keys):
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `COWABUNGA_INTERNAL_SESSION_SECRET` | unset | Required for OIDC login. Shared with `cowabunga-api` (64+ hex chars recommended). |
+| `OIDC_ISSUER_URL` | unset | OIDC issuer URL. `https://` required except loopback `http://127.0.0.1` or `http://localhost` for testing. OIDC is disabled if this or `OIDC_CLIENT_ID` is unset. |
+| `OIDC_CLIENT_ID` | unset | OIDC client ID registered at the IdP. |
+| `OIDC_CLIENT_SECRET` | unset | Client secret for confidential clients. Omit for public PKCE clients. |
+| `OIDC_REDIRECT_URL` | derived | Callback URL, default `<scheme>://<Host>/login/oidc/callback` using validated Host and forwarded proto. Register this exact URL at the IdP. |
+| `OIDC_PROVIDER_NAME` | `Single Sign-On` | Label shown on the login button (`Sign in with <name>`). |
+| `OIDC_TOKEN_AUTH_METHOD` | `basic` | `basic` (`client_secret_basic`) or `post` (`client_secret_post`). |
+| `OIDC_ADMIN_EMAILS` | unset | Comma-separated verified email addresses granted `is_admin = TRUE` on login. |
+
+When enabled, `/login` shows both the provider SSO button and the API-key form so access still works if the IdP is offline. The flow uses PKCE S256, one-time state and nonce checks (5-minute expiry), RS256 or ES256 ID token signature verification against the IdP JWKS (HS256 and `none` are rejected), and `iss`, `aud`, `exp`, and `nonce` validation. Discovery and JWKS documents are cached for 10 minutes with refetch on unknown `kid`. OIDC identities map to deterministic `user_id`s; each browser login mints a dedicated session API key revoked on logout (logging out one browser session does not revoke other sessions or user API keys). Without OIDC configured, `/login/oidc/start` and `/login/oidc/callback` return 404 and the login page shows only the API-key form.
 
 ## HTTP API
 
@@ -282,7 +304,7 @@ cowabungaai/
 │   │   ├── models/         # Model registry configuration
 │   │   ├── sdk/            # Rust protobuf/gRPC model SDK crate (cowabunga-sdk)
 │   │   └── repeater/       # Minimal Rust gRPC echo backend for tests
-│   ├── migrations/refinery # Embedded SQL migrations (V1..V4)
+│   ├── migrations/refinery # Embedded SQL migrations (V1..V5)
 │   └── proto/              # Protobuf definitions for gRPC SDK
 ├── packages/               # Helm charts and Zarf packages (optional deploy path)
 ├── scripts/
