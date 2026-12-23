@@ -1078,10 +1078,7 @@ async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
                     st,
                 ))
             }
-            Ok(None) => {
-                st.finished = true;
-                None
-            }
+            Ok(None) => None,
             Err(_) => {
                 st.finished = true;
                 if remaining <= st.idle_timeout {
