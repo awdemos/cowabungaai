@@ -62,9 +62,11 @@ async fn open_libsql(tag: &str) -> (LibsqlStorage, String) {
 #[test]
 fn migrations_list_registers_v5_after_v4() {
     let list = migrations();
-    assert_eq!(list.len(), 5);
+    assert_eq!(list.len(), 6);
     assert_eq!(list[4].version, "5");
     assert_eq!(list[4].name, "webui_sessions");
+    assert_eq!(list[5].version, "6");
+    assert_eq!(list[5].name, "platform_hardening");
 }
 
 #[tokio::test]
@@ -75,7 +77,7 @@ async fn v5_applies_on_fresh_db_and_creates_indexes() {
         let mut conn = cowabunga_db::libsql::connect_local(&db).unwrap();
 
         let applied = run_migrations(&mut conn).await.unwrap();
-        assert_eq!(applied, vec!["1", "2", "3", "4", "5"]);
+        assert_eq!(applied, vec!["1", "2", "3", "4", "5", "6"]);
         let again = run_migrations(&mut conn).await.unwrap();
         assert!(again.is_empty());
 
@@ -144,7 +146,7 @@ async fn v5_applies_over_populated_v1_to_v4_data_and_preserves_it() {
         .await
         .unwrap();
 
-        for m in all.iter().filter(|m| m.version != "5") {
+        for m in all.iter().filter(|m| m.version != "5" && m.version != "6") {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .await
@@ -215,7 +217,7 @@ async fn v5_applies_over_populated_v1_to_v4_data_and_preserves_it() {
         .unwrap();
 
         let applied = run_migrations(&mut conn).await.unwrap();
-        assert_eq!(applied, vec!["5".to_string()]);
+        assert_eq!(applied, vec!["5".to_string(), "6".to_string()]);
         assert!(run_migrations(&mut conn).await.unwrap().is_empty());
 
         drop(conn);
