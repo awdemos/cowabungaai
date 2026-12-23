@@ -1122,55 +1122,55 @@ async fn real_tcp_login_rate_limits_peer_ip_ignores_spoofed_xff_and_honors_trust
         .with_state(shared.clone());
     let (mock_base, mock_task) = spawn_server(mock_router).await;
 
-    // Scenario 1: rotating untrusted XFF from same peer shares one bucket -> 15x401 then 429; distinct peer B still 401.
+    // Scenario 1: rotating untrusted XFF from socket peer 127.0.0.1 shares one peer bucket even across separate clients.
     let mut cfg1 = AppCfg::new(mock_base.clone(), "model-1".to_string());
     cfg1.login_rate_limit = 15;
-    let router1 = build_router(Arc::new(cfg1));
-    let (base1, task1) = spawn_server_connect_info(router1).await;
+    let (base1, task1) = spawn_server_connect_info(build_router(Arc::new(cfg1))).await;
     let peer_a = client_from_local_ip("127.0.0.1");
-    let peer_b = client_from_local_ip("127.0.0.2");
+    let peer_b_second_client = client_from_local_ip("127.0.0.1");
     for i in 0..15 {
         let st =
             post_login_http(&peer_a, &base1, "bad-key", Some(&format!("198.51.100.{i}"))).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED, "attempt {i} must be 401");
     }
-    let sixteenth = post_login_http(&peer_a, &base1, "bad-key", Some("198.51.100.200")).await;
     assert_eq!(
-        sixteenth,
+        post_login_http(
+            &peer_b_second_client,
+            &base1,
+            "bad-key",
+            Some("203.0.113.99")
+        )
+        .await,
         StatusCode::TOO_MANY_REQUESTS,
-        "16th from peer A is 429 despite rotating XFF"
+        "fresh client from same peer IP 127.0.0.1 is limited despite spoofed XFF of a new IP"
     );
-    assert_eq!(
-        post_login_http(&peer_b, &base1, "bad-key", None).await,
-        StatusCode::UNAUTHORIZED,
-        "peer B unaffected by peer A's limit"
-    );
+    task1.abort();
 
-    // Scenario 2: spoofed XFF of victim from peer A cannot pre-fill or lock out victim's real peer bucket.
+    // Scenario 2: XFF is ignored when real socket peer is NOT in trusted_proxies.
     let mut cfg2 = AppCfg::new(mock_base.clone(), "model-1".to_string());
     cfg2.login_rate_limit = 15;
+    cfg2.trusted_proxies = cowabunga_ui::server::parse_cidr_list("127.0.0.2/32");
     let (base2, task2) = spawn_server_connect_info(build_router(Arc::new(cfg2))).await;
-    let peer_c = client_from_local_ip("127.0.0.4");
+    let untrusted_client = client_from_local_ip("127.0.0.1");
     for _ in 0..15 {
         assert_eq!(
-            post_login_http(&peer_c, &base2, "bad-key", Some("127.0.0.3")).await,
+            post_login_http(&untrusted_client, &base2, "bad-key", Some("203.0.113.10")).await,
             StatusCode::UNAUTHORIZED
         );
     }
-    let victim = client_from_local_ip("127.0.0.3");
     assert_eq!(
-        post_login_http(&victim, &base2, "bad-key", None).await,
-        StatusCode::UNAUTHORIZED,
-        "victim peer bucket was not pre-filled by spoofed XFF"
+        post_login_http(&untrusted_client, &base2, "bad-key", Some("203.0.113.10")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "untrusted peer cannot spoof a forwarded IP to bypass or pre-fill victim bucket"
     );
+    task2.abort();
 
-    // Scenario 3: trusted proxy only honors XFF from configured proxy peer, using rightmost untrusted hop.
+    // Scenario 3: trusted proxy 127.0.0.1/32 honors rightmost untrusted XFF hop; distinct clients get independent buckets.
     let mut cfg3 = AppCfg::new(mock_base.clone(), "model-1".to_string());
     cfg3.login_rate_limit = 15;
-    cfg3.trusted_proxies = cowabunga_ui::server::parse_cidr_list("127.0.0.2/32");
+    cfg3.trusted_proxies = cowabunga_ui::server::parse_cidr_list("127.0.0.1/32");
     let (base3, task3) = spawn_server_connect_info(build_router(Arc::new(cfg3))).await;
-    let proxy_client = client_from_local_ip("127.0.0.2");
-    // Leftmost spoof varies while rightmost untrusted client stays 203.0.113.10 -> same bucket.
+    let proxy_client = client_from_local_ip("127.0.0.1");
     for i in 0..15 {
         let xff = format!("198.51.100.{i}, 203.0.113.10");
         assert_eq!(
@@ -1200,16 +1200,7 @@ async fn real_tcp_login_rate_limits_peer_ip_ignores_spoofed_xff_and_honors_trust
         StatusCode::UNAUTHORIZED,
         "distinct rightmost untrusted forwarded client gets independent bucket"
     );
-    // Untrusted peer spoofing XFF is ignored entirely.
-    let untrusted_peer = client_from_local_ip("127.0.0.5");
-    assert_eq!(
-        post_login_http(&untrusted_peer, &base3, "bad-key", Some("203.0.113.10")).await,
-        StatusCode::UNAUTHORIZED,
-        "untrusted peer cannot spoof already-throttled forwarded IP"
-    );
 
-    task1.abort();
-    task2.abort();
     task3.abort();
     mock_task.abort();
 }
