@@ -1,33 +1,41 @@
-# CowabungaAI UI
+# CowabungaAI UI (Rust WebUI)
 
-A Svelte UI that provides an easy-to-use frontend for interacting with all components of the CowabungaAI tech stack.
+The CowabungaAI WebUI is the native Rust `cowabunga-ui` crate in
+`rust/crates/ui/` (Leptos SSR on Axum with a same-origin proxy to the
+CowabungaAI Rust API). The legacy Leapfrog Svelte UI has been retired.
 
-## Usage
+## Configuration
 
-### Pre-Requisites
+Environment variables read by `cowabunga-ui`:
 
-See the CowabungaAI documentation website for [system requirements](https://docs.leapfrog.ai/docs/local-deploy-guide/requirements/) and [dependencies](https://docs.leapfrog.ai/docs/local-deploy-guide/dependencies/).
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `COWABUNGA_API_BASE_URL` | `http://127.0.0.1:8080` | Base URL of the CowabungaAI Rust API (without `/openai/v1`) |
+| `OPENAI_API_KEY` | `test-key` | Bearer API key the UI server uses when calling the API |
+| `DEFAULT_MODEL` | `ThinkingCap-Qwen4-35B-A3B-Q4_K_M` | Default model selected in the chat model dropdown |
+| `COWABUNGA_UI_BIND` | `0.0.0.0:3000` | Listen address for the WebUI server |
 
-#### Dependent Components
+## Native build and run (Forge)
 
-- [UDS Kubernetes cluster bootstrapped with UDS Core Slim Dev](../k3d-gpu/README.md) for local KeyCloak authentication, Istio Service Mesh, and MetalLB advertisement
-- [CowabungaAI API](../api/README.md) for OpenAI API-like AI model backend interaction
-- [Supabase](../supabase/README.md) for a vector database to store resulting embeddings in, and user management and authentication
-- [Text Embeddings](../text-embeddings/README.md) for RAG
-- [LLaMA C++ Python](../llama-cpp-python/README.md) or [vLLM](../vllm/README.md) for completions and chat completions
+Forge (https://forge.prismsdk.dev) is used for native Rust builds:
 
-### Deployment
+```bash
+make build-ui-forge
+make run-ui-forge
+```
 
-To build and deploy the UI Zarf package into an existing [UDS Kubernetes cluster](../k3d-gpu/README.md):
+Or directly with cargo from `rust/`:
 
-> [!IMPORTANT]
-> Execute the following commands from the root of the CowabungaAI repository
+```bash
+cd rust && cargo build --release -p cowabunga-ui
+```
+
+## Zarf package build and deploy
+
+`packages/ui` builds the same Rust `cowabunga-ui` binary (`packages/ui/Dockerfile`),
+exposes port 3000, and is stateless (thread persistence is owned by the API).
 
 ```bash
 make build-ui LOCAL_VERSION=dev
-uds zarf package deploy packages/ui/zarf-package-cowabungaai-ui-*-dev.tar.zst --confirm
+uds zarf package deploy packages/ui/zarf-package-cowabunga-ui-*-dev.tar.zst --confirm
 ```
-
-### Local Development
-
-See the [source code documentation](../../src/leapfrogai_ui/README.md) for running the UI from the source code for local Node environment development.

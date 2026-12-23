@@ -2,7 +2,7 @@
 
 Instructions for AI coding agents working in this repository.
 CowabungaAI (formerly LeapfrogAI) is a UDS-Zarf-deployable LLM inference
-platform: a Rust OpenAI-compatible API, a React UI, zarf-packaged model
+platform: a Rust OpenAI-compatible API, a Rust Leptos WebUI, zarf-packaged model
 backends, and a GPU k3d cluster runtime.
 
 *Verified against the working deployment: 2026-09-10.*
@@ -116,8 +116,8 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 - Python (backends): stdlib + SDK imports, log via `logging`, gRPC
   service classes subclass the SDK base classes (see
   `packages/*/main*.py`).
-- TS/React only in the UI: explicit named imports, no `any`,
-  camelCase test functions, kebab-case test files.
+- UI code lives in `rust/crates/ui` (Leptos SSR components plus static JS/CSS
+  assets); the legacy Leapfrog Svelte UI is retired and must not be rebuilt.
 - Keep `zarf.yaml` variables defaulted; keep chart values valid
   Kubernetes quantities (never `cpu: 0`).
 
