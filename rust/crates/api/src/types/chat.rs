@@ -67,6 +67,32 @@ impl ChatCompletionRequest {
                 ));
             }
         }
+        if let Some(v) = self.extra.get("top_k").filter(|v| !v.is_null()) {
+            if !v.as_i64().is_some_and(|k| (0..=200).contains(&k)) {
+                return Err(ApiError::InvalidRequest(
+                    "top_k must be an integer between 0 and 200 (0 disables top_k)".to_string(),
+                ));
+            }
+        }
+        for field in ["frequency_penalty", "presence_penalty"] {
+            if let Some(v) = self.extra.get(field).filter(|v| !v.is_null()) {
+                if !v
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && (-2.0..=2.0).contains(&f))
+                {
+                    return Err(ApiError::InvalidRequest(format!(
+                        "{field} must be a number between -2 and 2"
+                    )));
+                }
+            }
+        }
+        if let Some(v) = self.extra.get("seed").filter(|v| !v.is_null()) {
+            if !v.as_u64().is_some_and(|s| s <= u32::MAX as u64) {
+                return Err(ApiError::InvalidRequest(
+                    "seed must be a non-negative integer up to 4294967295".to_string(),
+                ));
+            }
+        }
         if self.messages.is_empty() {
             return Err(ApiError::InvalidRequest(
                 "messages must not be empty".to_string(),
@@ -308,4 +334,47 @@ pub struct ChatDelta {
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+}
+
+#[cfg(test)]
+mod extra_sampling_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn validate_with(extra: Value) -> Result<(), ApiError> {
+        let mut base = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let (Some(d), Some(s)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in s {
+                d.insert(k.clone(), v.clone());
+            }
+        }
+        let req: ChatCompletionRequest = serde_json::from_value(base).unwrap();
+        req.validate()
+    }
+
+    #[test]
+    fn top_k_penalties_seed_validation_matches_contract() {
+        assert!(validate_with(json!({"top_k": 0})).is_ok());
+        assert!(validate_with(json!({"top_k": 40})).is_ok());
+        assert!(validate_with(json!({"top_k": 200})).is_ok());
+        for bad_k in [json!(-1), json!(201), json!(1.5), json!("40")] {
+            assert!(
+                validate_with(json!({"top_k": bad_k})).is_err(),
+                "top_k {bad_k} must fail"
+            );
+        }
+
+        assert!(validate_with(json!({"frequency_penalty": -2.0, "presence_penalty": 2.0})).is_ok());
+        assert!(validate_with(json!({"frequency_penalty": 2.5})).is_err());
+        assert!(validate_with(json!({"presence_penalty": -0.5})).is_ok());
+        assert!(validate_with(json!({"presence_penalty": -2.5})).is_err());
+
+        assert!(validate_with(json!({"seed": 0})).is_ok());
+        assert!(validate_with(json!({"seed": 4294967295u64})).is_ok());
+        assert!(validate_with(json!({"seed": -1})).is_err());
+        assert!(validate_with(json!({"seed": 4294967296u64})).is_err());
+    }
 }

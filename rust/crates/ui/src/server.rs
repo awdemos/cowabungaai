@@ -1426,6 +1426,53 @@ pub fn build_allowlisted_payload(
             .ok_or_else(|| "top_p must be greater than 0 and at most 1".to_string())?;
         clean.insert("top_p".into(), Value::from(f));
     }
+    if let Some(v) = obj.get("top_k").filter(|v| !v.is_null()) {
+        let k = v
+            .as_i64()
+            .filter(|k| (0..=200).contains(k))
+            .ok_or_else(|| "top_k must be an integer between 0 and 200".to_string())?;
+        clean.insert("top_k".into(), Value::from(k));
+    }
+    for field in ["frequency_penalty", "presence_penalty"] {
+        if let Some(v) = obj.get(field).filter(|v| !v.is_null()) {
+            let f = v
+                .as_f64()
+                .filter(|f| f.is_finite() && (-2.0..=2.0).contains(f))
+                .ok_or_else(|| format!("{field} must be a number between -2 and 2"))?;
+            clean.insert(field.into(), Value::from(f));
+        }
+    }
+    if let Some(v) = obj.get("seed").filter(|v| !v.is_null()) {
+        let n = v
+            .as_u64()
+            .filter(|n| *n <= u64::from(u32::MAX))
+            .ok_or_else(|| "seed must be a non-negative integer up to 4294967295".to_string())?;
+        clean.insert("seed".into(), Value::from(n));
+    }
+    if let Some(v) = obj.get("stop").filter(|v| !v.is_null()) {
+        let items: Vec<String> = match v {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(arr) => arr
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "stop entries must be strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("stop must be a string or an array of strings".to_string()),
+        };
+        if items.is_empty() || items.len() > 4 || items.iter().any(|s| s.is_empty()) {
+            return Err("stop must contain 1 to 4 non-empty sequences".to_string());
+        }
+        if items.iter().any(|s| s.chars().count() > 256) {
+            return Err("each stop sequence must be at most 256 characters".to_string());
+        }
+        clean.insert(
+            "stop".into(),
+            Value::Array(items.into_iter().map(Value::String).collect()),
+        );
+    }
     if let Some(v) = obj.get("reasoning_effort").filter(|v| !v.is_null()) {
         let s = v
             .as_str()
