@@ -655,6 +655,7 @@ export function createStreamState() {
     error: null,
     usage: null,
     chunks: 0,
+    toolCalls: [],
   };
 }
 
@@ -699,6 +700,26 @@ export function applyStreamPayload(state, payload) {
     }
     if (typeof delta.content === 'string' && delta.content) {
       state.content += delta.content;
+    }
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      if (!Array.isArray(state.toolCalls)) state.toolCalls = [];
+      for (const rawTc of delta.tool_calls.slice(0, 16)) {
+        if (!rawTc || typeof rawTc !== 'object') continue;
+        const rawIndex = Number(rawTc.index);
+        const index = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < 64 ? rawIndex : 0;
+        let entry = state.toolCalls.find((item) => item && item.index === index);
+        if (!entry) {
+          entry = { index, id: '', type: 'function', function: { name: '', arguments: '' } };
+          state.toolCalls.push(entry);
+          state.toolCalls.sort((a, b) => a.index - b.index);
+        }
+        if (typeof rawTc.id === 'string' && rawTc.id && !entry.id) entry.id = rawTc.id;
+        if (typeof rawTc.type === 'string' && rawTc.type) entry.type = rawTc.type;
+        if (rawTc.function && typeof rawTc.function === 'object') {
+          if (typeof rawTc.function.name === 'string') entry.function.name += rawTc.function.name;
+          if (typeof rawTc.function.arguments === 'string') entry.function.arguments += rawTc.function.arguments;
+        }
+      }
     }
     if (first.finish_reason !== null && first.finish_reason !== undefined) {
       state.sawFinishReason = true;
@@ -929,7 +950,25 @@ export function classifyStreamEnd(state, { stoppedByUser = false, preResponseErr
 }
 
 export function createThread(id, model, title = 'New chat', now = Date.now()) {
-  return { id, title, model, updatedAt: now, systemPrompt: '', params: defaultChatParams(), messages: [] };
+  const messages = [];
+  const mainBranch = { id: 'branch-main', name: 'Main', createdAt: now, messages };
+  return {
+    id,
+    title,
+    model,
+    updatedAt: now,
+    systemPrompt: '',
+    params: defaultChatParams(),
+    messages,
+    branches: [mainBranch],
+    activeBranchId: mainBranch.id,
+    pinned: false,
+    folder: '',
+    tags: [],
+    attachedDocIds: [],
+    ragEnabled: false,
+    toolsEnabled: false,
+  };
 }
 
 export function titleFromPrompt(text) {
@@ -943,16 +982,65 @@ export function removeEmptyPlaceholder(container) {
   return placeholder || null;
 }
 
-export function buildApiMessages(threadMessages, { systemPrompt = '' } = {}) {
+function cleanToolCallsForApi(toolCalls) {
+  if (!Array.isArray(toolCalls)) return [];
+  const out = [];
+  for (const tc of toolCalls.slice(0, 16)) {
+    if (!tc || typeof tc !== 'object') continue;
+    const fn = tc.function && typeof tc.function === 'object' ? tc.function : {};
+    const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+    if (!name || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) continue;
+    out.push({
+      id: String(tc.id || `call_${out.length + 1}`).slice(0, 128),
+      type: 'function',
+      function: {
+        name,
+        arguments: typeof fn.arguments === 'string' ? fn.arguments.slice(0, 16000) : '{}',
+      },
+    });
+  }
+  return out;
+}
+
+export function buildApiMessages(threadMessages, { systemPrompt = '', includeImages = true } = {}) {
   const out = [];
   if (typeof systemPrompt === 'string' && systemPrompt.trim()) {
     out.push({ role: 'system', content: systemPrompt });
   }
   const list = Array.isArray(threadMessages) ? threadMessages : [];
   for (const m of list) {
-    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-    if (m.status === 'error' || m.excludeFromApi === true || typeof m.content !== 'string') continue;
+    if (!m || typeof m !== 'object' || m.status === 'error' || m.excludeFromApi === true) continue;
+    if (m.role === 'tool') {
+      if (typeof m.tool_call_id === 'string' && m.tool_call_id.trim()) {
+        out.push({ role: 'tool', content: typeof m.content === 'string' ? m.content : String(m.content ?? ''), tool_call_id: m.tool_call_id.slice(0, 128) });
+      }
+      continue;
+    }
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const toolCalls = cleanToolCallsForApi(m.tool_calls);
+      if (toolCalls.length) {
+        out.push({
+          role: 'assistant',
+          content: typeof m.content === 'string' ? m.content : null,
+          tool_calls: toolCalls,
+        });
+      }
+      continue;
+    }
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    if (typeof m.content !== 'string') continue;
     if (!m.content.trim()) continue;
+    if (m.role === 'user' && includeImages !== false && Array.isArray(m.images) && m.images.length > 0) {
+      const imageParts = [];
+      for (const im of m.images.slice(0, 16)) {
+        const url = typeof im?.dataUrl === 'string' ? im.dataUrl : (typeof im?.url === 'string' ? im.url : '');
+        if (url) imageParts.push({ type: 'image_url', image_url: { url } });
+      }
+      if (imageParts.length > 0) {
+        out.push({ role: 'user', content: [{ type: 'text', text: m.content }, ...imageParts] });
+        continue;
+      }
+    }
     out.push({ role: m.role, content: m.content });
   }
   return out;
@@ -1052,10 +1140,59 @@ export function filterThreads(threads, query) {
   });
 }
 
+export function sanitizeTags(raw) {
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',') : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const tag = String(item ?? '').trim().slice(0, 24);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export function organizeThreads(threads, { query = '', folder = '' } = {}) {
+  const folderName = String(folder ?? '').trim();
+  const base = Array.isArray(threads) ? threads : [];
+  const inFolder = folderName ? base.filter((t) => String(t?.folder || '') === folderName) : base;
+  const filtered = filterThreads(inFolder, query);
+  return filtered
+    .map((t, index) => ({ t, index }))
+    .sort((a, b) => {
+      const pinDiff = (b.t?.pinned === true ? 1 : 0) - (a.t?.pinned === true ? 1 : 0);
+      return pinDiff || (a.index - b.index);
+    })
+    .map((entry) => entry.t);
+}
+
+function estimateMessageTokens(m, estimateTokens) {
+  const c = m?.content;
+  if (typeof c === 'string') return Math.max(0, Number(estimateTokens(c)) || 0);
+  if (Array.isArray(c)) {
+    let total = 0;
+    for (const part of c) {
+      if (part?.type === 'text') total += Math.max(0, Number(estimateTokens(String(part.text ?? ''))) || 0);
+      else if (part?.type === 'image_url') total += 1100;
+    }
+    return total;
+  }
+  if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
+    let total = 0;
+    for (const tc of m.tool_calls) total += Math.max(0, Number(estimateTokens(String(tc?.function?.arguments || ''))) || 0) + 8;
+    return total;
+  }
+  return Math.max(0, Number(estimateTokens(String(c ?? ''))) || 0);
+}
+
 export function computeContextUsage({ messages = [], systemPrompt = '', maxTokens = 4096, contextWindow = DEFAULT_CONTEXT_WINDOW, estimateTokens = estimateTokensDefault } = {}) {
   const apiMsgs = buildApiMessages(Array.isArray(messages) ? messages : [], { systemPrompt });
   let promptTokens = 0;
-  for (const m of apiMsgs) promptTokens += Math.max(0, Number(estimateTokens(m.content)) || 0) + 4;
+  for (const m of apiMsgs) promptTokens += estimateMessageTokens(m, estimateTokens) + 4;
   const win = Number(contextWindow) > 0 ? Number(contextWindow) : DEFAULT_CONTEXT_WINDOW;
   const mt = Number.isInteger(Number(maxTokens)) && Number(maxTokens) > 0 ? Number(maxTokens) : 4096;
   return { promptTokens, maxTokens: mt, contextWindow: win, ratio: promptTokens / win };
@@ -1175,7 +1312,7 @@ export function applyTokenBudget(
   const prefix = new Array(n + 1);
   prefix[0] = 0;
   for (let i = 0; i < n; i += 1) {
-    prefix[i + 1] = prefix[i] + Math.max(0, Number(estimateTokens(list[i].content)) || 0) + 4;
+    prefix[i + 1] = prefix[i] + estimateMessageTokens(list[i], estimateTokens) + 4;
   }
 
   let headCount = 0;
@@ -1212,7 +1349,12 @@ export function applyTokenBudget(
   }
 
   const msgStart = k > 0 ? segBounds[startSeg] : headCount;
-  const kept = [...list.slice(0, headCount), ...list.slice(msgStart)].map((m) => ({ role: m.role, content: m.content }));
+  const kept = [...list.slice(0, headCount), ...list.slice(msgStart)].map((m) => {
+    const item = { role: m.role, content: m.content };
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) item.tool_calls = m.tool_calls;
+    if (typeof m.tool_call_id === 'string' && m.tool_call_id) item.tool_call_id = m.tool_call_id;
+    return item;
+  });
   return { messages: kept, maxTokens: selectedMax, promptTokens, omittedTurns, contextWindow: win };
 }
 
@@ -1232,6 +1374,9 @@ export function buildChatRequestBody({
   contextWindow = DEFAULT_CONTEXT_WINDOW,
   estimateTokens = undefined,
   includeUsage = true,
+  tools = null,
+  toolChoice = undefined,
+  messagesOverride = null,
 }) {
   if (maxTokens !== undefined && maxTokens !== null) {
     const m = Number(maxTokens);
@@ -1252,7 +1397,9 @@ export function buildChatRequestBody({
     }
   }
 
-  const apiMessages = buildApiMessages(threadMessages, { systemPrompt });
+  const apiMessages = Array.isArray(messagesOverride)
+    ? messagesOverride
+    : buildApiMessages(threadMessages, { systemPrompt });
   const budgeted = applyTokenBudget(apiMessages, { contextWindow, maxTokens: maxTokens ?? 4096, estimateTokens });
   const body = {
     model: typeof model === 'string' && model.trim() ? model : '',
@@ -1292,6 +1439,10 @@ export function buildChatRequestBody({
   if (stCheck.sequences.length > 0) body.stop = stCheck.sequences;
   if (typeof reasoningEffort === 'string' && REASONING_EFFORTS.includes(reasoningEffort)) {
     body.reasoning_effort = reasoningEffort;
+  }
+  if (Array.isArray(tools) && tools.length > 0) {
+    body.tools = tools.slice(0, 16);
+    body.tool_choice = toolChoice ?? 'auto';
   }
   Object.defineProperties(body, {
     omittedTurns: { value: budgeted.omittedTurns, enumerable: false },
@@ -1339,6 +1490,10 @@ export function sanitizeUserPreferences(raw) {
     expandThinking: r.expandThinking === true,
     compactDensity: r.compactDensity === true,
     zenMode: r.zenMode === true,
+    theme: ['dark', 'light', 'contrast'].includes(r.theme) ? r.theme : 'dark',
+    fontSize: ['small', 'medium', 'large'].includes(r.fontSize) ? r.fontSize : 'medium',
+    syncChats: r.syncChats === true,
+    toolsEnabled: r.toolsEnabled === true,
   };
 }
 
@@ -1408,6 +1563,518 @@ export function badgeForMessage(m) {
 
 
 
+let branchIdCounter = 0;
+
+function nextBranchId(thread) {
+  branchIdCounter += 1;
+  const existing = new Set((Array.isArray(thread?.branches) ? thread.branches : []).map((b) => b?.id));
+  let candidate = `br-${Date.now().toString(36)}-${branchIdCounter.toString(36)}`;
+  let suffix = 1;
+  while (existing.has(candidate)) candidate = `br-${Date.now().toString(36)}-${branchIdCounter.toString(36)}-${suffix++}`;
+  return candidate;
+}
+
+function cloneBranchMessages(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  return list.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    if (typeof structuredClone === 'function') {
+      try { return structuredClone(m); } catch { /* fall back to JSON below */ }
+    }
+    return JSON.parse(JSON.stringify(m));
+  });
+}
+
+export function syncActiveBranchSnapshot(thread) {
+  if (!thread || typeof thread !== 'object') return thread;
+  if (!Array.isArray(thread.branches)) return thread;
+  const active = thread.branches.find((b) => b && b.id === thread.activeBranchId);
+  if (active) active.messages = Array.isArray(thread.messages) ? thread.messages : [];
+  return thread;
+}
+
+export function ensureBranches(thread) {
+  if (!thread || typeof thread !== 'object') return thread;
+  if (!Array.isArray(thread.messages)) thread.messages = [];
+  const raw = Array.isArray(thread.branches) ? thread.branches : [];
+  const branches = [];
+  const seen = new Set();
+  for (const b of raw) {
+    if (!b || typeof b !== 'object' || typeof b.id !== 'string' || !b.id || seen.has(b.id)) continue;
+    seen.add(b.id);
+    branches.push({
+      ...b,
+      id: b.id.slice(0, 80),
+      name: cleanBranchName(b.name, `Branch ${branches.length + 1}`),
+      createdAt: Number.isFinite(b.createdAt) ? b.createdAt : (Number.isFinite(thread.updatedAt) ? thread.updatedAt : Date.now()),
+      messages: Array.isArray(b.messages) ? b.messages : [],
+    });
+    if (branches.length >= 20) break;
+  }
+  if (!branches.length) {
+    branches.push({
+      id: nextBranchId(thread),
+      name: 'Main',
+      createdAt: Number.isFinite(thread.updatedAt) ? thread.updatedAt : Date.now(),
+      messages: thread.messages,
+    });
+  }
+  thread.branches = branches;
+  if (!branches.some((b) => b.id === thread.activeBranchId)) thread.activeBranchId = branches[0].id;
+  syncActiveBranchSnapshot(thread);
+  return thread;
+}
+
+export function forkThreadBranch(thread, keepCount, name = '') {
+  if (!thread || typeof thread !== 'object') return null;
+  ensureBranches(thread);
+  syncActiveBranchSnapshot(thread);
+  const len = thread.messages.length;
+  const numericKeep = Number(keepCount);
+  const keep = Number.isFinite(numericKeep) ? Math.max(0, Math.min(len, Math.floor(numericKeep))) : len;
+  const slice = cloneBranchMessages(thread.messages.slice(0, keep));
+  const branch = {
+    id: nextBranchId(thread),
+    name: cleanBranchName(name, `Branch ${thread.branches.length + 1}`),
+    createdAt: Date.now(),
+    messages: slice,
+  };
+  thread.branches.push(branch);
+  while (thread.branches.length > 20) {
+    const dropIdx = thread.branches.findIndex((b) => b.id !== branch.id);
+    if (dropIdx === -1) break;
+    thread.branches.splice(dropIdx, 1);
+  }
+  thread.activeBranchId = branch.id;
+  thread.messages = slice;
+  return branch;
+}
+
+export function switchChatBranch(thread, branchId) {
+  if (!thread || typeof thread !== 'object') return false;
+  ensureBranches(thread);
+  const target = thread.branches.find((b) => b.id === branchId);
+  if (!target) return false;
+  if (target.id === thread.activeBranchId) return true;
+  syncActiveBranchSnapshot(thread);
+  thread.activeBranchId = target.id;
+  thread.messages = cloneBranchMessages(target.messages);
+  target.messages = thread.messages;
+  thread.updatedAt = Date.now();
+  return true;
+}
+
+export function renameChatBranch(thread, branchId, name) {
+  if (!thread || typeof thread !== 'object') return false;
+  ensureBranches(thread);
+  const clean = typeof name === 'string' ? name.trim() : '';
+  if (!clean || [...clean].length < 1 || [...clean].length > 60) return false;
+  const target = thread.branches.find((b) => b.id === branchId);
+  if (!target) return false;
+  target.name = clean;
+  thread.updatedAt = Date.now();
+  return true;
+}
+
+export function deleteChatBranch(thread, branchId) {
+  if (!thread || typeof thread !== 'object') return false;
+  ensureBranches(thread);
+  if (thread.branches.length <= 1) return false;
+  const idx = thread.branches.findIndex((b) => b.id === branchId);
+  if (idx === -1) return false;
+  const wasActive = branchId === thread.activeBranchId;
+  thread.branches.splice(idx, 1);
+  if (wasActive) {
+    const neighbor = thread.branches[Math.min(idx, thread.branches.length - 1)];
+    thread.activeBranchId = neighbor.id;
+    thread.messages = cloneBranchMessages(neighbor.messages);
+    neighbor.messages = thread.messages;
+  }
+  thread.updatedAt = Date.now();
+  return true;
+}
+
+export function evaluateMathExpression(expr) {
+  const raw = String(expr ?? '').trim();
+  if (!raw || raw.length > 200) throw new Error('Expression must be between 1 and 200 characters.');
+  if (!/^[0-9eE+\-*/%^().\s]+$/.test(raw)) {
+    throw new Error('Only arithmetic numbers and + - * / % ^ ( ) operators are allowed');
+  }
+  const tokens = [];
+  let pos = 0;
+  while (pos < raw.length) {
+    const ch = raw[pos];
+    if (/\s/.test(ch)) { pos += 1; continue; }
+    if ('+-*/%^()'.includes(ch)) { tokens.push({ type: ch }); pos += 1; continue; }
+    const m = raw.slice(pos).match(/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/);
+    if (!m) throw new Error('Invalid number in expression');
+    tokens.push({ type: 'num', value: Number(m[0]) });
+    pos += m[0].length;
+  }
+  if (!tokens.length) throw new Error('Expression is empty');
+  let idx = 0;
+  const peek = () => tokens[idx]?.type;
+  const consume = (type) => {
+    if (tokens[idx]?.type !== type) throw new Error(`Expected ${type} in expression`);
+    idx += 1;
+  };
+  const finite = (n) => {
+    if (!Number.isFinite(n)) throw new Error('Math result is not finite (division by zero or overflow)');
+    return n;
+  };
+
+  const parsePrimary = () => {
+    if (peek() === 'num') { const v = tokens[idx++].value; return v; }
+    if (peek() === '(') {
+      consume('(');
+      const v = parseExpression();
+      consume(')');
+      return v;
+    }
+    throw new Error('Expected a number or parenthesis');
+  };
+  const parsePower = () => {
+    const base = parsePrimary();
+    if (peek() === '^') {
+      consume('^');
+      const exp = parseUnary();
+      return finite(Math.pow(base, exp));
+    }
+    return base;
+  };
+  const parseUnary = () => {
+    if (peek() === '+') { consume('+'); return parseUnary(); }
+    if (peek() === '-') { consume('-'); return finite(-parseUnary()); }
+    return parsePower();
+  };
+  const parseTerm = () => {
+    let left = parseUnary();
+    while (peek() === '*' || peek() === '/' || peek() === '%') {
+      const op = tokens[idx++].type;
+      const right = parseUnary();
+      left = finite(op === '*' ? left * right : (op === '/' ? left / right : left % right));
+    }
+    return left;
+  };
+  function parseExpression() {
+    let left = parseTerm();
+    while (peek() === '+' || peek() === '-') {
+      const op = tokens[idx++].type;
+      const right = parseTerm();
+      left = finite(op === '+' ? left + right : left - right);
+    }
+    return left;
+  }
+
+  const result = parseExpression();
+  if (idx !== tokens.length) throw new Error('Unexpected trailing tokens in expression');
+  return finite(result);
+}
+
+export const BUILTIN_TOOL_DEFINITIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'calculator',
+      description: 'Evaluate an arithmetic expression using +, -, *, /, %, ^ and parentheses.',
+      parameters: {
+        type: 'object',
+        properties: { expression: { type: 'string', description: 'Arithmetic expression, e.g. (12 + 8) * 3' } },
+        required: ['expression'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_current_time',
+      description: 'Get the current server/browser date and time in ISO 8601 format.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search the web for current information and return titles, URLs, and snippets.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string', description: 'Search query' } },
+        required: ['query'],
+      },
+    },
+  },
+];
+
+export async function executeBuiltinTool(name, argsJson = '{}', fetchImpl = globalThis.fetch) {
+  let args = {};
+  if (typeof argsJson === 'string' && argsJson.trim()) {
+    try {
+      args = JSON.parse(argsJson);
+    } catch {
+      throw new Error('Invalid tool arguments JSON');
+    }
+  } else if (argsJson && typeof argsJson === 'object') {
+    args = argsJson;
+  }
+  if (!args || typeof args !== 'object') args = {};
+
+  if (name === 'calculator') {
+    const val = evaluateMathExpression(String(args.expression ?? ''));
+    return String(val);
+  }
+  if (name === 'get_current_time') {
+    const now = new Date();
+    return JSON.stringify({ iso: now.toISOString(), unixMs: now.getTime() });
+  }
+  if (name === 'web_search') {
+    const query = String(args.query ?? '').trim().slice(0, 400);
+    if (!query) throw new Error('Search query is required');
+    if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable for web search');
+    const r = await fetchImpl('/ui-api/tools/web_search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, max_results: 5 }),
+    });
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(errorMessageFromPayloadPure(data, r.status, 'Web search failed'));
+    const results = Array.isArray(data?.results) ? data.results.slice(0, 5) : [];
+    if (!results.length) return 'No web search results found.';
+    return results.map((item, i) => {
+      const title = String(item?.title || `Result ${i + 1}`).slice(0, 200);
+      const url = String(item?.url || '').slice(0, 1000);
+      const snippet = String(item?.content || '').slice(0, 600);
+      return `[${i + 1}] ${title}\nURL: ${url}\n${snippet}`;
+    }).join('\n\n');
+  }
+  throw new Error(`Unknown tool: ${String(name)}`);
+}
+
+function errorMessageFromPayloadPure(data, status, fallback) {
+  const msg = data?.error?.message || data?.message;
+  return typeof msg === 'string' && msg ? msg : `${fallback} (HTTP ${status})`;
+}
+
+export const PROMPTS_STORAGE_KEY = 'cowabunga:prompt-library:v1';
+
+export function sanitizePromptLibrary(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const out = [];
+  const indexByName = new Map();
+  for (let i = 0; i < list.length && out.length < 100; i += 1) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name ?? '').trim().toLowerCase();
+    const template = typeof item.template === 'string' ? item.template.slice(0, 8000) : '';
+    if (!/^[a-z0-9_-]{1,40}$/.test(name) || !template.trim()) continue;
+    const id = typeof item.id === 'string' && item.id ? item.id.slice(0, 80) : `prompt-${out.length + 1}-${name}`;
+    const clean = { id, name, template };
+    if (indexByName.has(name)) out[indexByName.get(name)] = clean;
+    else {
+      indexByName.set(name, out.length);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export function loadPromptLibrary(storage) {
+  try {
+    const raw = storage?.getItem?.(PROMPTS_STORAGE_KEY);
+    return raw ? sanitizePromptLibrary(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePromptLibrary(storage, list) {
+  const clean = sanitizePromptLibrary(list);
+  try { storage?.setItem?.(PROMPTS_STORAGE_KEY, JSON.stringify(clean)); } catch { /* quota or denied */ }
+  return clean;
+}
+
+export function expandPromptTemplate(template, input) {
+  const t = String(template ?? '');
+  const inp = String(input ?? '');
+  if (t.includes('{{input}}')) return t.replaceAll('{{input}}', inp);
+  return inp.trim() ? `${t}\n\n${inp}` : t;
+}
+
+export function matchPromptTemplate(text, library) {
+  const rawText = String(text ?? '');
+  const m = rawText.trim().match(/^\/([a-zA-Z0-9_-]{1,40})(?:\s+([\s\S]*))?$/);
+  if (!m) return { matched: false, text: rawText };
+  const name = m[1].toLowerCase();
+  const item = (Array.isArray(library) ? library : []).find((p) => String(p?.name || '').toLowerCase() === name);
+  if (!item) return { matched: false, text: rawText };
+  return { matched: true, expanded: expandPromptTemplate(item.template, m[2] ?? ''), name: item.name };
+}
+
+export function expandSlashCommand(text, library) {
+  return matchPromptTemplate(text, library);
+}
+
+export const PARAM_PRESETS_STORAGE_KEY = 'cowabunga:param-presets:v1';
+
+export const BUILTIN_PARAM_PRESETS = [
+  {
+    id: 'builtin-coding',
+    name: 'Coding',
+    builtin: true,
+    values: { temperature: 0.2, topP: 0.9, topK: 20, frequencyPenalty: 0.1, presencePenalty: 0, maxTokens: 4096, reasoningEffort: 'high' },
+  },
+  {
+    id: 'builtin-creative',
+    name: 'Creative',
+    builtin: true,
+    values: { temperature: 1.0, topP: 0.95, topK: 40, presencePenalty: 0.6 },
+  },
+  {
+    id: 'builtin-balanced',
+    name: 'Balanced',
+    builtin: true,
+    values: { temperature: 0.7, topP: 0.9, topK: 40 },
+  },
+  {
+    id: 'builtin-deterministic',
+    name: 'Deterministic',
+    builtin: true,
+    values: { temperature: 0, topP: 1, topK: 1, seed: 0 },
+  },
+  {
+    id: 'builtin-rag-cite',
+    name: 'RAG with citations',
+    builtin: true,
+    values: { temperature: 0.1, topP: 0.8, topK: 10 },
+  },
+];
+
+export function sanitizeParamPresetValues(values) {
+  const r = values && typeof values === 'object' && !Array.isArray(values) ? values : {};
+  const out = {};
+  const numInRange = (key, min, max, integer) => {
+    if (!Object.prototype.hasOwnProperty.call(r, key)) return;
+    const v = r[key];
+    if (v === '' || v === null || v === undefined) return;
+    const n = Number(v);
+    if (!Number.isFinite(n) || (integer && !Number.isInteger(n)) || n < min || n > max) return;
+    out[key] = n;
+  };
+  numInRange('maxTokens', 1, 32768, true);
+  numInRange('temperature', 0, 2, false);
+  numInRange('topP', 0, 1, false);
+  if (out.topP === 0) delete out.topP;
+  numInRange('topK', 0, 200, true);
+  numInRange('frequencyPenalty', -2, 2, false);
+  numInRange('presencePenalty', -2, 2, false);
+  numInRange('seed', 0, 4294967295, true);
+  if (typeof r.reasoningEffort === 'string' && VALID_REASONING_EFFORTS.includes(r.reasoningEffort)) {
+    out.reasoningEffort = r.reasoningEffort;
+  }
+  if (r.stop !== undefined && r.stop !== null) {
+    const st = validateStopSequences(r.stop);
+    if (st.valid) out.stop = st.sequences.join('\n');
+  }
+  return out;
+}
+
+function sanitizeCustomPreset(raw, index) {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name ?? '').trim().slice(0, 40);
+  const values = sanitizeParamPresetValues(raw.values);
+  if (!name || Object.keys(values).length === 0) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id.slice(0, 80) : `custom-${index + 1}`,
+    name,
+    values,
+    builtin: false,
+  };
+}
+
+export function loadCustomParamPresets(storage) {
+  try {
+    const raw = storage?.getItem?.(PARAM_PRESETS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (let i = 0; i < parsed.length && out.length < 30; i += 1) {
+      const p = sanitizeCustomPreset(parsed[i], i);
+      if (p) out.push(p);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomParamPresets(storage, customs) {
+  const clean = [];
+  for (let i = 0; i < (Array.isArray(customs) ? customs.length : 0) && clean.length < 30; i += 1) {
+    const p = sanitizeCustomPreset(customs[i], i);
+    if (p) clean.push(p);
+  }
+  try { storage?.setItem?.(PARAM_PRESETS_STORAGE_KEY, JSON.stringify(clean)); } catch { /* ignore */ }
+  return clean;
+}
+
+export function loadParamPresets(storage) {
+  const builtins = BUILTIN_PARAM_PRESETS.map((p) => ({ id: p.id, name: p.name, values: sanitizeParamPresetValues(p.values), builtin: true }));
+  return [...builtins, ...loadCustomParamPresets(storage)];
+}
+
+export function mergeServerAndLocalThreads(localThreads, serverThreads, tombstoneIds = []) {
+  const tombstones = new Set((Array.isArray(tombstoneIds) ? tombstoneIds : []).map((id) => String(id)));
+  const byId = new Map();
+  const consider = (item) => {
+    if (!item || typeof item.id !== 'string' || !item.id || tombstones.has(item.id)) return;
+    const clean = sanitizeStoredThread(item, typeof item.model === 'string' ? item.model : '');
+    if (!clean) return;
+    const prev = byId.get(clean.id);
+    if (!prev || clean.updatedAt > prev.updatedAt) byId.set(clean.id, clean);
+  };
+  (Array.isArray(localThreads) ? localThreads : []).forEach(consider);
+  (Array.isArray(serverThreads) ? serverThreads : []).forEach(consider);
+  return Array.from(byId.values())
+    .sort((a, b) => (b.updatedAt - a.updatedAt) || String(a.id).localeCompare(String(b.id)))
+    .slice(0, 50);
+}
+
+export function planSyncBatches(threads, maxBytes = 1_500_000, maxCount = 10) {
+  const list = Array.isArray(threads) ? threads : [];
+  const maxB = Number(maxBytes) > 0 ? Number(maxBytes) : 1_500_000;
+  const maxC = Math.max(1, Number(maxCount) || 10);
+  const batches = [];
+  let current = [];
+  for (const t of list) {
+    const candidate = [...current, t];
+    const candidateBytes = JSON.stringify({ threads: candidate }).length;
+    if (current.length > 0 && (candidate.length > maxC || candidateBytes > maxB)) {
+      batches.push(current);
+      current = [t];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
+export function isVisionModel(modelId, modelMetaMap) {
+  const id = String(modelId ?? '');
+  if (!id) return false;
+  if (modelMetaMap instanceof Set && modelMetaMap.has(id)) return true;
+  let meta = null;
+  if (modelMetaMap instanceof Map) meta = modelMetaMap.get(id) || null;
+  else if (modelMetaMap && typeof modelMetaMap === 'object') {
+    meta = modelMetaMap[id] || (modelMetaMap.id === id || Array.isArray(modelMetaMap.capabilities) ? modelMetaMap : null);
+  }
+  if (meta) {
+    if (meta.vision === true || meta.meta?.vision === true) return true;
+    if (Array.isArray(meta.capabilities) && meta.capabilities.some((c) => String(c).toLowerCase() === 'vision')) return true;
+  }
+  return /vl|vision|llava|pixtral|internvl|minicpm-v|qwen.*-v/i.test(id);
+}
+
 function jsonStringLength(str) {
   const s = String(str);
   let len = 2;
@@ -1452,6 +2119,17 @@ function jsonLengthOf(v) {
 const VALID_MESSAGE_STATUSES = new Set(['complete', 'stopped', 'interrupted', 'error', 'truncated', 'sent']);
 export const MAX_PERSIST_MESSAGES_PER_THREAD = 50_000;
 
+function toolLogSummaryString(entry) {
+  if (typeof entry === 'string') return entry.slice(0, 600);
+  if (entry && typeof entry === 'object') {
+    const name = String(entry.name || 'tool').slice(0, 80);
+    const args = String(entry.argsPreview ?? entry.arguments ?? '').slice(0, 180);
+    const res = String(entry.resultPreview ?? entry.result ?? '').slice(0, 320);
+    return `${name}(${args}) -> ${res}`.slice(0, 600);
+  }
+  return '';
+}
+
 function sanitizeStoredMessage(m) {
   if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string') return null;
   let status = m.status === 'streaming'
@@ -1467,13 +2145,40 @@ function sanitizeStoredMessage(m) {
   if (m.usage && typeof m.usage === 'object') clean.usage = m.usage;
   if (m.retryable === true) clean.retryable = true;
   if (Number.isInteger(m.omittedTurns) && m.omittedTurns > 0) clean.omittedTurns = m.omittedTurns;
+  if (Array.isArray(m.toolLog) && m.toolLog.length) {
+    const logs = m.toolLog.map(toolLogSummaryString).filter(Boolean).slice(0, 20);
+    if (logs.length) clean.toolLog = logs;
+  }
+  if (Array.isArray(m.sources) && m.sources.length) {
+    const sources = [];
+    for (const s of m.sources.slice(0, 10)) {
+      if (!s || typeof s !== 'object') continue;
+      const name = String(s.name || s.doc_name || s.docName || '').slice(0, 200);
+      if (!name) continue;
+      const item = { name };
+      if (typeof s.url === 'string' && s.url) item.url = s.url.slice(0, 1000);
+      const snippet = typeof s.snippet === 'string' ? s.snippet : (typeof s.text === 'string' ? s.text : '');
+      if (snippet) item.snippet = snippet.slice(0, 500);
+      sources.push(item);
+    }
+    if (sources.length) clean.sources = sources;
+  }
+  if (Array.isArray(m.imageNames) && m.imageNames.length) {
+    const names = m.imageNames.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.slice(0, 200)).slice(0, 8);
+    if (names.length) clean.imageNames = names;
+  }
   if (status === 'interrupted' && !clean.badge) clean.badge = 'Incomplete / interrupted';
   if (status === 'stopped' && !clean.badge) clean.badge = 'Stopped by user';
   if (status === 'truncated' && !clean.badge) clean.badge = 'Truncated (length limit)';
   return clean;
 }
 
-function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAGES_PER_THREAD) {
+function cleanBranchName(raw, fallback) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return s ? s.slice(0, 60) : fallback;
+}
+
+function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAGES_PER_THREAD, nonActiveBudget = 280_000) {
   if (!t || typeof t.id !== 'string' || !t.id) return null;
   const rawMsgs = Array.isArray(t.messages) ? t.messages : [];
   const windowed = rawMsgs.length > maxMessages ? rawMsgs.slice(rawMsgs.length - maxMessages) : rawMsgs;
@@ -1494,14 +2199,84 @@ function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAG
     }
   }
 
+  const updatedAt = Number.isFinite(t.updatedAt) ? t.updatedAt : Date.now();
+  const rawBranches = Array.isArray(t.branches) ? t.branches : [];
+  const rawActiveId = typeof t.activeBranchId === 'string' ? t.activeBranchId : '';
+  const branchCandidates = [];
+  const seenBranchIds = new Set();
+  for (let i = 0; i < rawBranches.length && branchCandidates.length < 20; i += 1) {
+    const b = rawBranches[i];
+    if (!b || typeof b !== 'object') continue;
+    let id = typeof b.id === 'string' && b.id.trim() ? b.id.trim().slice(0, 80) : `branch-${i + 1}`;
+    if (seenBranchIds.has(id)) id = `${id.slice(0, 70)}-${i + 1}`;
+    seenBranchIds.add(id);
+    branchCandidates.push({
+      raw: b,
+      id,
+      name: cleanBranchName(b.name, branchCandidates.length === 0 ? 'Main' : `Branch ${i + 1}`),
+      createdAt: Number.isFinite(b.createdAt) ? b.createdAt : (Number.isFinite(t.updatedAt) ? t.updatedAt : 1),
+    });
+  }
+
+  let activeBranchId = branchCandidates.some((b) => b.id === rawActiveId) ? rawActiveId : (branchCandidates[0]?.id || 'branch-1');
+  if (!branchCandidates.some((b) => b.id === activeBranchId)) {
+    branchCandidates.push({ raw: { messages: [] }, id: activeBranchId, name: 'Main', createdAt: updatedAt || 1 });
+  }
+
+  const nonActiveBranches = branchCandidates
+    .filter((cand) => cand.id !== activeBranchId)
+    .map((cand) => {
+      const rawBranchMsgs = Array.isArray(cand.raw?.messages) ? cand.raw.messages : [];
+      const winMsgs = rawBranchMsgs.slice(-500).map(sanitizeStoredMessage).filter(Boolean);
+      const msgLens = winMsgs.map((m) => jsonLengthOf(m));
+      const suffixSums = new Array(msgLens.length + 1);
+      suffixSums[msgLens.length] = 0;
+      for (let i = msgLens.length - 1; i >= 0; i -= 1) suffixSums[i] = suffixSums[i + 1] + msgLens[i];
+      const shellLen = jsonLengthOf({ id: cand.id, name: cand.name, createdAt: cand.createdAt, messages: [] });
+      return { cand, winMsgs, msgLens, suffixSums, shellLen };
+    });
+  const nonActiveFixed = nonActiveBranches.reduce((acc, b) => acc + b.shellLen, 0) + Math.max(0, nonActiveBranches.length - 1);
+  const nonActiveMsgPool = Math.max(0, Number(nonActiveBudget) - nonActiveFixed);
+  const perBranchMsgChars = nonActiveBranches.length ? Math.floor(nonActiveMsgPool / nonActiveBranches.length) : 0;
+  const branchById = new Map();
+  branchById.set(activeBranchId, { id: activeBranchId, name: branchCandidates.find((b) => b.id === activeBranchId).name, createdAt: branchCandidates.find((b) => b.id === activeBranchId).createdAt, messages });
+  for (const entry of nonActiveBranches) {
+    const start = cutIndexForBudget(entry.msgLens, entry.suffixSums, perBranchMsgChars);
+    branchById.set(entry.cand.id, {
+      id: entry.cand.id,
+      name: entry.cand.name,
+      createdAt: entry.cand.createdAt,
+      messages: entry.winMsgs.slice(start),
+    });
+  }
+  const branches = branchCandidates.map((cand) => branchById.get(cand.id));
+
+  const cleanFolder = typeof t.folder === 'string' ? t.folder.trim().slice(0, 60) : '';
+  const attachedDocIds = [];
+  if (Array.isArray(t.attachedDocIds)) {
+    for (const id of t.attachedDocIds) {
+      const s = typeof id === 'string' ? id.trim().slice(0, 80) : '';
+      if (s && !attachedDocIds.includes(s)) attachedDocIds.push(s);
+      if (attachedDocIds.length >= 50) break;
+    }
+  }
+
   return {
-    id: t.id,
+    id: t.id.slice(0, 80),
     title: typeof t.title === 'string' && t.title.trim() ? t.title.slice(0, 100) : 'Saved chat',
-    model: typeof t.model === 'string' && t.model ? t.model : fallbackModel,
-    updatedAt: Number.isFinite(t.updatedAt) ? t.updatedAt : Date.now(),
+    model: typeof t.model === 'string' && t.model ? t.model.slice(0, 200) : fallbackModel,
+    updatedAt,
     systemPrompt: typeof t.systemPrompt === 'string' ? t.systemPrompt.slice(0, 8000) : '',
     params: sanitizeChatParams(t.params),
     messages,
+    branches,
+    activeBranchId,
+    pinned: t.pinned === true,
+    folder: cleanFolder,
+    tags: sanitizeTags(t.tags),
+    attachedDocIds,
+    ragEnabled: t.ragEnabled === true,
+    toolsEnabled: t.toolsEnabled === true,
   };
 }
 
@@ -1525,8 +2300,14 @@ function cutIndexForBudget(msgLengths, suffixSums, msgBudgetChars) {
 
 export function serializeThreads(threads, activeThreadId, { maxThreads = 50, maxChars = 1_500_000, maxMessagesPerThread = MAX_PERSIST_MESSAGES_PER_THREAD } = {}) {
   const cap = Math.max(1000, Number(maxChars) || 1_500_000);
-  const sanitized = (Array.isArray(threads) ? threads : [])
-    .map((t) => sanitizeStoredThread(t, '', maxMessagesPerThread))
+  const rawList = Array.isArray(threads) ? threads : [];
+  const expectedThreadCount = Math.max(1, Math.min(maxThreads, rawList.length));
+  const perThreadNonActiveBudget = Math.min(
+    280_000,
+    Math.max(0, Math.floor((Math.max(0, cap - 200) / expectedThreadCount) * 0.35)),
+  );
+  const sanitized = rawList
+    .map((t) => sanitizeStoredThread(t, '', maxMessagesPerThread, perThreadNonActiveBudget))
     .filter(Boolean)
     .slice(-maxThreads);
 
@@ -1543,7 +2324,8 @@ export function serializeThreads(threads, activeThreadId, { maxThreads = 50, max
     const suffixSums = new Array(msgLengths.length + 1);
     suffixSums[msgLengths.length] = 0;
     for (let i = msgLengths.length - 1; i >= 0; i -= 1) suffixSums[i] = suffixSums[i + 1] + msgLengths[i];
-    const baseLen = jsonLengthOf({ id: t.id, title: t.title, model: t.model, updatedAt: t.updatedAt, systemPrompt: t.systemPrompt, params: t.params, messages: [] });
+    const baseBranches = t.branches.map((b) => (b.id === t.activeBranchId ? { ...b, messages: [] } : b));
+    const baseLen = jsonLengthOf({ ...t, messages: [], branches: baseBranches });
     perThreadInfo.set(t.id, { msgLengths, suffixSums, baseLen });
   }
 
@@ -1557,11 +2339,11 @@ export function serializeThreads(threads, activeThreadId, { maxThreads = 50, max
     if (remainingChars < 200 && idx >= maxThreads) continue;
     if (remainingChars < 50) break;
     const info = perThreadInfo.get(t.id);
-    const share = Math.max(0, Math.floor(remainingChars / remainingCountByIdx(idx)) - info.baseLen - 16);
+    const share = Math.max(0, Math.floor((Math.floor(remainingChars / remainingCountByIdx(idx)) - info.baseLen - 16) / 2));
     const startIdx = cutIndexForBudget(info.msgLengths, info.suffixSums, share);
     const slice = t.messages.slice(startIdx);
     const sliceChars = (info.suffixSums[0] - info.suffixSums[startIdx]) + (slice.length > 0 ? slice.length - 1 : 0);
-    const threadChars = info.baseLen + sliceChars;
+    const threadChars = info.baseLen + 2 * sliceChars;
     remainingChars -= threadChars + 1;
     chosenIds.add(t.id);
     chosenMsgStart.set(t.id, startIdx);
@@ -1569,7 +2351,11 @@ export function serializeThreads(threads, activeThreadId, { maxThreads = 50, max
 
   const finalThreads = sanitized
     .filter((t) => chosenIds.has(t.id))
-    .map((t) => ({ ...t, messages: t.messages.slice(chosenMsgStart.get(t.id) || 0) }));
+    .map((t) => {
+      const sliced = t.messages.slice(chosenMsgStart.get(t.id) || 0);
+      const branches = t.branches.map((b) => (b.id === t.activeBranchId ? { ...b, messages: sliced } : b));
+      return { ...t, messages: sliced, branches };
+    });
   const payload = { version: STORAGE_VERSION, activeThreadId, threads: finalThreads };
   // Exactly one full-payload stringify for the bounded selection.
   return JSON.stringify(payload);
@@ -1621,12 +2407,15 @@ export function saveThreadsToStorage(storage, threads, activeThreadId) {
 }
 
 export class ChatRunController {
-  constructor({ fetchImpl, onEvent, navigate, contextWindow = DEFAULT_CONTEXT_WINDOW } = {}) {
+  constructor({ fetchImpl, onEvent, navigate, contextWindow = DEFAULT_CONTEXT_WINDOW, executeTool } = {}) {
     if (typeof fetchImpl !== 'function') throw new TypeError('ChatRunController requires fetchImpl');
     this.fetchImpl = fetchImpl;
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
     this.navigate = typeof navigate === 'function' ? navigate : null;
     this.contextWindow = Number(contextWindow) || DEFAULT_CONTEXT_WINDOW;
+    this.executeTool = typeof executeTool === 'function'
+      ? executeTool
+      : (name, argsJson) => executeBuiltinTool(name, argsJson, this.fetchImpl);
     this.activeRun = null;
     this.generation = 0;
     this.runSeq = 0;
@@ -1715,26 +2504,43 @@ export class ChatRunController {
     const prompt = typeof text === 'string' ? text.trim() : '';
     if (!prompt || !thread) return { started: false, reason: 'empty' };
     if (this.activeRun) return { started: false, reason: 'busy' };
+    if (!Array.isArray(thread.messages)) thread.messages = [];
 
     const contextWindow = Number(params.contextWindow) || this.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const systemPrompt = params.systemPrompt ?? thread.systemPrompt ?? '';
+    const toolsEnabled = Array.isArray(params.tools) && params.tools.length > 0;
+    const runImages = Array.isArray(params.images)
+      ? params.images.filter((im) => im && typeof (im.dataUrl || im.url) === 'string' && (im.dataUrl || im.url)).slice(0, 4).map((im) => ({
+          name: String(im.name || 'image').slice(0, 200),
+          dataUrl: im.dataUrl || im.url,
+        }))
+      : [];
+    const pendingUser = { role: 'user', content: prompt };
+    if (runImages.length) pendingUser.images = runImages.map((im) => ({ ...im }));
+
+    const buildBodyFor = (threadMessages, messagesOverride) => buildChatRequestBody({
+      model,
+      threadMessages,
+      systemPrompt,
+      maxTokens: params.maxTokens ?? 4096,
+      temperature: params.temperature,
+      topP: params.topP,
+      topK: params.topK,
+      frequencyPenalty: params.frequencyPenalty,
+      presencePenalty: params.presencePenalty,
+      seed: params.seed,
+      stop: params.stop,
+      reasoningEffort: params.reasoningEffort,
+      contextWindow,
+      includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
+      tools: toolsEnabled ? params.tools : null,
+      toolChoice: params.toolChoice,
+      messagesOverride: messagesOverride || null,
+    });
+
     let payload;
     try {
-      payload = buildChatRequestBody({
-        model,
-        threadMessages: [...thread.messages, { role: 'user', content: prompt }],
-        systemPrompt: params.systemPrompt ?? thread.systemPrompt ?? '',
-        maxTokens: params.maxTokens ?? 4096,
-        temperature: params.temperature,
-        topP: params.topP,
-        topK: params.topK,
-        frequencyPenalty: params.frequencyPenalty,
-        presencePenalty: params.presencePenalty,
-        seed: params.seed,
-        stop: params.stop,
-        reasoningEffort: params.reasoningEffort,
-        contextWindow,
-        includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
-      });
+      payload = buildBodyFor([...thread.messages, pendingUser], null);
     } catch (preErr) {
       const msg = preErr?.message || 'Request could not be sent locally due to validation or context size.';
       this.emit('pre-flight-error', { thread, prompt, message: msg, viewCurrent: true });
@@ -1755,6 +2561,10 @@ export class ChatRunController {
     const generation = this.generation;
     const controller = new AbortController();
     const userMsg = { role: 'user', content: prompt, status: 'sent' };
+    if (runImages.length) {
+      userMsg.images = runImages.map((im) => ({ ...im }));
+      userMsg.imageNames = runImages.map((im) => im.name);
+    }
     const run = {
       runId,
       generation,
@@ -1771,6 +2581,8 @@ export class ChatRunController {
       committedOutcome: false,
       headersReceived: false,
       userMsg,
+      toolLog: [],
+      sources: [],
     };
 
     this.activeRun = run;
@@ -1793,60 +2605,243 @@ export class ChatRunController {
     this.emit('status-announce', { text: 'Generating response', viewCurrent: true });
     this.emit('persist', { thread });
 
+    const workingMessages = payload.messages.map((m) => ({ ...m }));
+    const contextMessages = [];
+    const MAX_TOOL_ROUNDS = 3;
     let outcome = null;
 
     try {
-      const r = await this.fetchImpl(fetchUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      if (!viewCurrent()) {
-        try { await r?.body?.cancel?.(); } catch { /* ignore */ }
-      } else if (r.status === 401) {
-        try { await r.body?.cancel?.(); } catch { /* ignore */ }
-        outcome = {
-          kind: 'unauthorized',
-          status: 'unauthorized',
-          badge: null,
-          commitAssistant: false,
-          keepVisible: false,
-          removeUserBubble: true,
-          markUserError: false,
-          restorePrompt: false,
-          retryable: false,
-          incomplete: false,
-          message: 'Session expired. Redirecting to sign in...',
-          notice: null,
-        };
-      } else if (!r.ok) {
-        let errText = '';
-        try { errText = await r.text(); } catch { errText = ''; }
-        if (viewCurrent()) {
-          const formatted = formatHttpError(r.status, errText);
-          outcome = classifyStreamEnd(run.state, { preResponseError: formatted.summary });
-        }
-      } else {
-        run.headersReceived = true;
-        const reader = r.body.getReader();
+      if (typeof params.ragContext === 'string' && params.ragContext.trim()) {
+        const msg = { role: 'system', content: params.ragContext.trim().slice(0, 20000) };
+        contextMessages.push(msg);
+      }
+
+      const ragSpec = params.ragQuery || (params.ragEnabled ? { query: prompt } : null);
+      if (ragSpec && viewCurrent() && !run.stopRequested) {
         try {
-          await consumeSseReader(reader, run.state, (s) => {
-            if (viewCurrent()) this.emit('update', { runId, threadId: thread.id, state: s, model, run, viewCurrent: true });
+          const ragBody = typeof ragSpec === 'string'
+            ? { query: ragSpec.slice(0, 4000), top_k: 4 }
+            : {
+                query: String(ragSpec.query || prompt).slice(0, 4000),
+                doc_ids: Array.isArray(ragSpec.doc_ids) ? ragSpec.doc_ids.slice(0, 50) : [],
+                top_k: Number.isInteger(Number(ragSpec.top_k)) ? Math.max(1, Math.min(10, Number(ragSpec.top_k))) : 4,
+              };
+          const rr = await this.fetchImpl('/ui-api/rag/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(ragBody),
+            signal: controller.signal,
           });
-        } catch (streamErr) {
-          if (!viewCurrent()) {
-            outcome = null;
-          } else if (run.stopRequested || streamErr?.name === 'AbortError') {
-            outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
-          } else {
-            const reason = run.state.content || run.state.reasoning
-              ? (run.state.error || 'Connection interrupted during streaming')
-              : `Network error: ${streamErr?.name === 'TypeError' ? 'could not reach server' : 'stream read failed'}`;
-            outcome = classifyStreamEnd({ ...run.state, error: run.state.error || reason }, { stoppedByUser: false });
+          if (rr?.ok) {
+            const data = await rr.json().catch(() => null);
+            const results = Array.isArray(data?.results) ? data.results.slice(0, 10) : [];
+            if (results.length) {
+              let block = 'Relevant document excerpts (cite source names when used):\n';
+              for (const item of results) {
+                const docName = String(item?.doc_name || item?.name || 'Document').slice(0, 200);
+                const text = String(item?.text || '').slice(0, 2000);
+                if (!text.trim()) continue;
+                const entry = `[Source: ${docName}]\n${text}`;
+                if (block.length + entry.length > 20000) break;
+                block += `${entry}\n\n`;
+                if (run.sources.length < 10) run.sources.push({ name: docName, doc_name: docName, snippet: text.slice(0, 300) });
+              }
+              if (run.sources.length > 0 || block.length > 65) {
+                contextMessages.push({ role: 'system', content: block.trim() });
+              }
+            }
+          }
+        } catch (ragErr) {
+          if (controller.signal.aborted || run.stopRequested) throw ragErr;
+        }
+      }
+
+      if (typeof params.webSearchQuery === 'string' && params.webSearchQuery.trim() && viewCurrent() && !run.stopRequested) {
+        try {
+          const ws = await this.fetchImpl('/ui-api/tools/web_search', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: params.webSearchQuery.trim().slice(0, 400), max_results: 5 }),
+            signal: controller.signal,
+          });
+          if (ws?.ok) {
+            const data = await ws.json().catch(() => null);
+            const results = Array.isArray(data?.results) ? data.results.slice(0, 5) : [];
+            if (results.length) {
+              let block = `Web search results (cite titles or URLs when used):\n`;
+              for (const item of results) {
+                const title = String(item?.title || 'Result').slice(0, 200);
+                const url = String(item?.url || '').slice(0, 1000);
+                const snippet = String(item?.content || '').slice(0, 600);
+                block += `- ${title} (${url}): ${snippet}\n`;
+                if (run.sources.length < 10) run.sources.push({ name: title, url, snippet });
+              }
+              contextMessages.push({ role: 'system', content: block.trim() });
+            }
+          }
+        } catch (wsErr) {
+          if (controller.signal.aborted || run.stopRequested) throw wsErr;
+        }
+      }
+
+      if (contextMessages.length) {
+        let insertAt = 0;
+        while (insertAt < workingMessages.length && workingMessages[insertAt].role === 'system') insertAt += 1;
+        workingMessages.splice(insertAt, 0, ...contextMessages);
+      }
+
+      let roundIndex = 0;
+      let toolRoundsExecuted = 0;
+      while (outcome === null) {
+        if (!viewCurrent()) break;
+        if (run.stopRequested || controller.signal.aborted) {
+          outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
+          break;
+        }
+
+        let roundPayload = payload;
+        if (roundIndex > 0 || contextMessages.length > 0) {
+          try {
+            roundPayload = buildBodyFor(null, workingMessages);
+          } catch (budgetErr) {
+            if (contextMessages.length > 0) {
+              for (const cm of contextMessages) {
+                const ci = workingMessages.indexOf(cm);
+                if (ci !== -1) workingMessages.splice(ci, 1);
+              }
+              contextMessages.length = 0;
+            }
+            try {
+              roundPayload = buildBodyFor(null, workingMessages);
+            } catch (budgetErr2) {
+              outcome = classifyStreamEnd(run.state, { preResponseError: budgetErr2?.message || budgetErr?.message || 'Context budget exceeded' });
+              break;
+            }
           }
         }
-        if (outcome === null && viewCurrent()) {
+
+        const roundStartContentLen = run.state.content.length;
+        run.state.sawDone = false;
+        run.state.sawFinishReason = false;
+        run.state.finishReason = null;
+        run.state.error = null;
+        run.state.toolCalls = [];
+
+        let r;
+        try {
+          r = await this.fetchImpl(fetchUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(roundPayload),
+            signal: controller.signal,
+          });
+        } catch (fetchErr) {
+          throw fetchErr;
+        }
+
+        if (!viewCurrent()) {
+          try { await r?.body?.cancel?.(); } catch { /* ignore */ }
+          break;
+        } else if (r.status === 401) {
+          try { await r.body?.cancel?.(); } catch { /* ignore */ }
+          outcome = {
+            kind: 'unauthorized',
+            status: 'unauthorized',
+            badge: null,
+            commitAssistant: false,
+            keepVisible: false,
+            removeUserBubble: true,
+            markUserError: false,
+            restorePrompt: false,
+            retryable: false,
+            incomplete: false,
+            message: 'Session expired. Redirecting to sign in...',
+            notice: null,
+          };
+        } else if (!r.ok) {
+          let errText = '';
+          try { errText = await r.text(); } catch { errText = ''; }
+          if (viewCurrent()) {
+            const formatted = formatHttpError(r.status, errText);
+            outcome = classifyStreamEnd(run.state, { preResponseError: formatted.summary });
+          }
+        } else {
+          run.headersReceived = true;
+          const reader = r.body.getReader();
+          try {
+            await consumeSseReader(reader, run.state, (s) => {
+              if (viewCurrent()) this.emit('update', { runId, threadId: thread.id, state: s, model, run, viewCurrent: true });
+            });
+          } catch (streamErr) {
+            if (!viewCurrent()) {
+              outcome = null;
+            } else if (run.stopRequested || streamErr?.name === 'AbortError') {
+              outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
+            } else {
+              const reason = run.state.content || run.state.reasoning
+                ? (run.state.error || 'Connection interrupted during streaming')
+                : `Network error: ${streamErr?.name === 'TypeError' ? 'could not reach server' : 'stream read failed'}`;
+              outcome = classifyStreamEnd({ ...run.state, error: run.state.error || reason }, { stoppedByUser: false });
+            }
+          }
+          if (outcome !== null || !viewCurrent()) break;
+
+          const hardStreamError = Boolean(run.state.error) || (!run.state.sawDone && !run.state.sawFinishReason);
+          const roundToolCalls = Array.isArray(run.state.toolCalls)
+            ? run.state.toolCalls.filter((tc) => tc && tc.function && typeof tc.function.name === 'string' && tc.function.name.trim()).slice(0, 4)
+            : [];
+          if (!hardStreamError && !run.stopRequested && toolsEnabled && roundToolCalls.length > 0 && toolRoundsExecuted < MAX_TOOL_ROUNDS) {
+            const roundContent = run.state.content.slice(roundStartContentLen);
+            const cleanedToolCalls = [];
+            const toolResultMsgs = [];
+            const roundLogs = [];
+            for (let i = 0; i < roundToolCalls.length; i += 1) {
+              if (!viewCurrent() || run.stopRequested) break;
+              const tc = roundToolCalls[i];
+              const callId = String(tc.id || `call_${runId}_${roundIndex}_${i}`).slice(0, 128);
+              const name = tc.function.name.trim().slice(0, 64);
+              const argsJson = (typeof tc.function.arguments === 'string' && tc.function.arguments.trim() ? tc.function.arguments : '{}').slice(0, 16000);
+              cleanedToolCalls.push({ id: callId, type: 'function', function: { name, arguments: argsJson } });
+              let resultText = '';
+              try {
+                resultText = String(await this.executeTool(name, argsJson));
+              } catch (toolErr) {
+                resultText = `Tool error: ${toolErr?.message || 'tool execution failed'}`;
+              }
+              resultText = resultText.slice(0, 8000);
+              toolResultMsgs.push({ role: 'tool', tool_call_id: callId, content: resultText });
+              const summary = `${name}(${argsJson.slice(0, 180)}) -> ${resultText.slice(0, 240)}`.slice(0, 600);
+              roundLogs.push(summary);
+              this.emit('tool-call', {
+                runId,
+                thread,
+                threadId: thread.id,
+                toolCall: { id: callId, name, arguments: argsJson },
+                result: resultText.slice(0, 800),
+                toolLog: summary,
+                viewCurrent: viewCurrent(),
+              });
+            }
+            if (!viewCurrent()) break;
+            if (run.stopRequested) {
+              outcome = classifyStreamEnd(run.state, { stoppedByUser: true });
+              break;
+            }
+            workingMessages.push(
+              { role: 'assistant', content: roundContent || null, tool_calls: cleanedToolCalls },
+              ...toolResultMsgs,
+            );
+            run.toolLog.push(...roundLogs);
+            toolRoundsExecuted += 1;
+            roundIndex += 1;
+            if (run.state.content.length > roundStartContentLen) run.state.content += '\n\n';
+            run.state.sawDone = false;
+            run.state.sawFinishReason = false;
+            run.state.finishReason = null;
+            run.state.error = null;
+            run.state.toolCalls = [];
+            continue;
+          }
           outcome = classifyStreamEnd(run.state, { stoppedByUser: run.stopRequested });
         }
       }
@@ -1916,6 +2911,8 @@ export class ChatRunController {
       if (run.omittedTurns > 0) assistantMsg.omittedTurns = run.omittedTurns;
       assistantMsg.model = run.model;
       if (state.usage) assistantMsg.usage = state.usage;
+      if (Array.isArray(run.toolLog) && run.toolLog.length) assistantMsg.toolLog = run.toolLog.slice(0, 20);
+      if (Array.isArray(run.sources) && run.sources.length) assistantMsg.sources = run.sources.slice(0, 10);
       const userIdx = thread.messages.indexOf(userMsg);
       const insertAt = userIdx >= 0 ? userIdx + 1 : thread.messages.length;
       thread.messages.splice(insertAt, 0, assistantMsg);
@@ -1979,6 +2976,46 @@ export function renderAssistantBubbleInto(root, m, doc = globalThis.document, ac
   }
   root.appendChild(bodyEl);
 
+  if (Array.isArray(m.toolLog) && m.toolLog.length) {
+    for (const entry of m.toolLog.slice(0, 20)) {
+      const card = doc.createElement('div');
+      card.className = 'tool-call-card';
+      const nameEl = doc.createElement('div');
+      nameEl.className = 'tool-call-name';
+      const bodyPre = doc.createElement('div');
+      bodyPre.className = 'tool-call-body';
+      const text = toolLogSummaryString(entry);
+      const paren = text.indexOf('(');
+      if (typeof entry === 'string' && paren > 0 && text.endsWith(')')) {
+        nameEl.textContent = text.slice(0, paren);
+        bodyPre.textContent = text.slice(paren + 1, -1);
+      } else if (entry && typeof entry === 'object') {
+        nameEl.textContent = String(entry.name || 'tool').slice(0, 80);
+        bodyPre.textContent = `${String(entry.argsPreview || '')}\n${String(entry.resultPreview || '')}`.trim();
+      } else {
+        nameEl.textContent = 'Tool call';
+        bodyPre.textContent = text;
+      }
+      card.appendChild(nameEl);
+      card.appendChild(bodyPre);
+      root.appendChild(card);
+    }
+  }
+
+  if (Array.isArray(m.sources) && m.sources.length) {
+    const sourcesBox = doc.createElement('div');
+    sourcesBox.className = 'rag-sources';
+    for (const s of m.sources.slice(0, 10)) {
+      const item = doc.createElement('div');
+      item.className = 'rag-source-item';
+      const name = String(s?.name || s?.doc_name || '').slice(0, 200);
+      const snippet = String(s?.snippet || '').slice(0, 200);
+      item.textContent = snippet ? `${name}: ${snippet}` : name;
+      sourcesBox.appendChild(item);
+    }
+    root.appendChild(sourcesBox);
+  }
+
   if (m.notice) {
     const note = doc.createElement('div');
     note.className = 'turn-error-note';
@@ -2020,6 +3057,24 @@ export function renderAssistantBubbleInto(root, m, doc = globalThis.document, ac
     meta.appendChild(retryBtn);
   }
   root.appendChild(meta);
+
+  const actionsBar = doc.createElement('div');
+  actionsBar.className = 'bubble-actions';
+  const branchBtn = doc.createElement('button');
+  branchBtn.type = 'button';
+  branchBtn.className = 'bubble-action-btn';
+  branchBtn.setAttribute('data-action', 'branch');
+  branchBtn.textContent = 'Branch';
+  branchBtn.addEventListener('click', () => actions.onBranch?.(m));
+  actionsBar.appendChild(branchBtn);
+  const readBtn = doc.createElement('button');
+  readBtn.type = 'button';
+  readBtn.className = 'bubble-action-btn';
+  readBtn.setAttribute('data-action', 'read');
+  readBtn.textContent = 'Read';
+  readBtn.addEventListener('click', () => actions.onRead?.(m));
+  actionsBar.appendChild(readBtn);
+  root.appendChild(actionsBar);
   return root;
 }
 
@@ -2107,18 +3162,78 @@ export function initBrowserApp(doc = document, win = window) {
   const layoutEl = doc.querySelector('.app-layout');
   const paramsErrorEl = byId('params-error');
   const paramsDetailsEl = doc.querySelector('.params');
+  const folderFilterEl = byId('folder-filter');
+  const promptsBtn = byId('prompts-btn');
+  const promptsDialog = byId('prompts-dialog');
+  const promptsCloseBtn = byId('prompts-close');
+  const promptForm = byId('prompt-form');
+  const promptNameInput = byId('prompt-name-input');
+  const promptTemplateInput = byId('prompt-template-input');
+  const promptResetBtn = byId('prompt-reset-btn');
+  const promptSaveBtn = byId('prompt-save-btn');
+  const promptsStatusEl = byId('prompts-status');
+  const promptsListEl = byId('prompts-list');
+  const branchBarEl = byId('branch-bar');
+  const branchSelectEl = byId('branch-select');
+  const branchNewBtn = byId('branch-new-btn');
+  const branchRenameBtn = byId('branch-rename-btn');
+  const branchDeleteBtn = byId('branch-delete-btn');
+  const chatFolderInput = byId('chat-folder');
+  const chatTagsInput = byId('chat-tags');
+  const chatToolsEnabledInput = byId('chat-tools-enabled');
+  const chatRagEnabledInput = byId('chat-rag-enabled');
+  const paramPresetSelect = byId('param-preset-select');
+  const paramPresetSaveBtn = byId('param-preset-save');
+  const paramPresetDeleteBtn = byId('param-preset-delete');
+  const shareChatBtn = byId('share-chat-btn');
+  const shareLinkBox = byId('share-link-box');
+  const shareLinkValueEl = byId('share-link-value');
+  const copyShareLinkBtn = byId('copy-share-link-btn');
+  const imageAttachBtn = byId('image-attach-btn');
+  const imageFileInput = byId('image-file-input');
+  const imagePreviewStrip = byId('image-preview-strip');
+  const voiceInputBtn = byId('voice-input-btn');
+  const readLastBtn = byId('read-last-btn');
+  const webSearchBtn = byId('web-search-btn');
+  const voiceStatusEl = byId('voice-status');
+  const prefThemeSelect = byId('pref-theme');
+  const prefFontSizeSelect = byId('pref-font-size');
+  const prefSyncChatsInput = byId('pref-sync-chats');
+  const prefToolsEnabledInput = byId('pref-tools-enabled');
+  const syncChatsBtn = byId('sync-chats-btn');
+  const filesBtn = byId('files-btn');
+  const filesDialog = byId('files-dialog');
+  const filesCloseBtn = byId('files-close');
+  const fileUploadInput = byId('file-upload-input');
+  const fileUploadBtn = byId('file-upload-btn');
+  const filesStatusEl = byId('files-status');
+  const filesListEl = byId('files-list');
 
   const defaultModel = modelSelect.getAttribute('data-default-model') || modelSelect.value || '';
   const defaultContextWindow = Number(layoutEl?.getAttribute('data-context-window') || messagesEl.getAttribute('data-context-window')) || DEFAULT_CONTEXT_WINDOW;
   const modelContextSizes = new Map();
+  const modelMetaMap = new Map();
+  const modelVisionSet = new Set();
   const storage = getSafeStorage(win);
   let currentPrefs = loadUserPreferences(storage);
   const loaded = loadThreadsFromStorage(storage, defaultModel);
-  let threads = loaded.threads;
-  for (const t of threads) t.params = initialThreadParams(t, currentPrefs);
+  const threads = loaded.threads;
+  for (const t of threads) {
+    t.params = initialThreadParams(t, currentPrefs);
+    ensureBranches(t);
+  }
   let activeThreadId = loaded.activeThreadId;
   let stickToBottom = true;
   let isComposing = false;
+  let pendingImages = [];
+  let promptLibrary = loadPromptLibrary(storage);
+  let editingPromptId = null;
+  let activeRecognition = null;
+  let speechSpeaking = false;
+  let tombstoneIds = loadTombstoneIds();
+  let autoSyncTimer = null;
+  let syncInFlight = null;
+  let syncApplying = false;
 
   const runDom = new Map();
   const scheduleFrame = (fn) => {
@@ -2134,8 +3249,29 @@ export function initBrowserApp(doc = document, win = window) {
   const createLocalThread = (title = 'New chat') => {
     const t = createThread(makeLocalId(), modelSelect.value || defaultModel, title);
     t.params = defaultChatParams(currentPrefs);
+    t.toolsEnabled = currentPrefs.toolsEnabled === true;
     return t;
   };
+
+  const TOMBSTONE_STORAGE_KEY = 'cowabunga:deleted-chats:v1';
+  function loadTombstoneIds() {
+    try {
+      const raw = storage?.getItem?.(TOMBSTONE_STORAGE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string').slice(0, 200) : [];
+    } catch {
+      return [];
+    }
+  }
+  function saveTombstoneIds() {
+    try { storage?.setItem?.(TOMBSTONE_STORAGE_KEY, JSON.stringify(tombstoneIds.slice(0, 200))); } catch { /* ignore */ }
+  }
+  function recordTombstone(id) {
+    if (!id || tombstoneIds.includes(id)) return;
+    tombstoneIds.push(id);
+    if (tombstoneIds.length > 200) tombstoneIds = tombstoneIds.slice(tombstoneIds.length - 200);
+    saveTombstoneIds();
+  }
 
   const activeThread = () => {
     let t = threads.find((item) => item.id === activeThreadId);
@@ -2159,6 +3295,7 @@ export function initBrowserApp(doc = document, win = window) {
   };
   const persistNow = () => {
     persistDirty = true;
+    if (!syncApplying) scheduleAutoSync();
     if (persistScheduled) return;
     persistScheduled = true;
     const runFlush = () => {
@@ -2228,6 +3365,8 @@ export function initBrowserApp(doc = document, win = window) {
       copyHooks: copyHandler,
       onCopyText: (text, btn) => copyTextToClipboard(text, btn, doc, win.navigator),
       onRetry: (msg) => retryAssistantMessage(thread, msg),
+      onBranch: (msg) => branchFromMessage(thread, msg),
+      onRead: (msg) => speakText(msg?.content || msg?.reasoning || ''),
     });
     if (currentPrefs.expandThinking) {
       const det = root.querySelector?.('.thinking');
@@ -2238,9 +3377,26 @@ export function initBrowserApp(doc = document, win = window) {
 
   const renderUserBubbleInto = (root, m, thread) => {
     root.replaceChildren();
+    root.className = 'msg user' + (m.status === 'error' ? ' failed' : '');
     root.textContent = m.content;
+    if (Array.isArray(m.images) && m.images.length) {
+      for (const im of m.images.slice(0, 4)) {
+        const url = im?.dataUrl || im?.url || '';
+        if (!url) continue;
+        const img = doc.createElement('img');
+        img.className = 'attached-image-thumb';
+        img.src = url;
+        img.setAttribute('src', url);
+        img.setAttribute('alt', String(im.name || 'Attached image'));
+        root.appendChild(img);
+      }
+    } else if (Array.isArray(m.imageNames) && m.imageNames.length) {
+      const note = doc.createElement('div');
+      note.className = 'image-note';
+      note.textContent = `Image(s) from this session were not persisted: ${m.imageNames.join(', ')}`;
+      root.appendChild(note);
+    }
     if (m.status === 'error') {
-      root.classList.add('failed');
       const errDiv = doc.createElement('div');
       errDiv.className = 'turn-error-note';
       errDiv.textContent = m.errorMessage || 'Failed to send';
@@ -2253,6 +3409,87 @@ export function initBrowserApp(doc = document, win = window) {
       root.appendChild(retryBtn);
     }
   };
+
+  function branchFromMessage(thread, m) {
+    if (runController.isBusy()) {
+      setStatusLive('Stop the current response before branching.');
+      return false;
+    }
+    const idx = thread.messages.indexOf(m);
+    if (idx === -1) return false;
+    const branch = forkThreadBranch(thread, idx + 1);
+    if (!branch) return false;
+    renderActiveThread();
+    renderSidebar();
+    persistNow();
+    setStatusLive(`Branched into ${branch.name}`);
+    input.focus?.();
+    return true;
+  }
+
+  function openInlineUserEditor(thread, m, bubble) {
+    if (runController.isBusy()) {
+      setStatusLive('Still generating. Wait before editing a message.');
+      return;
+    }
+    if (bubble.querySelector('.inline-edit-wrap')) return;
+    const wrap = doc.createElement('div');
+    wrap.className = 'inline-edit-wrap';
+    const ta = doc.createElement('textarea');
+    ta.className = 'inline-edit-input';
+    ta.value = m.content;
+    const row = doc.createElement('div');
+    row.className = 'inline-edit-actions';
+    const saveBtn = doc.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'bubble-action-btn inline-edit-save';
+    saveBtn.textContent = 'Save & resend';
+    const cancelBtn = doc.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'bubble-action-btn inline-edit-cancel';
+    cancelBtn.textContent = 'Cancel';
+    saveBtn.addEventListener('click', () => {
+      const newText = ta.value.trim();
+      if (!newText || runController.isBusy()) return;
+      const idx = thread.messages.indexOf(m);
+      if (idx === -1) return;
+      forkThreadBranch(thread, idx);
+      renderActiveThread();
+      persistNow();
+      submitPrompt(newText);
+    });
+    cancelBtn.addEventListener('click', () => {
+      wrap.remove();
+      ta.remove();
+      input.focus?.();
+    });
+    row.appendChild(saveBtn);
+    row.appendChild(cancelBtn);
+    wrap.appendChild(ta);
+    wrap.appendChild(row);
+    bubble.appendChild(wrap);
+    ta.focus?.();
+  }
+
+  function buildUserActionBar(m, thread, bubble) {
+    const bar = doc.createElement('div');
+    bar.className = 'bubble-actions';
+    const branchBtn = doc.createElement('button');
+    branchBtn.type = 'button';
+    branchBtn.className = 'bubble-action-btn';
+    branchBtn.setAttribute('data-action', 'branch');
+    branchBtn.textContent = 'Branch';
+    branchBtn.addEventListener('click', () => branchFromMessage(thread, m));
+    const editBtn = doc.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'bubble-action-btn';
+    editBtn.setAttribute('data-action', 'edit');
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', () => openInlineUserEditor(thread, m, bubble));
+    bar.appendChild(branchBtn);
+    bar.appendChild(editBtn);
+    return bar;
+  }
 
   const retryFailedUserMessage = (thread, userMsg) => {
     if (runController.isBusy()) return Promise.resolve({ started: false, reason: 'busy' });
@@ -2298,30 +3535,81 @@ export function initBrowserApp(doc = document, win = window) {
       const hasOpt = Array.from(modelSelect.options || []).some((o) => o.value === thread.model);
       if (hasOpt) modelSelect.value = thread.model;
     }
+    renderBranchBar();
     if (!thread.messages.length) {
       messagesEl.appendChild(createPlaceholder());
       syncTurnActionsUI();
       return;
     }
     for (const m of thread.messages) {
-      const div = doc.createElement('div');
       if (m.role === 'user') {
+        const group = doc.createElement('div');
+        group.className = 'turn-group';
+        group.setAttribute('style', 'display:flex; flex-direction:column; align-items:flex-end; gap:4px; width:100%;');
+        const div = doc.createElement('div');
         div.className = 'msg user';
         renderUserBubbleInto(div, m, thread);
+        group.appendChild(div);
+        group.appendChild(buildUserActionBar(m, thread, div));
+        messagesEl.appendChild(group);
       } else {
+        const div = doc.createElement('div');
         div.className = 'msg assistant';
         paintAssistantBubble(div, m, thread);
+        messagesEl.appendChild(div);
       }
-      messagesEl.appendChild(div);
     }
     syncTurnActionsUI();
     scrollToBottomNow();
   };
 
+  function renderBranchBar() {
+    if (!branchBarEl && !branchSelectEl) return;
+    const t = activeThread();
+    ensureBranches(t);
+    branchBarEl?.classList.remove('hidden');
+    if (branchSelectEl) {
+      branchSelectEl.replaceChildren();
+      for (const b of t.branches) {
+        const opt = doc.createElement('option');
+        opt.value = b.id;
+        opt.textContent = `${b.name} (${(b.id === t.activeBranchId ? t.messages : b.messages).length})`;
+        opt.selected = b.id === t.activeBranchId;
+        branchSelectEl.appendChild(opt);
+      }
+      branchSelectEl.value = t.activeBranchId;
+    }
+    if (branchDeleteBtn) branchDeleteBtn.disabled = t.branches.length <= 1;
+  }
+
+  function renderFolderFilterOptions() {
+    if (!folderFilterEl) return;
+    const current = folderFilterEl.value || '';
+    const folders = [];
+    for (const t of threads) {
+      const f = typeof t.folder === 'string' ? t.folder.trim() : '';
+      if (f && !folders.includes(f)) folders.push(f);
+    }
+    folders.sort((a, b) => a.localeCompare(b));
+    folderFilterEl.replaceChildren();
+    const allOpt = doc.createElement('option');
+    allOpt.value = '';
+    allOpt.textContent = 'All folders';
+    folderFilterEl.appendChild(allOpt);
+    for (const f of folders) {
+      const opt = doc.createElement('option');
+      opt.value = f;
+      opt.textContent = f;
+      folderFilterEl.appendChild(opt);
+    }
+    folderFilterEl.value = folders.includes(current) ? current : '';
+  }
+
   const renderSidebar = () => {
+    renderFolderFilterOptions();
     if (!threadListEl) return;
     threadListEl.replaceChildren();
-    const visible = filterThreads(threads, threadSearchInput?.value || '');
+    const visible = organizeThreads(threads, { query: threadSearchInput?.value || '', folder: folderFilterEl?.value || '' });
     if (visible.length === 0) {
       const emptyLi = doc.createElement('li');
       emptyLi.className = 'thread-list-empty';
@@ -2331,7 +3619,7 @@ export function initBrowserApp(doc = document, win = window) {
     }
     for (const t of visible) {
       const li = doc.createElement('li');
-      li.className = 'thread-item' + (t.id === activeThreadId ? ' active' : '');
+      li.className = 'thread-item' + (t.id === activeThreadId ? ' active' : '') + (t.pinned ? ' pinned' : '');
       const openBtn = doc.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'thread-open';
@@ -2346,13 +3634,51 @@ export function initBrowserApp(doc = document, win = window) {
       renameBtn.textContent = 'Rename';
       renameBtn.setAttribute('aria-label', `Rename chat ${t.title}`);
       renameBtn.addEventListener('click', () => {
-        if (typeof win.prompt !== 'function') return;
-        const next = win.prompt('Rename chat', t.title);
-        if (typeof next === 'string' && next.trim()) {
-          t.title = next.trim().slice(0, 100);
-          persistNow();
+        if (li.querySelector('.thread-rename-input')) return;
+        const renameInput = doc.createElement('input');
+        renameInput.type = 'text';
+        renameInput.className = 'thread-rename-input';
+        renameInput.value = t.title;
+        openBtn.classList.add('hidden');
+        li.appendChild(renameInput);
+        let settled = false;
+        const finish = (commit) => {
+          if (settled) return;
+          settled = true;
+          if (commit) {
+            const next = renameInput.value.trim();
+            if (next) {
+              t.title = next.slice(0, 100);
+              persistNow();
+            }
+          }
+          renameInput.remove();
+          openBtn.classList.remove('hidden');
           renderSidebar();
-        }
+        };
+        renameInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault?.();
+            finish(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault?.();
+            finish(false);
+          }
+        });
+        renameInput.addEventListener('blur', () => finish(true));
+        renameInput.focus?.();
+        renameInput.select?.();
+      });
+
+      const pinBtn = doc.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = 'thread-action pin-toggle';
+      pinBtn.textContent = t.pinned ? 'Unpin' : 'Pin';
+      pinBtn.setAttribute('aria-pressed', String(t.pinned === true));
+      pinBtn.addEventListener('click', () => {
+        t.pinned = !t.pinned;
+        persistNow();
+        renderSidebar();
       });
 
       const delBtn = doc.createElement('button');
@@ -2363,11 +3689,13 @@ export function initBrowserApp(doc = document, win = window) {
       delBtn.addEventListener('click', () => {
         const idx = threads.indexOf(t);
         if (idx === -1) return;
+        recordTombstone(t.id);
         const wasActive = t.id === activeThreadId;
         if (wasActive) runController.cancelActiveForSwitch({ deletedThread: true, reason: 'delete' });
         threads.splice(idx, 1);
         if (wasActive) {
           clearRunDomEntries();
+          clearPendingImages();
           if (!threads.length) {
             const fresh = createLocalThread('New chat');
             threads.push(fresh);
@@ -2381,6 +3709,7 @@ export function initBrowserApp(doc = document, win = window) {
 
       li.appendChild(openBtn);
       li.appendChild(renameBtn);
+      li.appendChild(pinBtn);
       li.appendChild(delBtn);
       threadListEl.appendChild(li);
     }
@@ -2390,6 +3719,7 @@ export function initBrowserApp(doc = document, win = window) {
     if (id !== activeThreadId) {
       runController.cancelActiveForSwitch({ reason: 'switch' });
       clearRunDomEntries();
+      clearPendingImages();
       activeThreadId = id;
       flushPersistNow();
       renderActiveThread();
@@ -2430,15 +3760,43 @@ export function initBrowserApp(doc = document, win = window) {
         if (p.viewCurrent !== false) setStatusLive(p.text);
         return;
       }
+      if (type === 'tool-call') {
+        if (p.viewCurrent === false) return;
+        const entry = runDom.get(p.runId);
+        if (!entry?.outDiv) return;
+        const card = doc.createElement('div');
+        card.className = 'tool-call-card';
+        card.setAttribute('data-tool-call-id', p.toolCall?.id || '');
+        const nameEl = doc.createElement('div');
+        nameEl.className = 'tool-call-name';
+        nameEl.textContent = p.toolCall?.name || 'tool';
+        const bodyEl = doc.createElement('div');
+        bodyEl.className = 'tool-call-body';
+        bodyEl.textContent = `${p.toolCall?.arguments || ''}\n-> ${p.result || ''}`.slice(0, 1200);
+        card.appendChild(nameEl);
+        card.appendChild(bodyEl);
+        entry.outDiv.appendChild(card);
+        return;
+      }
       if (type === 'user-added') {
         if (!p.viewCurrent) return;
         removeEmptyPlaceholder(messagesEl);
+        const thread = activeThread();
+        const userWrap = doc.createElement('div');
+        userWrap.className = 'turn-group';
+        userWrap.setAttribute('style', 'display:flex; flex-direction:column; align-items:flex-end; gap:4px; width:100%;');
         const userBubble = doc.createElement('div');
         userBubble.className = 'msg user';
-        userBubble.textContent = p.message.content;
-        messagesEl.appendChild(userBubble);
+        renderUserBubbleInto(userBubble, p.message, thread);
+        const userActionsEl = buildUserActionBar(p.message, thread, userBubble);
+        userWrap.appendChild(userBubble);
+        userWrap.appendChild(userActionsEl);
+        messagesEl.appendChild(userWrap);
+        renderBranchBar();
         runDom.set(p.runId, {
           userBubble,
+          userWrap,
+          userActionsEl,
           outDiv: null,
           contentEl: null,
           textNode: null,
@@ -2581,11 +3939,14 @@ export function initBrowserApp(doc = document, win = window) {
         const wasNearBottom = isNearBottom(messagesEl);
 
         if (p.outcome.kind === 'unauthorized') {
+          if (entry?.userWrap) entry.userWrap.remove();
           entry?.userBubble?.remove();
           entry?.outDiv?.remove();
+          renderBranchBar();
           ensureEmptyState();
           if (runStatusEl) runStatusEl.textContent = '';
         } else if (p.outcome.kind === 'stopped-empty') {
+          if (entry?.userWrap) entry.userWrap.remove();
           entry?.userBubble?.remove();
           entry?.outDiv?.remove();
           input.value = restorePromptText(input.value, p.promptToRestore || '');
@@ -2606,6 +3967,7 @@ export function initBrowserApp(doc = document, win = window) {
           if (runStatusEl) runStatusEl.textContent = '';
           if (p.outcome.kind === 'stopped') input.focus();
         }
+        renderBranchBar();
         syncTurnActionsUI();
         scheduleContextMeter();
       }
@@ -2645,6 +4007,15 @@ export function initBrowserApp(doc = document, win = window) {
 
   function applyPreferences(p, applyFields) {
     layoutEl?.classList.toggle('density-compact', Boolean(p.compactDensity));
+    const themeClasses = ['theme-dark', 'theme-light', 'theme-contrast'];
+    const fontClasses = ['font-small', 'font-medium', 'font-large'];
+    const targets = [layoutEl, doc.documentElement, doc.body];
+    for (const target of targets) {
+      const cl = target?.classList;
+      if (!cl) continue;
+      cl.remove?.(...themeClasses, ...fontClasses);
+      cl.add?.(`theme-${p.theme || 'dark'}`, `font-${p.fontSize || 'medium'}`);
+    }
     if (applyFields !== false) scheduleContextMeter();
     if (composerHintEl) {
       composerHintEl.textContent = p.enterToSend
@@ -2667,6 +4038,10 @@ export function initBrowserApp(doc = document, win = window) {
     if (prefExpandThinkingInput) prefExpandThinkingInput.checked = p.expandThinking;
     if (prefCompactDensityInput) prefCompactDensityInput.checked = p.compactDensity;
     if (prefZenModeInput) prefZenModeInput.checked = p.zenMode;
+    if (prefThemeSelect) prefThemeSelect.value = p.theme;
+    if (prefFontSizeSelect) prefFontSizeSelect.value = p.fontSize;
+    if (prefSyncChatsInput) prefSyncChatsInput.checked = p.syncChats;
+    if (prefToolsEnabledInput) prefToolsEnabledInput.checked = p.toolsEnabled;
   }
 
   function readPreferencesForm() {
@@ -2680,6 +4055,10 @@ export function initBrowserApp(doc = document, win = window) {
       expandThinking: Boolean(prefExpandThinkingInput?.checked),
       compactDensity: Boolean(prefCompactDensityInput?.checked),
       zenMode: Boolean(prefZenModeInput?.checked),
+      theme: prefThemeSelect ? prefThemeSelect.value : currentPrefs.theme,
+      fontSize: prefFontSizeSelect ? prefFontSizeSelect.value : currentPrefs.fontSize,
+      syncChats: prefSyncChatsInput ? Boolean(prefSyncChatsInput.checked) : currentPrefs.syncChats,
+      toolsEnabled: prefToolsEnabledInput ? Boolean(prefToolsEnabledInput.checked) : currentPrefs.toolsEnabled,
     };
   }
 
@@ -2885,11 +4264,13 @@ export function initBrowserApp(doc = document, win = window) {
     setPrefsStatus('Defaults loaded into form. Click Save preferences to apply.', '');
   });
   preferencesSaveBtn?.addEventListener('click', () => {
+    const prevSync = currentPrefs.syncChats;
     const next = sanitizeUserPreferences(readPreferencesForm());
     currentPrefs = saveUserPreferences(storage, next);
     applyPreferences(currentPrefs, true);
     fillPreferencesForm(currentPrefs);
     setPrefsStatus('Preferences saved.', 'success');
+    if (!prevSync && currentPrefs.syncChats) syncChatsNow();
   });
 
   apiKeysBtn?.addEventListener('click', () => {
@@ -2951,6 +4332,12 @@ export function initBrowserApp(doc = document, win = window) {
     if (seedInput) seedInput.value = p.seed === null ? '' : String(p.seed);
     if (reasoningSelect) reasoningSelect.value = p.reasoningEffort;
     if (stopSequencesInput) stopSequencesInput.value = p.stop;
+    if (thread) {
+      if (chatFolderInput) chatFolderInput.value = thread.folder || '';
+      if (chatTagsInput) chatTagsInput.value = Array.isArray(thread.tags) ? thread.tags.join(', ') : '';
+      if (chatToolsEnabledInput) chatToolsEnabledInput.checked = thread.toolsEnabled === true;
+      if (chatRagEnabledInput) chatRagEnabledInput.checked = thread.ragEnabled === true;
+    }
   }
 
   function onParamFormInput() {
@@ -3086,7 +4473,7 @@ export function initBrowserApp(doc = document, win = window) {
     };
   };
 
-  const submitPrompt = (text) => {
+  const submitPrompt = (text, extraParams = {}) => {
     const validation = validateNumericSettings(readRawNumeric());
     if (!validation.valid) {
       showParamErrors(validation.errors);
@@ -3100,6 +4487,21 @@ export function initBrowserApp(doc = document, win = window) {
     thread.params = sanitizeChatParams(readParams());
     thread.model = modelSelect.value || thread.model || defaultModel;
 
+    const imagesForRun = Array.isArray(extraParams.images)
+      ? extraParams.images
+      : (pendingImages.length ? pendingImages.map((im) => ({ ...im })) : []);
+    if (imagesForRun.length > 0 && !isVisionModel(thread.model, modelMetaMap)) {
+      const msg = `Model "${thread.model || 'current'}" is text-only. Switch to a vision-capable model or remove the attached images. Your prompt and images were kept.`;
+      messagesEl.querySelector('.preflight-error')?.remove();
+      const banner = doc.createElement('div');
+      banner.className = 'preflight-error';
+      banner.setAttribute('role', 'alert');
+      banner.textContent = msg;
+      messagesEl.appendChild(banner);
+      setStatusLive(msg);
+      return Promise.resolve({ started: false, kind: 'vision-model-required', status: 'error', message: msg });
+    }
+
     // Composer retry of a restored failed prompt replaces the trailing matching failed entry instead of duplicating it.
     const stripped = stripTrailingMatchingFailedUser(thread.messages, text);
     if (stripped.length !== thread.messages.length) {
@@ -3107,19 +4509,38 @@ export function initBrowserApp(doc = document, win = window) {
       renderActiveThread();
     }
 
+    const runParams = { ...readParams(), ...extraParams };
+    if (imagesForRun.length) runParams.images = imagesForRun;
+    if (runParams.tools === undefined) {
+      const toolsOn = thread.toolsEnabled === true || chatToolsEnabledInput?.checked === true;
+      runParams.tools = toolsOn ? BUILTIN_TOOL_DEFINITIONS : null;
+      runParams.toolChoice = 'auto';
+    }
+    if (thread.ragEnabled === true && runParams.ragQuery === undefined) {
+      runParams.ragQuery = {
+        query: String(text).trim(),
+        doc_ids: Array.isArray(thread.attachedDocIds) ? thread.attachedDocIds.slice(0, 50) : [],
+        top_k: 4,
+      };
+    }
+
     const runPromise = runController.start({
       thread,
       text,
       model: thread.model,
-      params: readParams(),
+      params: runParams,
     });
-    if (runController.activeRun && input.value.trim() === text.trim()) input.value = '';
+    if (runController.activeRun) {
+      if (input.value.trim() === String(text).trim()) input.value = '';
+      if (imagesForRun.length) clearPendingImages();
+    }
     return runPromise;
   };
 
   const handleNewChat = () => {
     runController.cancelActiveForSwitch({ reason: 'new-chat' });
     clearRunDomEntries();
+    clearPendingImages();
     const t = createLocalThread('New chat');
     threads.push(t);
     activeThreadId = t.id;
@@ -3143,6 +4564,40 @@ export function initBrowserApp(doc = document, win = window) {
     }
     const text = input.value.trim();
     if (!text) return;
+    if (text === '/branch') {
+      forkFullBranchAndRender();
+      input.value = '';
+      return;
+    }
+    if (text === '/zen') {
+      const next = !layoutEl?.classList.contains('zen-mode');
+      currentPrefs = saveUserPreferences(storage, { ...currentPrefs, zenMode: next });
+      applyZenMode(next);
+      input.value = '';
+      setStatusLive(next ? 'Zen mode enabled' : 'Zen mode disabled');
+      return;
+    }
+    if (text === '/clear') {
+      input.value = '';
+      setStatusLive('Composer draft cleared (chat history kept).');
+      return;
+    }
+    if (text === '/search' || text.startsWith('/search ')) {
+      const query = text.slice('/search'.length).trim();
+      if (!query) {
+        setStatusLive('Usage: /search <query>');
+        return;
+      }
+      input.value = query;
+      submitPrompt(query, { webSearchQuery: query });
+      return;
+    }
+    const promptMatch = matchPromptTemplate(text, promptLibrary);
+    if (promptMatch.matched) {
+      input.value = promptMatch.expanded;
+      submitPrompt(promptMatch.expanded);
+      return;
+    }
     submitPrompt(text);
   });
   if (win.__cbComposerGuard) {
@@ -3275,6 +4730,8 @@ export function initBrowserApp(doc = document, win = window) {
         if (Number.isFinite(Number(ctxVal)) && Number(ctxVal) >= 4096) {
           modelContextSizes.set(m.id, Number(ctxVal));
         }
+        modelMetaMap.set(m.id, m);
+        if (isVisionModel(m.id, m)) modelVisionSet.add(m.id);
         const opt = doc.createElement('option');
         opt.value = m.id;
         opt.textContent = m.id;
@@ -3291,13 +4748,845 @@ export function initBrowserApp(doc = document, win = window) {
     }
   };
 
+  function clearPendingImages() {
+    pendingImages = [];
+    renderImagePreviews();
+  }
+
+  function renderImagePreviews() {
+    if (!imagePreviewStrip) return;
+    imagePreviewStrip.replaceChildren();
+    imagePreviewStrip.classList.toggle('hidden', pendingImages.length === 0);
+    pendingImages.forEach((im, index) => {
+      const chip = doc.createElement('div');
+      chip.className = 'image-preview-chip';
+      const img = doc.createElement('img');
+      img.className = 'attached-image-thumb preview-thumb';
+      img.src = im.dataUrl;
+      img.setAttribute('src', im.dataUrl);
+      const removeBtn = doc.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'remove-image secondary-btn';
+      removeBtn.textContent = 'Remove';
+      removeBtn.addEventListener('click', () => {
+        pendingImages.splice(index, 1);
+        renderImagePreviews();
+      });
+      chip.appendChild(img);
+      chip.appendChild(removeBtn);
+      imagePreviewStrip.appendChild(chip);
+    });
+  }
+
+  function readFileDataUrl(file) {
+    if (typeof file?.dataUrl === 'string' && file.dataUrl) return Promise.resolve(file.dataUrl);
+    const ReaderCtor = win.FileReader || globalThis.FileReader;
+    if (typeof ReaderCtor !== 'function') return Promise.reject(new Error('FileReader unavailable'));
+    return new Promise((resolve, reject) => {
+      try {
+        const reader = new ReaderCtor();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read image file'));
+        reader.readAsDataURL(file);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function downscaleImageDataUrl(dataUrl) {
+    const ImgCtor = win.Image || globalThis.Image;
+    const canvas = doc.createElement('canvas');
+    if (typeof ImgCtor !== 'function' || typeof canvas.getContext !== 'function') return Promise.resolve(dataUrl);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value || dataUrl);
+      };
+      const timer = setTimeout(() => finish(dataUrl), 3000);
+      timer?.unref?.();
+      try {
+        const img = new ImgCtor();
+        img.onload = () => {
+          try {
+            const w = Number(img.naturalWidth || img.width) || 0;
+            const h = Number(img.naturalHeight || img.height) || 0;
+            if (!w || !h) { finish(dataUrl); return; }
+            const scale = Math.min(1, 1024 / Math.max(w, h));
+            canvas.width = Math.max(1, Math.round(w * scale));
+            canvas.height = Math.max(1, Math.round(h * scale));
+            const ctx = canvas.getContext('2d');
+            ctx?.drawImage?.(img, 0, 0, canvas.width, canvas.height);
+            const out = typeof canvas.toDataURL === 'function' ? canvas.toDataURL('image/jpeg', 0.85) : dataUrl;
+            finish(out || dataUrl);
+          } catch {
+            finish(dataUrl);
+          }
+        };
+        img.onerror = () => finish(dataUrl);
+        img.src = dataUrl;
+      } catch {
+        finish(dataUrl);
+      }
+    });
+  }
+
+  imageAttachBtn?.addEventListener('click', () => {
+    imageFileInput?.click?.();
+  });
+  imageFileInput?.addEventListener('change', async () => {
+    const files = Array.from(imageFileInput.files || []).slice(0, Math.max(0, 4 - pendingImages.length));
+    let added = 0;
+    for (const file of files) {
+      if (Number(file?.size) > 5 * 1024 * 1024) {
+        setStatusLive(`Image ${file?.name || ''} exceeds the 5 MB limit.`);
+        continue;
+      }
+      try {
+        const rawUrl = await readFileDataUrl(file);
+        const dataUrl = await downscaleImageDataUrl(rawUrl);
+        if (dataUrl) {
+          pendingImages.push({ name: String(file?.name || 'image').slice(0, 200), dataUrl });
+          added += 1;
+        }
+      } catch {
+        setStatusLive('Could not read the selected image.');
+      }
+    }
+    if (imageFileInput) imageFileInput.value = '';
+    renderImagePreviews();
+    if (added > 0) setStatusLive(`Attached ${added} image(s).`);
+  });
+
+  function setVoiceStatus(text, active = false) {
+    if (voiceStatusEl) {
+      voiceStatusEl.textContent = text;
+      voiceStatusEl.classList.toggle('active', active);
+    }
+    if (text) setStatusLive(text);
+  }
+
+  function speakText(text) {
+    const content = String(text || '').trim();
+    if (!content) {
+      setVoiceStatus('No text to read aloud.');
+      return false;
+    }
+    const synth = win.speechSynthesis;
+    if (!synth || typeof synth.speak !== 'function') {
+      setVoiceStatus('Speech synthesis is not supported in this browser.');
+      return false;
+    }
+    if (speechSpeaking) {
+      try { synth.cancel?.(); } catch { /* ignore */ }
+      speechSpeaking = false;
+      setVoiceStatus('Speech playback stopped.');
+      return false;
+    }
+    const UtterCtor = win.SpeechSynthesisUtterance || globalThis.SpeechSynthesisUtterance;
+    const utter = typeof UtterCtor === 'function' ? new UtterCtor(content) : { text: content };
+    utter.lang = 'en-US';
+    utter.onend = () => { speechSpeaking = false; };
+    utter.onerror = () => { speechSpeaking = false; };
+    try {
+      synth.speak(utter);
+      speechSpeaking = true;
+      setVoiceStatus('Reading reply aloud.');
+      return true;
+    } catch {
+      speechSpeaking = false;
+      setVoiceStatus('Could not start speech playback.');
+      return false;
+    }
+  }
+
+  voiceInputBtn?.addEventListener('click', () => {
+    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SR) {
+      setVoiceStatus('Speech recognition is not supported in this browser.', false);
+      return;
+    }
+    if (activeRecognition) {
+      try { activeRecognition.stop?.(); } catch { /* ignore */ }
+      activeRecognition = null;
+      setVoiceStatus('Voice input stopped.', false);
+      return;
+    }
+    try {
+      const rec = new SR();
+      const baseDraft = input.value || '';
+      rec.lang = win.navigator?.language || 'en-US';
+      rec.interimResults = true;
+      rec.continuous = false;
+      let lastTranscript = '';
+      rec.onresult = (ev) => {
+        let transcript = '';
+        const results = ev?.results || [];
+        for (let i = 0; i < results.length; i += 1) {
+          const alt = results[i]?.[0];
+          if (alt && typeof alt.transcript === 'string') transcript += alt.transcript;
+        }
+        lastTranscript = transcript.trim();
+        input.value = (baseDraft.trim() ? `${baseDraft.trim()} ` : '') + lastTranscript;
+        setVoiceStatus(lastTranscript ? `Heard: ${lastTranscript.slice(0, 60)}` : 'Listening...', true);
+      };
+      rec.onerror = (ev) => {
+        activeRecognition = null;
+        setVoiceStatus(`Voice input error: ${ev?.error || 'unavailable'}`, false);
+      };
+      rec.onend = () => {
+        if (activeRecognition === rec) activeRecognition = null;
+        if (!voiceStatusEl?.textContent.startsWith('Voice input error')) {
+          setVoiceStatus(lastTranscript ? 'Voice input captured. Review and press Send.' : 'Voice input ended.', false);
+        }
+      };
+      activeRecognition = rec;
+      rec.start();
+      setVoiceStatus('Listening...', true);
+    } catch {
+      activeRecognition = null;
+      setVoiceStatus('Could not start speech recognition.', false);
+    }
+  });
+
+  readLastBtn?.addEventListener('click', () => {
+    const t = activeThread();
+    const last = Array.isArray(t.messages)
+      ? t.messages.slice().reverse().find((m) => m.role === 'assistant' && String(m.content || '').trim())
+      : null;
+    if (!last) setVoiceStatus('No assistant reply to read yet.');
+    else speakText(last.content);
+  });
+
+  webSearchBtn?.addEventListener('click', () => {
+    if (runController.isBusy()) {
+      setStatusLive('Still generating. Wait for the current response to finish.');
+      return;
+    }
+    const text = input.value.trim();
+    if (!text) {
+      setStatusLive('Type a prompt or search query to run web search.');
+      input.focus?.();
+      return;
+    }
+    submitPrompt(text, { webSearchQuery: text });
+  });
+
+  function forkFullBranchAndRender() {
+    if (runController.isBusy()) {
+      setStatusLive('Stop the current response before branching.');
+      return false;
+    }
+    const t = activeThread();
+    ensureBranches(t);
+    const branch = forkThreadBranch(t, t.messages.length, `Branch ${t.branches.length + 1}`);
+    renderActiveThread();
+    renderSidebar();
+    persistNow();
+    setStatusLive(`Created ${branch?.name || 'new branch'}`);
+    return true;
+  }
+
+  branchSelectEl?.addEventListener('change', () => {
+    const t = activeThread();
+    if (runController.isBusy()) {
+      setStatusLive('Stop the current response before switching branches.');
+      renderBranchBar();
+      return;
+    }
+    if (switchChatBranch(t, branchSelectEl.value)) {
+      clearPendingImages();
+      renderActiveThread();
+      persistNow();
+      setStatusLive('Switched chat branch');
+    }
+  });
+  branchNewBtn?.addEventListener('click', () => {
+    forkFullBranchAndRender();
+    input.focus?.();
+  });
+  branchDeleteBtn?.addEventListener('click', () => {
+    if (runController.isBusy()) return;
+    const t = activeThread();
+    if (deleteChatBranch(t, t.activeBranchId)) {
+      renderActiveThread();
+      persistNow();
+      setStatusLive('Deleted branch');
+    } else {
+      setStatusLive('Keep at least one branch in each chat.');
+    }
+  });
+  branchRenameBtn?.addEventListener('click', () => {
+    if (!branchBarEl || branchBarEl.querySelector('.branch-rename-input')) return;
+    const t = activeThread();
+    ensureBranches(t);
+    const currentBranch = t.branches.find((b) => b.id === t.activeBranchId);
+    if (!currentBranch) return;
+    const inputEl = doc.createElement('input');
+    inputEl.type = 'text';
+    inputEl.className = 'branch-rename-input';
+    inputEl.value = currentBranch.name;
+    branchBarEl.appendChild(inputEl);
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      if (save && renameChatBranch(t, currentBranch.id, inputEl.value)) {
+        persistNow();
+        setStatusLive('Renamed branch');
+      }
+      inputEl.remove();
+      renderBranchBar();
+    };
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault?.(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault?.(); finish(false); }
+    });
+    inputEl.addEventListener('blur', () => finish(true));
+    inputEl.focus?.();
+    inputEl.select?.();
+  });
+
+  folderFilterEl?.addEventListener('change', () => renderSidebar());
+  chatFolderInput?.addEventListener('input', () => {
+    const t = activeThread();
+    t.folder = String(chatFolderInput.value || '').slice(0, 60);
+    persistNow();
+    renderFolderFilterOptions();
+  });
+  chatFolderInput?.addEventListener('change', () => {
+    const t = activeThread();
+    t.folder = String(chatFolderInput.value || '').trim().slice(0, 60);
+    chatFolderInput.value = t.folder;
+    persistNow();
+    renderSidebar();
+  });
+  chatTagsInput?.addEventListener('input', () => {
+    const t = activeThread();
+    t.tags = sanitizeTags(chatTagsInput.value);
+    persistNow();
+  });
+  chatTagsInput?.addEventListener('change', () => {
+    const t = activeThread();
+    t.tags = sanitizeTags(chatTagsInput.value);
+    chatTagsInput.value = t.tags.join(', ');
+    persistNow();
+  });
+  chatToolsEnabledInput?.addEventListener('change', () => {
+    const t = activeThread();
+    t.toolsEnabled = Boolean(chatToolsEnabledInput.checked);
+    persistNow();
+  });
+  chatRagEnabledInput?.addEventListener('change', () => {
+    const t = activeThread();
+    t.ragEnabled = Boolean(chatRagEnabledInput.checked);
+    persistNow();
+  });
+
+  let customParamPresets = loadCustomParamPresets(storage);
+  function allParamPresets() {
+    return [...BUILTIN_PARAM_PRESETS.map((p) => ({ ...p, values: sanitizeParamPresetValues(p.values), builtin: true })), ...customParamPresets];
+  }
+  function refreshParamPresetOptions() {
+    if (!paramPresetSelect) return;
+    const prior = paramPresetSelect.value || '';
+    paramPresetSelect.replaceChildren();
+    const blank = doc.createElement('option');
+    blank.value = '';
+    blank.textContent = 'Apply preset...';
+    paramPresetSelect.appendChild(blank);
+    for (const preset of allParamPresets()) {
+      const opt = doc.createElement('option');
+      opt.value = preset.id;
+      opt.textContent = preset.name;
+      paramPresetSelect.appendChild(opt);
+    }
+    paramPresetSelect.value = allParamPresets().some((p) => p.id === prior) ? prior : '';
+    updatePresetDeleteState();
+  }
+  let lastPresetTargetId = '';
+  function updatePresetDeleteState() {
+    if (!paramPresetDeleteBtn) return;
+    const target = lastPresetTargetId;
+    paramPresetDeleteBtn.disabled = !target || !customParamPresets.some((p) => p.id === target);
+  }
+  paramPresetSelect?.addEventListener('change', () => {
+    const id = paramPresetSelect.value;
+    lastPresetTargetId = id;
+    updatePresetDeleteState();
+    if (!id) return;
+    const preset = allParamPresets().find((p) => p.id === id);
+    const t = activeThread();
+    if (preset) {
+      t.params = sanitizeChatParams({ ...t.params, ...preset.values });
+      loadThreadParamsToForm(t);
+      persistNow();
+      scheduleContextMeter();
+      setStatusLive(`Applied parameter preset: ${preset.name}`);
+    }
+    paramPresetSelect.value = '';
+    updatePresetDeleteState();
+  });
+  paramPresetDeleteBtn?.addEventListener('click', () => {
+    const id = lastPresetTargetId || paramPresetSelect?.value || '';
+    if (!id || !customParamPresets.some((p) => p.id === id)) return;
+    customParamPresets = saveCustomParamPresets(storage, customParamPresets.filter((p) => p.id !== id));
+    lastPresetTargetId = '';
+    if (paramPresetSelect) paramPresetSelect.value = '';
+    refreshParamPresetOptions();
+    setStatusLive('Deleted custom parameter preset');
+  });
+  paramPresetSaveBtn?.addEventListener('click', () => {
+    const host = paramPresetSaveBtn.parentNode || paramPresetSelect?.parentNode;
+    if (!host || host.querySelector('.preset-name-input')) return;
+    const nameInput = doc.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'preset-name-input';
+    nameInput.placeholder = 'Preset name';
+    host.appendChild(nameInput);
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      const name = nameInput.value.trim().slice(0, 40);
+      nameInput.remove();
+      if (save && name) {
+        const t = activeThread();
+        const values = sanitizeParamPresetValues({ ...t.params });
+        if (Object.keys(values).length) {
+          const next = customParamPresets.filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+          next.push({ id: `custom-${Date.now().toString(36)}-${next.length + 1}`, name, values, builtin: false });
+          customParamPresets = saveCustomParamPresets(storage, next);
+          refreshParamPresetOptions();
+          setStatusLive(`Saved parameter preset: ${name}`);
+        }
+      }
+    };
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault?.(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault?.(); finish(false); }
+    });
+    nameInput.addEventListener('blur', () => finish(false));
+    nameInput.focus?.();
+  });
+
+  function setPromptStatus(text, kind = '') {
+    if (promptsStatusEl) {
+      promptsStatusEl.textContent = text || '';
+      promptsStatusEl.className = 'modal-status' + (kind ? ` ${kind}` : '');
+    }
+    if (text) setStatusLive(text);
+  }
+
+  function resetPromptForm() {
+    editingPromptId = null;
+    if (promptNameInput) promptNameInput.value = '';
+    if (promptTemplateInput) promptTemplateInput.value = '';
+  }
+
+  function renderPromptsList() {
+    if (!promptsListEl) return;
+    promptsListEl.replaceChildren();
+    for (const item of promptLibrary) {
+      const li = doc.createElement('li');
+      li.className = 'prompt-item';
+      const head = doc.createElement('div');
+      head.className = 'prompt-name';
+      head.textContent = `/${item.name}`;
+      const preview = doc.createElement('div');
+      preview.className = 'prompt-preview';
+      preview.textContent = item.template.length > 120 ? `${item.template.slice(0, 120)}...` : item.template;
+
+      const insertBtn = doc.createElement('button');
+      insertBtn.type = 'button';
+      insertBtn.className = 'prompt-action prompt-insert secondary-btn';
+      insertBtn.textContent = 'Insert';
+      insertBtn.addEventListener('click', () => {
+        const draft = input.value.trim();
+        input.value = draft ? expandPromptTemplate(item.template, draft) : expandPromptTemplate(item.template, '');
+        closeModal(promptsDialog);
+        input.focus?.();
+      });
+
+      const editBtn = doc.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'prompt-action prompt-edit secondary-btn';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => {
+        editingPromptId = item.id;
+        if (promptNameInput) promptNameInput.value = item.name;
+        if (promptTemplateInput) promptTemplateInput.value = item.template;
+        promptNameInput?.focus?.();
+      });
+
+      const delBtn = doc.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'prompt-action prompt-delete secondary-btn';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', () => {
+        promptLibrary = savePromptLibrary(storage, promptLibrary.filter((p) => p.id !== item.id));
+        if (editingPromptId === item.id) resetPromptForm();
+        renderPromptsList();
+        setPromptStatus(`Deleted prompt /${item.name}`);
+      });
+
+      li.appendChild(head);
+      li.appendChild(preview);
+      li.appendChild(insertBtn);
+      li.appendChild(editBtn);
+      li.appendChild(delBtn);
+      promptsListEl.appendChild(li);
+    }
+  }
+
+  promptsBtn?.addEventListener('click', () => {
+    promptLibrary = loadPromptLibrary(storage);
+    renderPromptsList();
+    setPromptStatus('', '');
+    openModal(promptsDialog);
+  });
+  promptsCloseBtn?.addEventListener('click', () => closeModal(promptsDialog));
+  promptsDialog?.addEventListener('click', (e) => {
+    if (e.target === promptsDialog) closeModal(promptsDialog);
+  });
+  promptResetBtn?.addEventListener('click', () => resetPromptForm());
+  promptSaveBtn?.addEventListener('click', (e) => {
+    e.preventDefault?.();
+    promptForm?.requestSubmit?.();
+  });
+  promptForm?.addEventListener('submit', (e) => {
+    e.preventDefault?.();
+    const name = String(promptNameInput?.value || '').trim().toLowerCase();
+    const template = String(promptTemplateInput?.value || '').slice(0, 8000);
+    if (!/^[a-z0-9_-]{1,40}$/.test(name) || !template.trim()) {
+      setPromptStatus('Name must be 1-40 letters, digits, _ or - and template cannot be empty.', 'error');
+      return;
+    }
+    const next = promptLibrary.slice();
+    const byEdit = editingPromptId ? next.findIndex((p) => p.id === editingPromptId) : -1;
+    const byName = next.findIndex((p) => p.name.toLowerCase() === name);
+    const targetIdx = byEdit !== -1 ? byEdit : byName;
+    const cleanTemplate = template.trim();
+    if (targetIdx !== -1) {
+      const existingId = next[targetIdx].id;
+      next.splice(targetIdx, 1, { id: existingId, name, template: cleanTemplate });
+    } else {
+      next.push({ id: `p-${Date.now().toString(36)}-${next.length + 1}`, name, template: cleanTemplate });
+    }
+    promptLibrary = savePromptLibrary(storage, next);
+    resetPromptForm();
+    renderPromptsList();
+    setPromptStatus(`Saved prompt /${name}`, 'success');
+  });
+
+  function reportSyncStatus(text, kind = '') {
+    setPrefsStatus(text, kind);
+    if (!preferencesStatusEl) setStatusLive(text);
+    else setStatusLive(text);
+  }
+
+  function scheduleAutoSync() {
+    if (!currentPrefs.syncChats || syncApplying) return;
+    if (autoSyncTimer !== null) clearTimeout(autoSyncTimer);
+    autoSyncTimer = setTimeout(() => {
+      autoSyncTimer = null;
+      syncChatsNow().catch(() => {});
+    }, 2000);
+    autoSyncTimer?.unref?.();
+  }
+
+  function syncChatsNow() {
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = performSyncChats()
+      .catch(() => {
+        reportSyncStatus('Sync failed due to a network error', 'error');
+        return { synced: false };
+      })
+      .finally(() => { syncInFlight = null; });
+    return syncInFlight;
+  }
+
+  async function performSyncChats() {
+    reportSyncStatus('Syncing chats...', '');
+    try {
+      const r = await win.fetch('/ui-api/chats', { method: 'GET', cache: 'no-store' });
+      const data = await r.json().catch(() => null);
+      if (r.status === 401) {
+        reportSyncStatus('Sign in to sync chats', 'error');
+        return { synced: false };
+      }
+      if (!r.ok) {
+        reportSyncStatus(`Sync unavailable (HTTP ${r.status})`, 'error');
+        return { synced: false };
+      }
+      const serverThreads = Array.isArray(data?.threads) ? data.threads : [];
+      const merged = mergeServerAndLocalThreads(threads, serverThreads, tombstoneIds);
+      const activeObj = threads.find((t) => t.id === activeThreadId) || null;
+      const applyList = (nextList) => {
+        syncApplying = true;
+        try {
+          const keepActiveObj = runController.isBusy() && activeObj;
+          threads.splice(0, threads.length, ...nextList.map((item) => (keepActiveObj && item.id === activeObj.id ? activeObj : item)));
+          if (activeObj && !threads.some((t) => t.id === activeObj.id) && runController.isBusy()) threads.push(activeObj);
+          if (!threads.some((t) => t.id === activeThreadId)) activeThreadId = threads[0]?.id || activeThreadId;
+          saveThreadsToStorage(storage, threads, activeThreadId);
+        } finally {
+          syncApplying = false;
+        }
+      };
+      applyList(merged);
+      if (!runController.isBusy()) renderActiveThread();
+      renderSidebar();
+
+      const pushThreads = JSON.parse(serializeThreads(threads, activeThreadId)).threads;
+      const batches = planSyncBatches(pushThreads, 1_500_000, 10);
+      const work = batches.length ? batches : [[]];
+      let lastThreads = null;
+      for (let i = 0; i < work.length; i += 1) {
+        const body = { threads: work[i], deletedIds: i === 0 ? tombstoneIds.slice(0, 200) : [] };
+        const pr = await win.fetch('/ui-api/chats/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const pdata = await pr.json().catch(() => null);
+        if (pr.status === 401) {
+          reportSyncStatus('Sign in to sync chats', 'error');
+          return { synced: false };
+        }
+        if (!pr.ok) {
+          reportSyncStatus(`Sync push failed (HTTP ${pr.status})`, 'error');
+          return { synced: false };
+        }
+        if (Array.isArray(pdata?.threads)) lastThreads = pdata.threads;
+      }
+      tombstoneIds = [];
+      saveTombstoneIds();
+      if (lastThreads) {
+        const finalMerged = mergeServerAndLocalThreads([], lastThreads, []);
+        applyList(finalMerged);
+      }
+      if (!runController.isBusy()) renderActiveThread();
+      renderSidebar();
+      reportSyncStatus('Chats synced', 'success');
+      return { synced: true };
+    } catch {
+      reportSyncStatus('Sync failed: could not reach the server', 'error');
+      return { synced: false };
+    }
+  }
+
+  syncChatsBtn?.addEventListener('click', () => { syncChatsNow().catch(() => {}); });
+  prefSyncChatsInput?.addEventListener('change', () => {
+    if (prefSyncChatsInput.checked) syncChatsNow().catch(() => {});
+  });
+
+  function showShareError(message) {
+    if (paramsDetailsEl) paramsDetailsEl.open = true;
+    if (paramsErrorEl) {
+      paramsErrorEl.textContent = message;
+      paramsErrorEl.classList.remove('hidden');
+    }
+    setStatusLive(message);
+  }
+
+  shareChatBtn?.addEventListener('click', async () => {
+    const t = activeThread();
+    syncActiveBranchSnapshot(t);
+    const snapshot = sanitizeStoredThread(t, modelSelect.value || defaultModel);
+    const plain = JSON.parse(JSON.stringify(snapshot));
+    try {
+      const r = await win.fetch('/ui-api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ thread: plain }),
+      });
+      const data = await r.json().catch(() => null);
+      if (r.ok && typeof data?.path === 'string' && data.path) {
+        const origin = String(win.location?.origin || '').replace(/\/$/, '');
+        const url = `${origin}${data.path}`;
+        if (shareLinkValueEl) shareLinkValueEl.textContent = url;
+        shareLinkBox?.classList.remove('hidden');
+        setStatusLive('Share link created');
+      } else {
+        showShareError(errorMessageFromPayload(data, r.status));
+      }
+    } catch {
+      showShareError('Could not create a share link. Check your connection and try again.');
+    }
+  });
+  copyShareLinkBtn?.addEventListener('click', () => {
+    const val = shareLinkValueEl?.textContent || '';
+    if (val) copyTextToClipboard(val, copyShareLinkBtn, doc, win.navigator);
+  });
+
+  function setFilesStatus(text, kind = '') {
+    if (filesStatusEl) {
+      filesStatusEl.textContent = text || '';
+      filesStatusEl.className = 'modal-status' + (kind ? ` ${kind}` : '');
+    }
+  }
+
+  async function loadFiles() {
+    if (!filesListEl) return [];
+    try {
+      const r = await win.fetch('/ui-api/files', { method: 'GET', cache: 'no-store' });
+      const data = await r.json().catch(() => null);
+      if (!r.ok) {
+        setFilesStatus(errorMessageFromPayload(data, r.status), 'error');
+        return [];
+      }
+      const docsList = Array.isArray(data?.data) ? data.data : [];
+      filesListEl.replaceChildren();
+      const t = activeThread();
+      if (!Array.isArray(t.attachedDocIds)) t.attachedDocIds = [];
+      for (const docItem of docsList) {
+        if (!docItem || !docItem.id) continue;
+        const id = String(docItem.id);
+        const li = doc.createElement('li');
+        const selected = t.attachedDocIds.includes(id);
+        li.className = 'file-item' + (selected ? ' selected' : '');
+        const checkbox = doc.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'doc-select';
+        checkbox.checked = selected;
+        checkbox.addEventListener('change', () => {
+          const active = activeThread();
+          if (!Array.isArray(active.attachedDocIds)) active.attachedDocIds = [];
+          const pos = active.attachedDocIds.indexOf(id);
+          if (checkbox.checked && pos === -1) active.attachedDocIds.push(id);
+          if (!checkbox.checked && pos !== -1) active.attachedDocIds.splice(pos, 1);
+          li.classList.toggle('selected', checkbox.checked);
+          persistNow();
+        });
+        const label = doc.createElement('div');
+        label.className = 'file-item-name';
+        label.textContent = String(docItem.name || id);
+        const meta = doc.createElement('div');
+        meta.className = 'file-item-meta';
+        meta.textContent = `${Number(docItem.chunk_count) || 0} chunks | ${Number(docItem.size_bytes) || 0} bytes`;
+        const removeBtn = doc.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'doc-delete secondary-btn';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', async () => {
+          try {
+            const dr = await win.fetch(`/ui-api/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            if (!dr.ok) {
+              const dd = await dr.json().catch(() => null);
+              setFilesStatus(errorMessageFromPayload(dd, dr.status), 'error');
+              return;
+            }
+            for (const th of threads) {
+              if (Array.isArray(th.attachedDocIds)) th.attachedDocIds = th.attachedDocIds.filter((x) => x !== id);
+            }
+            persistNow();
+            await loadFiles();
+          } catch {
+            setFilesStatus('Could not delete the document.', 'error');
+          }
+        });
+        li.appendChild(checkbox);
+        li.appendChild(label);
+        li.appendChild(meta);
+        li.appendChild(removeBtn);
+        filesListEl.appendChild(li);
+      }
+      if (!docsList.length) setFilesStatus('No documents uploaded yet.');
+      else setFilesStatus('');
+      return docsList;
+    } catch {
+      setFilesStatus('Could not load documents from the server.', 'error');
+      return [];
+    }
+  }
+
+  function readFileText(file) {
+    if (typeof file?.text === 'function') return file.text();
+    const ReaderCtor = win.FileReader || globalThis.FileReader;
+    if (typeof ReaderCtor !== 'function') return Promise.reject(new Error('FileReader unavailable'));
+    return new Promise((resolve, reject) => {
+      try {
+        const reader = new ReaderCtor();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('read failed'));
+        reader.readAsText(file);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  filesBtn?.addEventListener('click', () => {
+    setFilesStatus('Loading documents...', '');
+    openModal(filesDialog);
+    loadFiles();
+  });
+  filesCloseBtn?.addEventListener('click', () => closeModal(filesDialog));
+  filesDialog?.addEventListener('click', (e) => {
+    if (e.target === filesDialog) closeModal(filesDialog);
+  });
+  fileUploadBtn?.addEventListener('click', async () => {
+    const file = fileUploadInput?.files?.[0];
+    if (!file) {
+      setFilesStatus('Choose a file to upload first.', 'error');
+      return;
+    }
+    let text = '';
+    try {
+      text = String(await readFileText(file) ?? '');
+    } catch {
+      setFilesStatus('Could not read the selected file as text.', 'error');
+      return;
+    }
+    if (Array.from(text).length > 200_000) {
+      setFilesStatus('File is too large for upload (max 200,000 characters)', 'error');
+      return;
+    }
+    if (!text.trim()) {
+      setFilesStatus('File content is empty.', 'error');
+      return;
+    }
+    setFilesStatus('Uploading document...', '');
+    try {
+      const r = await win.fetch('/ui-api/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: String(file.name || 'document.txt').slice(0, 120), content_text: text }),
+      });
+      const data = await r.json().catch(() => null);
+      if (!r.ok) {
+        setFilesStatus(errorMessageFromPayload(data, r.status), 'error');
+        return;
+      }
+      const newId = data?.id || data?.data?.id;
+      const t = activeThread();
+      if (!Array.isArray(t.attachedDocIds)) t.attachedDocIds = [];
+      if (newId && !t.attachedDocIds.includes(String(newId))) t.attachedDocIds.push(String(newId));
+      t.ragEnabled = true;
+      if (chatRagEnabledInput) chatRagEnabledInput.checked = true;
+      if (fileUploadInput) fileUploadInput.value = '';
+      persistNow();
+      await loadFiles();
+      setFilesStatus(`Uploaded ${file.name || 'document'}`, 'success');
+    } catch {
+      setFilesStatus('Could not reach the server to upload the document.', 'error');
+    }
+  });
+
   applyPreferences(currentPrefs, true);
   setBusyUI(false);
+  refreshParamPresetOptions();
+  renderImagePreviews();
   renderSidebar();
   renderActiveThread();
   syncSidebarToggle();
   loadModels();
-  return { runController, threads, activeThreadId };
+  if (currentPrefs.syncChats === true && preferencesDialog) syncChatsNow().catch(() => {});
+  return { runController, threads, activeThreadId, syncChatsNow };
 }
 
 if (typeof document !== 'undefined') {

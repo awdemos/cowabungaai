@@ -602,15 +602,34 @@ fn allowlist_payload_unit_rules() {
         "temperature": 0.5,
         "top_p": 0.9,
         "reasoning_effort": "high",
-        "tools": [{"type": "function"}],
+        "tools": [{"type": "function", "function": {"name": "calc"}}],
         "stream": false
     });
     let out = build_allowlisted_payload(&base, "def", 100, 32000, 128000, 32768, 4096).unwrap();
     let obj = out.as_object().unwrap();
     assert_eq!(obj.get("max_tokens").unwrap(), 32768);
     assert_eq!(obj.get("stream").unwrap(), &Value::Bool(true));
-    assert!(obj.get("tools").is_none());
+    assert_eq!(
+        obj.get("tools").unwrap(),
+        &json!([{"type": "function", "function": {"name": "calc"}}])
+    );
     assert!(obj.get("user").is_none());
+    assert!(
+        build_allowlisted_payload(
+            &json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function"}]
+            }),
+            "def",
+            100,
+            32000,
+            128000,
+            32768,
+            4096
+        )
+        .is_err(),
+        "tool definitions without function.name must be rejected"
+    );
     assert_eq!(obj.get("temperature").unwrap(), 0.5);
     assert_eq!(obj.get("top_p").unwrap(), 0.9);
     assert_eq!(obj.get("reasoning_effort").unwrap(), "high");
@@ -2076,4 +2095,1347 @@ fn allowlist_accepts_top_k_penalties_seed_stop_and_rejects_out_of_range() {
             "expected rejection for {bad}"
         );
     }
+}
+
+struct Pack2MockShared {
+    calls: AtomicUsize,
+    public_calls: AtomicUsize,
+    routes: Mutex<Vec<String>>,
+    bearers: Mutex<Vec<Option<String>>>,
+    bodies: Mutex<Vec<Value>>,
+    base: Mutex<String>,
+}
+
+async fn p2_record(shared: &Pack2MockShared, req: Request, method: &str, path: &str) -> Value {
+    shared.calls.fetch_add(1, Ordering::SeqCst);
+    lock(&shared.routes).push(format!("{} {}", method, path));
+    let bearer = extract_bearer(req.headers());
+    lock(&shared.bearers).push(bearer);
+    let bytes = to_bytes(req.into_body(), 32 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    lock(&shared.bodies).push(val.clone());
+    val
+}
+
+async fn p2_chats(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "GET", "/api/v1/chats").await;
+    axum::Json(json!({"threads": [{"id": "t1", "updatedAt": 100}]})).into_response()
+}
+
+async fn p2_sync(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    let val = p2_record(&s, req, "POST", "/api/v1/chats/sync").await;
+    if val.get("trigger_error").and_then(Value::as_bool) == Some(true) {
+        let base = lock(&s.base).clone();
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({
+                "error": {"message": format!("conflict connecting to {} database", base), "type": "conflict_error"}
+            })),
+        )
+            .into_response();
+    }
+    axum::Json(json!({"threads": val.get("threads").cloned().unwrap_or(json!([]))})).into_response()
+}
+
+async fn p2_chat_delete(
+    State(s): State<Arc<Pack2MockShared>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    p2_record(&s, req, "DELETE", &format!("/api/v1/chats/{id}")).await;
+    if id == "plainjson" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("not json"))
+            .unwrap();
+    }
+    axum::Json(json!({"id": id, "deleted": true})).into_response()
+}
+
+async fn p2_shares_get(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "GET", "/api/v1/shares").await;
+    axum::Json(json!({"shares": [{"id": "share-1", "title": "Shared plan", "created_at": 1, "is_active": true}]}))
+        .into_response()
+}
+
+async fn p2_shares_post(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "POST", "/api/v1/shares").await;
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "id": "share-new",
+            "token": "a".repeat(32),
+            "path": format!("/shared/{}", "a".repeat(32)),
+            "title": "Shared plan",
+            "created_at": 1234
+        })),
+    )
+        .into_response()
+}
+
+async fn p2_share_delete(
+    State(s): State<Arc<Pack2MockShared>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    p2_record(&s, req, "DELETE", &format!("/api/v1/shares/{id}")).await;
+    axum::Json(json!({"id": id, "deleted": true})).into_response()
+}
+
+async fn p2_public_share(
+    State(s): State<Arc<Pack2MockShared>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    s.calls.fetch_add(1, Ordering::SeqCst);
+    s.public_calls.fetch_add(1, Ordering::SeqCst);
+    lock(&s.bearers).push(extract_bearer(req.headers()));
+    if token == "c".repeat(32) {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": {"message": "Shared chat was not found or has been revoked", "type": "not_found_error"}})),
+        )
+            .into_response();
+    }
+    if token == "d".repeat(32) {
+        return (
+            StatusCode::OK,
+            axum::Json(json!({
+                "title": "<script>alert(1)</script> & \"q\" 'a'",
+                "model": "<img src=x onerror=alert(2)>",
+                "systemPrompt": "<b>sys</b>",
+                "messages": [
+                    {"role": "user", "content": "<script>window.pwned=1</script>\nsecond line"},
+                    {"role": "assistant", "content": "ok <img src=y onerror=alert(3)>", "reasoning": "<script>think()</script>"}
+                ],
+                "created_at": 123,
+                "shared": true
+            })),
+        )
+            .into_response();
+    }
+    axum::Json(json!({
+        "title": "Shared plan",
+        "model": "model-1",
+        "systemPrompt": "",
+        "messages": [
+            {"role": "user", "content": "hello\nworld"},
+            {"role": "assistant", "content": "hi there", "reasoning": "let me think"}
+        ],
+        "created_at": 123,
+        "shared": true
+    }))
+    .into_response()
+}
+
+async fn p2_files_get(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "GET", "/api/v1/files").await;
+    axum::Json(json!({"data": [{"id": "doc-1", "name": "notes.txt", "size_bytes": 12, "chunk_count": 1, "created_at": 1}]}))
+        .into_response()
+}
+
+async fn p2_files_post(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    let val = p2_record(&s, req, "POST", "/api/v1/files").await;
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({"id": "doc-new", "name": name, "size_bytes": 12, "chunk_count": 1, "created_at": 2})),
+    )
+        .into_response()
+}
+
+async fn p2_file_delete(
+    State(s): State<Arc<Pack2MockShared>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    p2_record(&s, req, "DELETE", &format!("/api/v1/files/{id}")).await;
+    axum::Json(json!({"id": id, "deleted": true})).into_response()
+}
+
+async fn p2_rag(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "POST", "/api/v1/rag/query").await;
+    axum::Json(json!({"results": [], "method": "bm25", "doc_count": 1})).into_response()
+}
+
+async fn p2_web_search(State(s): State<Arc<Pack2MockShared>>, req: Request) -> Response {
+    p2_record(&s, req, "POST", "/api/v1/tools/web_search").await;
+    axum::Json(json!({
+        "results": [{"title": "Example", "url": "https://example.com", "content": "snippet"}],
+        "engine": "searxng"
+    }))
+    .into_response()
+}
+
+async fn start_pack2_mock() -> (MockHandle, Arc<Pack2MockShared>) {
+    let shared = Arc::new(Pack2MockShared {
+        calls: AtomicUsize::new(0),
+        public_calls: AtomicUsize::new(0),
+        routes: Mutex::new(Vec::new()),
+        bearers: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+        base: Mutex::new(String::new()),
+    });
+    let router = Router::new()
+        .route("/openai/v1/models", get(mock_keys_models))
+        .route("/api/v1/chats", get(p2_chats))
+        .route("/api/v1/chats/sync", post(p2_sync))
+        .route("/api/v1/chats/{id}", axum::routing::delete(p2_chat_delete))
+        .route("/api/v1/shares", get(p2_shares_get).post(p2_shares_post))
+        .route("/api/v1/shares/public/{token}", get(p2_public_share))
+        .route(
+            "/api/v1/shares/{id}",
+            axum::routing::delete(p2_share_delete),
+        )
+        .route("/api/v1/files", get(p2_files_get).post(p2_files_post))
+        .route("/api/v1/files/{id}", axum::routing::delete(p2_file_delete))
+        .route("/api/v1/rag/query", post(p2_rag))
+        .route("/api/v1/tools/web_search", post(p2_web_search))
+        .with_state(shared.clone());
+    let (base, task) = spawn_server(router).await;
+    *lock(&shared.base) = base.clone();
+    (
+        MockHandle {
+            base,
+            shared: Arc::new(MockShared::new()),
+            task,
+        },
+        shared,
+    )
+}
+
+async fn p2_json_req(
+    router: &Router,
+    cookie: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> Response {
+    let mut b = req_builder(method, uri).header(header::CONTENT_TYPE, "application/json");
+    if let Some(c) = cookie {
+        b = b
+            .header(header::COOKIE, c)
+            .header(header::ORIGIN, "http://localhost:3000");
+    }
+    let body_bytes = body
+        .map(|v| Body::from(v.to_string()))
+        .unwrap_or_else(Body::empty);
+    router
+        .clone()
+        .oneshot(b.body(body_bytes).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pack2_proxies_enforce_auth_csrf_and_forward_caller_bearer() {
+    let (mock, shared) = start_pack2_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+
+    let protected = [
+        ("GET", "/ui-api/chats"),
+        ("POST", "/ui-api/chats/sync"),
+        ("DELETE", "/ui-api/chats/t1"),
+        ("GET", "/ui-api/shares"),
+        ("POST", "/ui-api/shares"),
+        ("DELETE", "/ui-api/shares/share-1"),
+        ("GET", "/ui-api/files"),
+        ("POST", "/ui-api/files"),
+        ("DELETE", "/ui-api/files/doc-1"),
+        ("POST", "/ui-api/rag/query"),
+        ("POST", "/ui-api/tools/web_search"),
+    ];
+    for (method, uri) in protected {
+        let r = p2_json_req(&router, None, method, uri, Some(json!({}))).await;
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauth {} {}",
+            method,
+            uri
+        );
+    }
+    assert_eq!(
+        shared.calls.load(Ordering::SeqCst),
+        0,
+        "unauthenticated requests make zero upstream calls"
+    );
+
+    let (_, cookie, _) = login_and_cookie(&router, "user-a-key").await;
+    assert!(cookie.starts_with("cb_session="));
+
+    let state_changes = [
+        ("POST", "/ui-api/chats/sync"),
+        ("DELETE", "/ui-api/chats/t1"),
+        ("POST", "/ui-api/shares"),
+        ("DELETE", "/ui-api/shares/share-1"),
+        ("POST", "/ui-api/files"),
+        ("DELETE", "/ui-api/files/doc-1"),
+        ("POST", "/ui-api/rag/query"),
+        ("POST", "/ui-api/tools/web_search"),
+    ];
+    for (method, uri) in state_changes {
+        for hdr in [
+            ("origin", "http://evil.example"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let mut b = req_builder(method, uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(hdr.0, hdr.1);
+            b = b.header(header::HOST, "localhost:3000");
+            let r = router
+                .clone()
+                .oneshot(b.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "CSRF rejected for {} {} via {}",
+                method,
+                uri,
+                hdr.0
+            );
+        }
+    }
+    assert_eq!(
+        shared.calls.load(Ordering::SeqCst),
+        0,
+        "CSRF rejected requests make zero upstream calls"
+    );
+
+    let list = p2_json_req(&router, Some(&cookie), "GET", "/ui-api/chats", None).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(
+        list.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body_json(list).await["threads"][0]["id"], "t1");
+
+    let sync_body = json!({"threads": [{"id": "t1", "updatedAt": 101}], "deletedIds": ["old-1"]});
+    let sync = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/chats/sync",
+        Some(sync_body),
+    )
+    .await;
+    assert_eq!(sync.status(), StatusCode::OK);
+    assert_eq!(body_json(sync).await["threads"][0]["updatedAt"], 101);
+
+    let del_c = p2_json_req(&router, Some(&cookie), "DELETE", "/ui-api/chats/t1", None).await;
+    assert_eq!(del_c.status(), StatusCode::OK);
+    assert_eq!(body_json(del_c).await["deleted"], true);
+
+    let shares_list = p2_json_req(&router, Some(&cookie), "GET", "/ui-api/shares", None).await;
+    assert_eq!(shares_list.status(), StatusCode::OK);
+    assert_eq!(body_json(shares_list).await["shares"][0]["id"], "share-1");
+
+    let created_share = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/shares",
+        Some(json!({"thread": {"id": "t1", "title": "T", "messages": [{"role": "user", "content": "hi"}]}})),
+    )
+    .await;
+    assert_eq!(created_share.status(), StatusCode::CREATED);
+    assert_eq!(body_json(created_share).await["id"], "share-new");
+
+    let del_s = p2_json_req(
+        &router,
+        Some(&cookie),
+        "DELETE",
+        "/ui-api/shares/share-1",
+        None,
+    )
+    .await;
+    assert_eq!(del_s.status(), StatusCode::OK);
+
+    let files_list = p2_json_req(&router, Some(&cookie), "GET", "/ui-api/files", None).await;
+    assert_eq!(files_list.status(), StatusCode::OK);
+    assert_eq!(body_json(files_list).await["data"][0]["id"], "doc-1");
+
+    let up_file = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/files",
+        Some(json!({"name": "notes.txt", "content_text": "hello world\n"})),
+    )
+    .await;
+    assert_eq!(up_file.status(), StatusCode::CREATED);
+    assert_eq!(body_json(up_file).await["id"], "doc-new");
+
+    let del_f = p2_json_req(
+        &router,
+        Some(&cookie),
+        "DELETE",
+        "/ui-api/files/doc-1",
+        None,
+    )
+    .await;
+    assert_eq!(del_f.status(), StatusCode::OK);
+
+    let rag = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/rag/query",
+        Some(json!({"query": "hello", "top_k": 4, "doc_ids": ["doc-1"]})),
+    )
+    .await;
+    assert_eq!(rag.status(), StatusCode::OK);
+    assert_eq!(body_json(rag).await["method"], "bm25");
+
+    let ws = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/tools/web_search",
+        Some(json!({"query": "rust news", "max_results": 3})),
+    )
+    .await;
+    assert_eq!(ws.status(), StatusCode::OK);
+    assert_eq!(body_json(ws).await["engine"], "searxng");
+
+    {
+        let bearers = lock(&shared.bearers);
+        assert!(bearers.len() >= 11);
+        for b in bearers.iter() {
+            assert_eq!(
+                b.as_deref(),
+                Some("user-a-key"),
+                "session API key forwarded upstream"
+            );
+        }
+    }
+
+    let direct = router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/ui-api/chats")
+                .header(header::AUTHORIZATION, "Bearer bearer-direct-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    assert_eq!(
+        lock(&shared.bearers).last().and_then(|b| b.as_deref()),
+        Some("bearer-direct-token")
+    );
+
+    let thread_body = lock(&shared.bodies)[1].clone();
+    assert_eq!(
+        thread_body,
+        json!({"threads": [{"id": "t1", "updatedAt": 101}], "deletedIds": ["old-1"]})
+    );
+}
+
+#[tokio::test]
+async fn pack2_proxies_local_validation_and_upstream_error_passthrough() {
+    let (mock, shared) = start_pack2_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+
+    for (uri, method) in [
+        ("/ui-api/chats/bad%20id", "DELETE"),
+        ("/ui-api/shares/bad$id", "DELETE"),
+        ("/ui-api/files/bad%20id", "DELETE"),
+    ] {
+        let r = p2_json_req(&router, Some(&cookie), method, uri, None).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "bad id {}", uri);
+    }
+    let long_id = "a".repeat(81);
+    for base_uri in ["/ui-api/chats/", "/ui-api/shares/", "/ui-api/files/"] {
+        let r = p2_json_req(
+            &router,
+            Some(&cookie),
+            "DELETE",
+            &format!("{}{}", base_uri, long_id),
+            None,
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    for bad in [
+        json!({"name": "", "content_text": "hello"}),
+        json!({"name": "   ", "content_text": "hello"}),
+        json!({"name": "a".repeat(121), "content_text": "hello"}),
+        json!({"name": "ok.txt", "content_text": ""}),
+        json!({"name": "ok.txt"}),
+        json!({"content_text": "hello"}),
+        json!({"name": 42, "content_text": "hello"}),
+        json!({"name": "ok.txt", "content_text": "a".repeat(200_001)}),
+    ] {
+        let r = p2_json_req(&router, Some(&cookie), "POST", "/ui-api/files", Some(bad)).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    for bad in [
+        json!({}),
+        json!({"query": ""}),
+        json!({"query": "a".repeat(4001)}),
+        json!({"query": "hi", "top_k": 0}),
+        json!({"query": "hi", "top_k": 11}),
+        json!({"query": "hi", "doc_ids": ["bad id"]}),
+        json!({"query": "hi", "doc_ids": vec!["d1"; 51]}),
+    ] {
+        let r = p2_json_req(
+            &router,
+            Some(&cookie),
+            "POST",
+            "/ui-api/rag/query",
+            Some(bad),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    for bad in [
+        json!({"query": ""}),
+        json!({"query": "a".repeat(401)}),
+        json!({"query": "bad\nquery"}),
+        json!({"query": "ok", "max_results": 0}),
+        json!({"query": "ok", "max_results": 9}),
+    ] {
+        let r = p2_json_req(
+            &router,
+            Some(&cookie),
+            "POST",
+            "/ui-api/tools/web_search",
+            Some(bad),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    assert_eq!(
+        shared.calls.load(Ordering::SeqCst),
+        0,
+        "all invalid local inputs rejected before upstream"
+    );
+
+    let exact_ok_file = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/files",
+        Some(json!({"name": "a".repeat(120), "content_text": "b".repeat(200_000)})),
+    )
+    .await;
+    assert_eq!(exact_ok_file.status(), StatusCode::CREATED);
+    assert_eq!(shared.calls.load(Ordering::SeqCst), 1);
+
+    let big_sync = format!("{{\"pad\":\"{}\"}}", "x".repeat(4 * 1024 * 1024)).into_bytes();
+    let r_big_sync = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/chats/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(big_sync))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_big_sync.status(), StatusCode::BAD_REQUEST);
+
+    let big_share = format!(
+        "{{\"thread\":{{\"pad\":\"{}\"}}}}",
+        "x".repeat(3 * 1024 * 1024)
+    )
+    .into_bytes();
+    let r_big_share = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/shares")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(big_share))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_big_share.status(), StatusCode::BAD_REQUEST);
+
+    let no_thread = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/shares",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(no_thread.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        shared.calls.load(Ordering::SeqCst),
+        1,
+        "oversized or malformed bodies rejected locally"
+    );
+
+    let conflict = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/chats/sync",
+        Some(json!({"trigger_error": true})),
+    )
+    .await;
+    assert_eq!(
+        conflict.status(),
+        StatusCode::CONFLICT,
+        "upstream non-2xx status passed through"
+    );
+    let c_text = String::from_utf8(
+        to_bytes(conflict.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(c_text.contains("\"error\"") && c_text.contains("\"message\""));
+    assert!(
+        !c_text.contains(&mock.base) && !c_text.contains("http://"),
+        "internal URL scrubbed: {c_text}"
+    );
+
+    let bad_json_ok_status = p2_json_req(
+        &router,
+        Some(&cookie),
+        "DELETE",
+        "/ui-api/chats/plainjson",
+        None,
+    )
+    .await;
+    assert_eq!(
+        bad_json_ok_status.status(),
+        StatusCode::BAD_GATEWAY,
+        "2xx non-JSON upstream response becomes 502"
+    );
+}
+
+#[tokio::test]
+async fn web_search_rate_limit_30_per_caller() {
+    let (mock, shared) = start_pack2_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+
+    for i in 0..30 {
+        let r = p2_json_req(
+            &router,
+            Some(&cookie),
+            "POST",
+            "/ui-api/tools/web_search",
+            Some(json!({"query": format!("query {i}")})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "request {i} within limit");
+    }
+    let r31 = p2_json_req(
+        &router,
+        Some(&cookie),
+        "POST",
+        "/ui-api/tools/web_search",
+        Some(json!({"query": "one too many"})),
+    )
+    .await;
+    assert_eq!(r31.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(shared.calls.load(Ordering::SeqCst), 30);
+
+    // Another caller key has its own bucket.
+    let other = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/tools/web_search")
+                .header(header::AUTHORIZATION, "Bearer user-b-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"query": "other"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn public_share_routes_no_login_no_auth_header_xss_safe_and_404() {
+    let (mock, shared) = start_pack2_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let token = "a".repeat(32);
+
+    let r_json = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/ui-api/public-shares/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_json.status(), StatusCode::OK);
+    assert_eq!(
+        r_json
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let jv = body_json(r_json).await;
+    assert_eq!(jv["title"], "Shared plan");
+    assert_eq!(jv["shared"], true);
+
+    let page = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(
+        page.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("<link rel=\"stylesheet\" href=\"/style.css\">"));
+    assert!(html.contains("<title>Shared plan - CowabungaAI</title>"));
+    assert!(html.contains("<div class=\"share-msg user\">"));
+    assert!(html.contains("<div class=\"share-msg assistant\">"));
+    assert!(html.contains("hello\nworld"));
+    assert!(html.contains("<details class=\"thinking\"><summary>Thinking</summary>"));
+    assert!(html.contains("<footer class=\"share-footer\">© 2026 CowauingaAI</footer>"));
+    assert!(html.contains("<a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a>"));
+    assert!(!html.contains(&mock.base));
+
+    {
+        let bearers = lock(&shared.bearers);
+        assert_eq!(bearers.len(), 2);
+        assert_eq!(
+            bearers[0], None,
+            "public JSON proxy sends no Authorization header upstream"
+        );
+        assert_eq!(
+            bearers[1], None,
+            "public page sends no Authorization header upstream"
+        );
+    }
+
+    let xss_token = "d".repeat(32);
+    let xss_page = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{xss_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xss_page.status(), StatusCode::OK);
+    let xhtml = String::from_utf8(
+        to_bytes(xss_page.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for raw_payload in [
+        "<script>alert(1)</script>",
+        "<script>window.pwned=1</script>",
+        "<script>think()</script>",
+        "<b>sys</b>",
+        "<img src=x onerror=alert(2)>",
+    ] {
+        assert!(
+            !xhtml.contains(raw_payload),
+            "unescaped HTML leaked: {raw_payload}"
+        );
+    }
+    assert!(xhtml.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(xhtml.contains("&amp; &quot;q&quot; &#39;a&#39;"));
+    assert!(xhtml.contains("&lt;b&gt;sys&lt;/b&gt;"));
+    assert!(xhtml.contains("window.pwned=1"));
+
+    let missing = "c".repeat(32);
+    let r_miss_json = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/ui-api/public-shares/{missing}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_miss_json.status(), StatusCode::NOT_FOUND);
+    assert!(body_json(r_miss_json).await.get("error").is_some());
+
+    let r_miss_html = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{missing}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_miss_html.status(), StatusCode::NOT_FOUND);
+    let mhtml = String::from_utf8(
+        to_bytes(r_miss_html.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mhtml.contains("status 404"));
+    assert!(mhtml.contains("href=\"/\""));
+
+    let pub_before = shared.public_calls.load(Ordering::SeqCst);
+    for bad_tok in [
+        "short",
+        "bad-token-123456789",
+        &"a".repeat(65),
+        &"a".repeat(15),
+    ] {
+        let r1 = router
+            .clone()
+            .oneshot(
+                req_builder("GET", &format!("/ui-api/public-shares/{bad_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.status(),
+            StatusCode::NOT_FOUND,
+            "invalid token {bad_tok}"
+        );
+        let r2 = router
+            .clone()
+            .oneshot(
+                req_builder("GET", &format!("/shared/{bad_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        shared.public_calls.load(Ordering::SeqCst),
+        pub_before,
+        "invalid token format never hits upstream public endpoint"
+    );
+
+    let bad_host = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/shared/{token}"))
+                .header(header::HOST, "evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_host.status(),
+        StatusCode::FORBIDDEN,
+        "security_mw Host check applies to /shared"
+    );
+}
+
+#[tokio::test]
+async fn public_share_per_ip_rate_limit_60_per_minute() {
+    let (mock, _shared) = start_pack2_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let token = "a".repeat(32);
+    for i in 0..60 {
+        let r = router
+            .clone()
+            .oneshot(
+                req_builder("GET", &format!("/ui-api/public-shares/{token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "request {i}");
+    }
+    let r61 = router
+        .clone()
+        .oneshot(
+            req_builder("GET", &format!("/shared/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r61.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn allowlist_tools_tool_calls_multimodal_and_text_budget_rules() {
+    let call_ok =
+        |body: Value| build_allowlisted_payload(&body, "def", 100, 32_000, 128_000, 32_768, 4096);
+
+    let full = call_ok(json!({
+        "model": "vision-model",
+        "messages": [
+            {"role": "user", "content": "Weather in NYC?"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"},
+                    "extra_tc": "drop"
+                }],
+                "extra_msg": "drop"
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny 22C", "name": "get_weather"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                "extra_fn": "drop"
+            },
+            "extra_tool": "drop"
+        }],
+        "tool_choice": "auto",
+        "parallel_tool_calls": false
+    }))
+    .expect("valid tool conversation allowed");
+
+    assert_eq!(
+        full["messages"][1],
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"}
+            }]
+        })
+    );
+    assert_eq!(
+        full["messages"][2],
+        json!({"role": "tool", "content": "sunny 22C", "tool_call_id": "call_1"})
+    );
+    assert_eq!(
+        full["tools"],
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }])
+    );
+    assert_eq!(full["tool_choice"], "auto");
+    assert_eq!(full["parallel_tool_calls"], false);
+
+    for tc in [
+        json!({"type": "function", "function": {"name": "get_weather"}}),
+        json!("none"),
+        json!("required"),
+    ] {
+        let ok = call_ok(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": tc
+        }))
+        .unwrap();
+        assert_eq!(ok["tool_choice"], tc);
+    }
+
+    for bad in [
+        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "bogus"}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": 123}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": {"type": "function", "function": {"name": "bad name"}}}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": {"type": "function"}}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "parallel_tool_calls": "yes"}),
+        json!({"messages": [{"role": "assistant", "content": null}]}),
+        json!({"messages": [{"role": "assistant", "content": null, "tool_calls": []}]}),
+        json!({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]}),
+        json!({"messages": [{"role": "system", "content": [{"type": "text", "text": "hi"}]}]}),
+        json!({"messages": [{"role": "tool", "content": "res"}]}),
+        json!({"messages": [{"role": "tool", "tool_call_id": "", "content": "res"}]}),
+        json!({"messages": [{"role": "tool", "tool_call_id": "a".repeat(129), "content": "res"}]}),
+        json!({"messages": [{"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "res"}]}]}),
+        json!({"messages": [{"role": "user", "content": "hi", "tool_calls": [{"id": "x", "function": {"name": "f", "arguments": "{}"}}]}]}),
+        json!({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "https://x.com/v"}}]}]}),
+        json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/gif;base64,AAAA"}}]}]}),
+        json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:text/html;base64,AAAA"}}]}]}),
+        json!({"messages": [{"role": "user", "content": Value::Array((0..17).map(|_| json!({"type": "text", "text": "x"})).collect())}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": Value::Array((0..17).map(|_| json!({"type": "function", "function": {"name": "f"}})).collect())}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "other", "function": {"name": "f"}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bad!name"}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": ""}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "a".repeat(65)}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "description": "d".repeat(1025)}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": "not-object"}}]}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": {"pad": "x".repeat(17_000)}}}]}),
+        json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "x".repeat(16_001)}}]}
+        ]}),
+        json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "", "function": {"name": "f", "arguments": "{}"}}]}
+        ]}),
+        json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "other", "function": {"name": "f", "arguments": "{}"}}]}
+        ]}),
+    ] {
+        assert!(
+            call_ok(bad.clone()).is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+
+    // Image data URL exact size boundary: <= 8_000_000 chars accepted, +1 rejected.
+    let prefix = "data:image/png;base64,";
+    let exact_url = format!("{}{}", prefix, "A".repeat(8_000_000 - prefix.len()));
+    assert_eq!(exact_url.len(), 8_000_000);
+    let big_msg = json!({
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": exact_url}}
+        ]}]
+    });
+    assert!(build_allowlisted_payload(&big_msg, "def", 100, 10, 20, 32_768, 4096).is_ok());
+
+    let over_url = format!("{}A", exact_url);
+    let over_msg = json!({
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": over_url}}
+        ]}]
+    });
+    assert!(build_allowlisted_payload(&over_msg, "def", 100, 10, 20, 32_768, 4096).is_err());
+
+    let http_2048 = format!(
+        "https://example.com/{}",
+        "a".repeat(2048 - "https://example.com/".len())
+    );
+    assert_eq!(http_2048.len(), 2048);
+    let http_2049 = format!("{}a", http_2048);
+    assert!(
+        call_ok(json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": http_2048}}]}]}))
+            .is_ok()
+    );
+    assert!(
+        call_ok(json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": http_2049}}]}]}))
+            .is_err()
+    );
+
+    // Multimodal parts cleaned and only text chars count toward message/total char limits.
+    let mm = build_allowlisted_payload(
+        &json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "12345", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "https://example.com/pic.png", "detail": "high"}}
+            ]}]
+        }),
+        "def",
+        100,
+        5,
+        5,
+        32_768,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(
+        mm["messages"][0]["content"],
+        json!([
+            {"type": "text", "text": "12345"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}}
+        ])
+    );
+    assert!(
+        build_allowlisted_payload(
+            &json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "12345"},
+                {"type": "text", "text": "67890"}
+            ]}]}),
+            "def",
+            100,
+            5,
+            10,
+            32_768,
+            4096,
+        )
+        .is_err(),
+        "sum of text part chars counts against max_message_chars"
+    );
+}
+
+#[tokio::test]
+async fn chat_proxy_tools_multimodal_end_to_end_and_24mib_cap() {
+    let mock = start_default_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+
+    let img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let body = json!({
+        "model": "model-1",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Describe"}, {"type": "image_url", "image_url": {"url": img}}]},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "tc1", "function": {"name": "calculator", "arguments": "{\"expression\":\"2+2\"}"}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": "4"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "calculator", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true
+    });
+    let r = router
+        .clone()
+        .oneshot(chat_post(Some(&cookie), body))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let sse = String::from_utf8(to_bytes(r.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(sse.contains("Hello"));
+    let sent = lock(&mock.shared.bodies).last().unwrap().clone();
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(sent["messages"][1]["tool_calls"][0]["id"], "tc1");
+    assert_eq!(sent["messages"][1]["tool_calls"][0]["type"], "function");
+    assert_eq!(
+        sent["messages"][2],
+        json!({"role": "tool", "content": "4", "tool_call_id": "tc1"})
+    );
+    assert_eq!(sent["tools"][0]["function"]["name"], "calculator");
+    assert_eq!(sent["tool_choice"], "auto");
+    assert_eq!(sent["parallel_tool_calls"], true);
+
+    let before = mock.shared.calls.load(Ordering::SeqCst);
+    let boundary_text = chat_post(
+        Some(&cookie),
+        json!({"messages": [{"role": "user", "content": "x".repeat(32_001)}]}),
+    );
+    let rb = router.clone().oneshot(boundary_text).await.unwrap();
+    assert_eq!(rb.status(), StatusCode::BAD_REQUEST);
+
+    let oversized_bytes =
+        format!("{{\"pad\":\"{}\"}}", "a".repeat(24 * 1024 * 1024 + 16)).into_bytes();
+    let r_over = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/chat")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_over.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(mock.shared.calls.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn pack2_template_renders_all_required_ids_once_and_in_order() {
+    let mock = start_default_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+    let page = router
+        .oneshot(
+            req_builder("GET", "/")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let required_ids = [
+        "sidebar",
+        "thread-search",
+        "folder-filter",
+        "thread-list",
+        "preferences-btn",
+        "api-keys-btn",
+        "prompts-btn",
+        "files-btn",
+        "zen-toggle",
+        "logout-btn",
+        "model",
+        "new-chat",
+        "model-status",
+        "branch-bar",
+        "branch-select",
+        "branch-new-btn",
+        "branch-rename-btn",
+        "branch-delete-btn",
+        "messages",
+        "empty-state",
+        "composer",
+        "params-error",
+        "param-preset-select",
+        "param-preset-save",
+        "param-preset-delete",
+        "system-prompt",
+        "max-tokens",
+        "temperature",
+        "top-p",
+        "top-k",
+        "freq-penalty",
+        "pres-penalty",
+        "seed",
+        "reasoning-effort",
+        "stop-sequences",
+        "reset-chat-params",
+        "export-md-btn",
+        "export-json-btn",
+        "share-chat-btn",
+        "chat-folder",
+        "chat-tags",
+        "chat-tools-enabled",
+        "chat-rag-enabled",
+        "share-link-box",
+        "share-link-value",
+        "copy-share-link-btn",
+        "image-attach-btn",
+        "image-file-input",
+        "voice-input-btn",
+        "read-last-btn",
+        "web-search-btn",
+        "voice-status",
+        "image-preview-strip",
+        "prompt",
+        "send",
+        "stop",
+        "preferences-dialog",
+        "pref-theme",
+        "pref-font-size",
+        "pref-sync-chats",
+        "pref-tools-enabled",
+        "preferences-status",
+        "sync-chats-btn",
+        "prompts-dialog",
+        "prompts-title",
+        "prompts-close",
+        "prompt-form",
+        "prompt-name-input",
+        "prompt-template-input",
+        "prompt-reset-btn",
+        "prompt-save-btn",
+        "prompts-status",
+        "prompts-list",
+        "files-dialog",
+        "files-title",
+        "files-close",
+        "file-upload-input",
+        "file-upload-btn",
+        "files-status",
+        "files-list",
+        "status-live",
+    ];
+    for id in required_ids {
+        let needle = format!("id=\"{}\"", id);
+        assert_eq!(
+            html.matches(&needle).count(),
+            1,
+            "expected exactly one element with {needle}"
+        );
+    }
+
+    for marker in [
+        "<label for=\"model\">",
+        "role=\"log\"",
+        "id=\"status-live\"",
+        "role=\"status\"",
+        "aria-label=\"Message to model\"",
+        "class=\"product-copyright\">© 2026 CowauingaAI</div>",
+        "<script src=\"/app.js\" type=\"module\"></script>",
+        "window.__cbComposerGuard",
+        "Reusable prompts. Use {{input}} in a template",
+        "Summarize this: {{input}}",
+        "Public read-only link. Revoke from the link manager if shared by mistake.",
+    ] {
+        assert!(html.contains(marker), "missing marker {marker}");
+    }
+    assert_eq!(
+        html.matches("<script src=\"/app.js\" type=\"module\"></script>")
+            .count(),
+        1,
+        "module script tag appears exactly once"
+    );
+
+    let sidebar_tools_start = html.find("class=\"sidebar-tools\"").unwrap();
+    let sidebar_tools_end = html[sidebar_tools_start..]
+        .find("</div>")
+        .map(|i| sidebar_tools_start + i)
+        .unwrap();
+    let tools_html = &html[sidebar_tools_start..sidebar_tools_end];
+    let pos = |id: &str| tools_html.find(&format!("id=\"{id}\"")).unwrap();
+    assert!(pos("preferences-btn") < pos("api-keys-btn"));
+    assert!(pos("api-keys-btn") < pos("prompts-btn"));
+    assert!(pos("prompts-btn") < pos("files-btn"));
+    assert!(pos("files-btn") < pos("zen-toggle"));
+
+    let ms = html.find("id=\"model-status\"").unwrap();
+    let bb = html.find("id=\"branch-bar\"").unwrap();
+    let ca = html.find("class=\"chat-area\"").unwrap();
+    assert!(
+        ms < bb && bb < ca,
+        "branch bar sits after model-status before chat-area"
+    );
+
+    let form_start = html.find("<form id=\"composer\"").unwrap();
+    let form_end = html[form_start..]
+        .find("</form>")
+        .map(|i| form_start + i)
+        .unwrap();
+    let form_html = &html[form_start..form_end];
+    assert!(!form_html.contains("id=\"prompt-form\""));
+    assert!(
+        form_html.find("class=\"composer-attach-bar\"").unwrap()
+            < form_html.find("class=\"composer-row\"").unwrap()
+    );
+    assert!(
+        form_html.find("id=\"image-preview-strip\"").unwrap()
+            > form_html.find("class=\"composer-attach-bar\"").unwrap()
+    );
 }

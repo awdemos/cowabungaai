@@ -167,6 +167,40 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   penalties -2..2, `seed` uint32, and `stop` 1..4 non-empty sequences (<=256 chars
   at proxy, <=128 in UI validation). Chat panel also offers Markdown/JSON export,
   sidebar search (`Ctrl+K`), and a context token estimate meter.
+- Feature Pack 2 (WebUI + API):
+  - Branching chats: `thread.messages` is active branch's live array;
+    `thread.branches` holds `{id,name,createdAt,messages}` snapshots and
+    `activeBranchId` selects active branch (`syncActiveBranchSnapshot` keeps active
+    entry synced). Editing a user message forks a new branch at its index.
+  - Server chat sync (migration V3 tables `webui_chats`, `webui_shares`,
+    `webui_documents`): authenticated `/api/v1/chats` GET and `/api/v1/chats/sync`
+    POST (`{"threads":[],"deletedIds":[]}` LWW by `updatedAt` ms in one IMMEDIATE tx)
+    return `{"threads":[...]}`; `/api/v1/chats/{id}` DELETE. WebUI syncs via
+    `/ui-api/chats` when `syncChats` preference enabled or `Sync chats now` clicked.
+  - Share links: `POST /api/v1/shares` returns `path` `/shared/<token>` once (only
+    SHA-256 token hash stored); public unauthenticated API `GET
+    /api/v1/shares/public/{token}` and UI page `/shared/<token>` (plus proxy
+    `/ui-api/public-shares/<token>`), both rate-limited per IP. Revoke via
+    `DELETE /api/v1/shares/{id}`. WebUI has Share link button + Copy in Chat
+    parameters.
+  - RAG: `POST`/`GET /api/v1/files` and `DELETE /api/v1/files/{id}` store text
+    chunks (max 200k chars/doc, 100 docs/user). `POST /api/v1/rag/query` does
+    lexical BM25 retrieval (`method: "bm25"`). WebUI Files / RAG dialog uploads
+    text/code files and attaches docs per chat (`ragEnabled`, `attachedDocIds`).
+  - Tools and web search: `POST /api/v1/tools/web_search` queries SearXNG at
+    `COWABUNGA_SEARCH_BASE_URL` (default `http://127.0.0.1:18080`, 8s timeout,
+    30/min per key). WebUI tool loop executes `calculator` (pure parser, never
+    `eval`), `get_current_time`, `web_search` up to 3 rounds when `tools` enabled
+    per chat or in Preferences. Proxy `build_allowlisted_payload` allows `tool`
+    role, `tool_calls`, `tools`, `tool_choice` with bounds.
+  - Other WebUI features: inline sidebar rename, prompt library and slash
+    commands (`/branch`, `/zen`, `/clear`, `/search <query>` and `/<preset>` with
+    `{{input}}`), per-chat folder/tags and pinned-first sidebar + folder filter
+    (`Ctrl+K` search), themes (`dark`, `light`, `contrast`) and font sizes in
+    Preferences, per-chat sampling parameter presets, image attachments gated to
+    vision-capable models (runtime-only base64, `imageNames` persisted), browser
+    SpeechRecognition dictation and speechSynthesis read-aloud.
+
 - Model endpoints: bundles wire gRPC via Zarf var `GRPC_MODELS` (Helm
   `api.grpcModels`, env `COWABUNGA_GRPC_MODELS`) in format
   `name=http://host:port,...` (full `http://` or `https://` URIs required, never

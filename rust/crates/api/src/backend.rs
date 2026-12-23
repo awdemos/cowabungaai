@@ -1538,6 +1538,53 @@ mod tests {
     }
 
     #[test]
+    fn build_body_preserves_tool_calls_tool_call_id_and_image_url_parts() {
+        let backend = OpenAiCompatBackend::new(
+            "http://127.0.0.1:1/v1".to_string(),
+            "upstream-model".to_string(),
+            None,
+        );
+        let req = sample_request(json!({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"}}
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_abc", "type": "function", "function": {"name": "inspect", "arguments": "{\"zoom\":2}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_abc", "content": "pixels"}
+            ]
+        }));
+        req.validate().expect("multimodal tool request is valid");
+        let body = backend.build_body(&req, false);
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "what is in this image?"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["detail"],
+            "high"
+        );
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_abc");
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["name"],
+            "inspect"
+        );
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            "{\"zoom\":2}"
+        );
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_abc");
+        assert_eq!(body["messages"][2]["content"], "pixels");
+    }
+
+    #[test]
     fn sse_decoder_handles_utf8_split_multiline_and_tail() {
         let mut dec = SseDecoder::new();
         let line1 = "{\"id\":\"c1\",";

@@ -8,13 +8,24 @@ use sha2::Digest;
 use tokio::sync::RwLock;
 
 use crate::error::StorageError;
-use crate::storage::{ApiKeyRecord, ApiKeySummary, MAX_ACTIVE_KEYS_PER_USER, Storage};
+use crate::storage::{
+    ApiKeyRecord, ApiKeySummary, MAX_ACTIVE_KEYS_PER_USER, MAX_WEBUI_CHATS_RETURNED,
+    MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow, WebuiChatWrite, WebuiDocRow,
+};
 
 #[derive(Debug)]
 struct StoredKeyMeta {
     user_id: String,
     summary: ApiKeySummary,
     key_hash: String,
+}
+
+#[derive(Debug, Default)]
+struct WebuiMemoryData {
+    chats: HashMap<(String, String), WebuiChatRow>,
+    shares: HashMap<String, ShareRow>,
+    share_token_hashes: HashMap<String, String>,
+    docs: HashMap<String, WebuiDocRow>,
 }
 
 /// In-memory implementation of the storage seam.
@@ -24,6 +35,7 @@ pub struct MemoryStorage {
     api_keys: Arc<RwLock<HashMap<String, ApiKeyRecord>>>,
     by_hash: Arc<RwLock<HashMap<String, ApiKeyRecord>>>,
     key_meta: Arc<RwLock<HashMap<String, StoredKeyMeta>>>,
+    webui: Arc<RwLock<WebuiMemoryData>>,
 }
 
 impl MemoryStorage {
@@ -34,6 +46,7 @@ impl MemoryStorage {
             api_keys: Arc::new(RwLock::new(HashMap::new())),
             by_hash: Arc::new(RwLock::new(HashMap::new())),
             key_meta: Arc::new(RwLock::new(HashMap::new())),
+            webui: Arc::new(RwLock::new(WebuiMemoryData::default())),
         }
     }
 
@@ -180,5 +193,180 @@ impl Storage for MemoryStorage {
         };
         entry.summary.is_active = false;
         Ok(())
+    }
+
+    async fn sync_webui_chats(
+        &self,
+        user_id: &str,
+        deleted_ids: &[String],
+        items: Vec<WebuiChatWrite>,
+    ) -> Result<Vec<WebuiChatRow>, StorageError> {
+        let mut data = self.webui.write().await;
+        for id in deleted_ids {
+            data.chats.remove(&(user_id.to_string(), id.clone()));
+        }
+        for item in items {
+            let key = (user_id.to_string(), item.id.clone());
+            let replace = match data.chats.get(&key) {
+                Some(existing) => item.updated_at > existing.updated_at,
+                None => true,
+            };
+            if replace {
+                data.chats.insert(
+                    key,
+                    WebuiChatRow {
+                        id: item.id,
+                        updated_at: item.updated_at,
+                        payload_json: item.payload_json,
+                    },
+                );
+            }
+        }
+        let mut rows: Vec<WebuiChatRow> = data
+            .chats
+            .iter()
+            .filter(|((uid, _), _)| uid == user_id)
+            .map(|(_, row)| row.clone())
+            .collect();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        rows.truncate(MAX_WEBUI_CHATS_RETURNED);
+        Ok(rows)
+    }
+
+    async fn delete_webui_chat(&self, user_id: &str, id: &str) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        Ok(data
+            .chats
+            .remove(&(user_id.to_string(), id.to_string()))
+            .is_some())
+    }
+
+    async fn insert_share(
+        &self,
+        user_id: &str,
+        id: &str,
+        token_hash: &str,
+        title: &str,
+        payload_json: &str,
+        created_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = self.webui.write().await;
+        if data.shares.contains_key(id) || data.share_token_hashes.contains_key(token_hash) {
+            return Err(StorageError::Conflict(
+                "duplicate share id or token hash".to_string(),
+            ));
+        }
+        data.share_token_hashes
+            .insert(token_hash.to_string(), id.to_string());
+        data.shares.insert(
+            id.to_string(),
+            ShareRow {
+                id: id.to_string(),
+                user_id: user_id.to_string(),
+                title: title.to_string(),
+                payload_json: payload_json.to_string(),
+                created_at: created_at_ms,
+                is_active: true,
+            },
+        );
+        Ok(())
+    }
+
+    async fn get_active_share_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ShareRow>, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data
+            .share_token_hashes
+            .get(token_hash)
+            .and_then(|id| data.shares.get(id))
+            .filter(|s| s.is_active)
+            .cloned())
+    }
+
+    async fn list_shares(&self, user_id: &str) -> Result<Vec<ShareRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<ShareRow> = data
+            .shares
+            .values()
+            .filter(|s| s.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        out.truncate(100);
+        Ok(out)
+    }
+
+    async fn revoke_share(&self, user_id: &str, id: &str) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        match data.shares.get_mut(id).filter(|s| s.user_id == user_id) {
+            Some(row) => {
+                row.is_active = false;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn insert_webui_document(&self, doc: WebuiDocRow) -> Result<(), StorageError> {
+        let mut data = self.webui.write().await;
+        if data.docs.contains_key(&doc.id) {
+            return Err(StorageError::Conflict("duplicate document id".to_string()));
+        }
+        let count = data
+            .docs
+            .values()
+            .filter(|d| d.user_id == doc.user_id)
+            .count();
+        if count >= MAX_WEBUI_DOCUMENTS_PER_USER {
+            return Err(StorageError::Conflict(
+                "Document limit reached (100). Delete unused documents first.".to_string(),
+            ));
+        }
+        data.docs.insert(doc.id.clone(), doc);
+        Ok(())
+    }
+
+    async fn list_webui_documents(&self, user_id: &str) -> Result<Vec<WebuiDocRow>, StorageError> {
+        let data = self.webui.read().await;
+        let mut out: Vec<WebuiDocRow> = data
+            .docs
+            .values()
+            .filter(|d| d.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        out.truncate(MAX_WEBUI_DOCUMENTS_PER_USER);
+        Ok(out)
+    }
+
+    async fn get_webui_documents(
+        &self,
+        user_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<WebuiDocRow>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data = self.webui.read().await;
+        let mut out: Vec<WebuiDocRow> = data
+            .docs
+            .values()
+            .filter(|d| d.user_id == user_id && ids.iter().any(|id| id == &d.id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        Ok(out)
+    }
+
+    async fn delete_webui_document(&self, user_id: &str, id: &str) -> Result<bool, StorageError> {
+        let mut data = self.webui.write().await;
+        let owned = data.docs.get(id).is_some_and(|d| d.user_id == user_id);
+        if !owned {
+            return Ok(false);
+        }
+        data.docs.remove(id);
+        Ok(true)
     }
 }

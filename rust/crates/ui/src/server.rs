@@ -32,7 +32,13 @@ pub const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_SESSIONS: usize = 50_000;
 pub const DEFAULT_CONTEXT_WINDOW: usize = 262_144;
 const MAX_LOGIN_BODY: usize = 16 * 1024;
-const MAX_CHAT_BODY: usize = 256 * 1024;
+const MAX_CHAT_BODY: usize = 24 * 1024 * 1024;
+const MAX_SYNC_BODY: usize = 4 * 1024 * 1024;
+const MAX_SHARE_CREATE_BODY: usize = 3 * 1024 * 1024;
+const MAX_FILE_UPLOAD_BODY: usize = 1024 * 1024;
+const MAX_RAG_BODY: usize = 32 * 1024;
+const MAX_WEB_SEARCH_BODY: usize = 8 * 1024;
+const MAX_PROXY_RESP_BODY: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_MODELS_BODY: usize = 2 * 1024 * 1024;
 
@@ -483,13 +489,39 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
         .route("/ui-api/models", get(models_proxy))
         .route("/ui-api/chat", post(chat_proxy))
         .route("/ui-api/keys", get(list_keys_proxy).post(create_key_proxy))
-        .route("/ui-api/keys/{id}", axum::routing::delete(revoke_key_proxy));
+        .route("/ui-api/keys/{id}", axum::routing::delete(revoke_key_proxy))
+        .route("/ui-api/chats", get(list_chats_proxy))
+        .route("/ui-api/chats/sync", post(sync_chats_proxy))
+        .route(
+            "/ui-api/chats/{id}",
+            axum::routing::delete(delete_chat_proxy),
+        )
+        .route(
+            "/ui-api/shares",
+            get(list_shares_proxy).post(create_share_proxy),
+        )
+        .route(
+            "/ui-api/shares/{id}",
+            axum::routing::delete(delete_share_proxy),
+        )
+        .route(
+            "/ui-api/files",
+            get(list_files_proxy).post(upload_file_proxy),
+        )
+        .route(
+            "/ui-api/files/{id}",
+            axum::routing::delete(delete_file_proxy),
+        )
+        .route("/ui-api/rag/query", post(rag_query_proxy))
+        .route("/ui-api/tools/web_search", post(web_search_proxy))
+        .route("/ui-api/public-shares/{token}", get(public_share_proxy));
 
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/login", get(login_page).post(login_post))
         .route("/logout", get(logout_handler).post(logout_handler))
         .route("/", get(index_handler))
+        .route("/shared/{token}", get(shared_page_handler))
         .route("/style.css", get(css_handler))
         .route("/app.js", get(js_handler))
         .merge(api)
@@ -1326,6 +1358,696 @@ async fn revoke_key_proxy(
     .await
 }
 
+async fn upstream_json_proxy(
+    cfg: &AppCfg,
+    method: reqwest::Method,
+    upstream_path: &str,
+    bearer: Option<&str>,
+    body_bytes: Option<Vec<u8>>,
+    timeout_dur: Duration,
+) -> Response {
+    let url = format!("{}{}", cfg.api_base, upstream_path);
+    let mut req_b = cfg.client.request(method, &url);
+    if let Some(key) = bearer {
+        req_b = req_b.bearer_auth(key);
+    }
+    if let Some(bytes) = body_bytes {
+        req_b = req_b
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(bytes);
+    }
+    let resp = match tokio::time::timeout(timeout_dur, req_b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "ui proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("ui proxy upstream request timed out");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service timed out",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let raw = match tokio::time::timeout(timeout_dur, read_body_bounded(resp, MAX_PROXY_RESP_BODY))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "ui proxy failed reading upstream body");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading model service response",
+                "upstream_error",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("ui proxy upstream body read timed out");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out reading model service response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => json_response(status, val),
+        Err(err) => {
+            tracing::warn!(error = %err, "ui proxy upstream returned invalid JSON");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service returned an invalid response",
+                "upstream_invalid_json",
+            )
+        }
+    }
+}
+
+fn valid_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_public_token(token: &str) -> bool {
+    (16..=64).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+async fn read_json_object_body(
+    req: Request,
+    cap: usize,
+) -> Result<(Vec<u8>, Map<String, Value>), Response> {
+    let bytes = to_bytes(req.into_body(), cap).await.map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body is too large or invalid",
+            "body_too_large",
+        )
+    })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be valid JSON",
+            "invalid_json",
+        )
+    })?;
+    let obj = val.as_object().cloned().ok_or_else(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object",
+            "invalid_body",
+        )
+    })?;
+    Ok((bytes.to_vec(), obj))
+}
+
+fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+    caller_identity(cfg, headers).ok_or_else(|| {
+        error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        )
+    })
+}
+
+fn invalid_id_response(kind: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        &format!("Invalid {}", kind),
+        "invalid_id",
+    )
+}
+
+async fn list_chats_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/chats",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn sync_chats_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, _obj) = match read_json_object_body(req, MAX_SYNC_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/chats/sync",
+        Some(&caller.key),
+        Some(raw),
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn delete_chat_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("chat id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/chats/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn list_shares_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/shares",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn create_share_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_SHARE_CREATE_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !obj.get("thread").is_some_and(Value::is_object) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Share request requires a thread object",
+            "invalid_body",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/shares",
+        Some(&caller.key),
+        Some(raw),
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn delete_share_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("share id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/shares/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn list_files_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        "/api/v1/files",
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn upload_file_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_FILE_UPLOAD_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 120 && !s.chars().any(char::is_control)
+        })
+        .unwrap_or(false);
+    let valid_text = obj
+        .get("content_text")
+        .and_then(Value::as_str)
+        .map(|s| !s.is_empty() && s.chars().count() <= 200_000)
+        .unwrap_or(false);
+    if !valid_name || !valid_text {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "File upload requires a name (1..120 characters) and content_text (1..200000 characters)",
+            "invalid_file",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/files",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+async fn delete_file_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_caller(&cfg, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !valid_resource_id(&id) {
+        return invalid_id_response("file id");
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/api/v1/files/{id}"),
+        Some(&caller.key),
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+async fn rag_query_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (raw, obj) = match read_json_object_body(req, MAX_RAG_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty() && s.chars().count() <= 4_000)
+        .unwrap_or(false);
+    if !valid_query {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "RAG query requires a query string of 1 to 4000 characters",
+            "invalid_query",
+        );
+    }
+    if let Some(tk) = obj.get("top_k").filter(|v| !v.is_null()) {
+        if !tk.as_i64().is_some_and(|n| (1..=10).contains(&n)) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "top_k must be an integer between 1 and 10",
+                "invalid_top_k",
+            );
+        }
+    }
+    if let Some(ids) = obj.get("doc_ids").filter(|v| !v.is_null()) {
+        let ok = ids.as_array().is_some_and(|arr| {
+            arr.len() <= 50
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(valid_resource_id))
+        });
+        if !ok {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "doc_ids must be an array of up to 50 valid document ids",
+                "invalid_doc_ids",
+            );
+        }
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/rag/query",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+async fn web_search_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let caller = match require_caller(&cfg, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if rate_limited(&cfg, &format!("websearch:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many web search requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let (raw, obj) = match read_json_object_body(req, MAX_WEB_SEARCH_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let valid_query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 400 && !s.chars().any(char::is_control)
+        })
+        .unwrap_or(false);
+    if !valid_query {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Web search requires a query of 1 to 400 non-control characters",
+            "invalid_query",
+        );
+    }
+    if let Some(mr) = obj.get("max_results").filter(|v| !v.is_null()) {
+        if !mr.as_i64().is_some_and(|n| (1..=8).contains(&n)) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "max_results must be an integer between 1 and 8",
+                "invalid_max_results",
+            );
+        }
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::POST,
+        "/api/v1/tools/web_search",
+        Some(&caller.key),
+        Some(raw),
+        Duration::from_secs(25),
+    )
+    .await
+}
+
+fn public_client_rate_limited(cfg: &AppCfg, req: &Request) -> bool {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &cfg.trusted_proxies);
+    rate_limited(cfg, &format!("public-share:ip:{}", client_ip), 60)
+}
+
+async fn public_share_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    if !valid_public_token(&token) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "Shared chat was not found or has been revoked",
+            "not_found",
+        );
+    }
+    if public_client_rate_limited(&cfg, &req) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    upstream_json_proxy(
+        &cfg,
+        reqwest::Method::GET,
+        &format!("/api/v1/shares/public/{token}"),
+        None,
+        None,
+        cfg.models_timeout,
+    )
+    .await
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn share_html_response(status: StatusCode, html: String) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(html))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn render_shared_html(data: &Value) -> String {
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Shared chat");
+    let model = data.get("model").and_then(Value::as_str).unwrap_or("");
+    let mut body = String::new();
+    body.push_str(&format!(
+        "<header class=\"share-header\"><h1>{}</h1>{}</header>",
+        escape_html(title),
+        if model.is_empty() {
+            String::new()
+        } else {
+            format!("<p class=\"share-model\">Model: {}</p>", escape_html(model))
+        }
+    ));
+    if let Some(sys) = data
+        .get("systemPrompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        body.push_str(&format!(
+            "<details class=\"thinking share-system\"><summary>System prompt</summary><div class=\"share-content\">{}</div></details>",
+            escape_html(sys)
+        ));
+    }
+    body.push_str("<section class=\"share-messages\">");
+    if let Some(msgs) = data.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            let Some(mo) = m.as_object() else { continue };
+            let label = match mo.get("role").and_then(Value::as_str) {
+                Some("user") => "User",
+                Some("assistant") => "Assistant",
+                _ => continue,
+            };
+            let role = if label == "User" { "user" } else { "assistant" };
+            let content = mo.get("content").and_then(Value::as_str).unwrap_or("");
+            body.push_str(&format!(
+                "<div class=\"share-msg {}\"><div class=\"share-role\">{}</div><div class=\"share-content\">{}</div>",
+                role,
+                label,
+                escape_html(content)
+            ));
+            if let Some(reasoning) = mo
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                body.push_str(&format!(
+                    "<details class=\"thinking\"><summary>Thinking</summary><div class=\"share-content\">{}</div></details>",
+                    escape_html(reasoning)
+                ));
+            }
+            body.push_str("</div>");
+        }
+    }
+    body.push_str("</section>");
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>{} - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\">{}<footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>",
+        escape_html(title),
+        body
+    )
+}
+
+fn render_share_not_found_html() -> String {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Shared chat not found - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\"><header class=\"share-header\"><h1>Shared chat not found</h1><p class=\"share-model\">status 404</p></header><div class=\"share-msg assistant\"><div class=\"share-content\">This shared chat could not be found, has been revoked, or is temporarily unavailable.</div></div><footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>".to_string()
+}
+
+async fn shared_page_handler(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    if !valid_public_token(&token) {
+        return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+    }
+    if public_client_rate_limited(&cfg, &req) {
+        return share_html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Too many requests - CowabungaAI</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body class=\"share-page\"><main class=\"share-container\"><header class=\"share-header\"><h1>Too many requests</h1><p class=\"share-model\">status 429</p></header><div class=\"share-msg assistant\"><div class=\"share-content\">Please wait a moment and reload this shared chat.</div></div><footer class=\"share-footer\">© 2026 CowauingaAI</footer><p class=\"share-open-row\"><a class=\"share-open-link\" href=\"/\">Open CowabungaAI</a></p></main></body></html>".to_string(),
+        );
+    }
+    let url = format!("{}/api/v1/shares/public/{}", cfg.api_base, token);
+    let send_fut = cfg.client.get(&url).send();
+    let resp = match tokio::time::timeout(Duration::from_secs(10), send_fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "shared page upstream fetch transport error");
+            return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+        }
+        Err(_) => {
+            return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+        }
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html());
+    }
+    let raw = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_body_bounded(resp, MAX_PROXY_RESP_BODY),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        _ => return share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
+    };
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) if val.is_object() => share_html_response(StatusCode::OK, render_shared_html(&val)),
+        _ => share_html_response(StatusCode::NOT_FOUND, render_share_not_found_html()),
+    }
+}
+
+fn is_safe_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn clean_tool_calls(raw: &Value) -> Result<Vec<Value>, String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "tool_calls must be an array".to_string())?;
+    if arr.len() > 16 {
+        return Err("tool_calls must contain at most 16 items".to_string());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "each tool_call must be an object".to_string())?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+            .ok_or_else(|| "tool_call id must be 1 to 128 characters".to_string())?;
+        if let Some(t) = obj.get("type").filter(|v| !v.is_null()) {
+            if t.as_str() != Some("function") {
+                return Err("tool_call type must be function".to_string());
+            }
+        }
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "tool_call function must be an object".to_string())?;
+        let name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_tool_name(s))
+            .ok_or_else(|| "tool_call function name is invalid".to_string())?;
+        let arguments = func
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| s.chars().count() <= 16_000)
+            .ok_or_else(|| {
+                "tool_call arguments must be a string up to 16000 characters".to_string()
+            })?;
+        out.push(json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": arguments }
+        }));
+    }
+    Ok(out)
+}
+
+fn is_valid_image_url(url: &str) -> bool {
+    let is_data = url.starts_with("data:image/png;base64,")
+        || url.starts_with("data:image/jpeg;base64,")
+        || url.starts_with("data:image/webp;base64,");
+    if is_data {
+        return url.chars().count() <= 8_000_000;
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return url.chars().count() <= 2048;
+    }
+    false
+}
+
 pub fn build_allowlisted_payload(
     body: &Value,
     default_model: &str,
@@ -1376,14 +2098,71 @@ pub fn build_allowlisted_payload(
             .get("role")
             .and_then(Value::as_str)
             .ok_or_else(|| "message role must be a string".to_string())?;
-        if !matches!(role, "system" | "user" | "assistant" | "developer") {
+        if !matches!(role, "system" | "user" | "assistant" | "developer" | "tool") {
             return Err("message role is not allowed".to_string());
         }
-        let content = mo
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "message content must be a string".to_string())?;
-        let chars = content.chars().count();
+
+        let mut cleaned_tcs: Option<Vec<Value>> = None;
+        if let Some(tc_raw) = mo.get("tool_calls").filter(|v| !v.is_null()) {
+            if role != "assistant" {
+                return Err("tool_calls are only allowed on assistant messages".to_string());
+            }
+            cleaned_tcs = Some(clean_tool_calls(tc_raw)?);
+        }
+
+        let mut chars: usize = 0;
+        let clean_content: Value = match mo.get("content") {
+            Some(Value::String(s)) => {
+                chars = s.chars().count();
+                Value::String(s.clone())
+            }
+            None | Some(Value::Null)
+                if role == "assistant" && cleaned_tcs.as_ref().is_some_and(|t| !t.is_empty()) =>
+            {
+                Value::Null
+            }
+            Some(Value::Array(parts)) if role == "user" => {
+                if parts.len() > 16 {
+                    return Err("user content array must have at most 16 parts".to_string());
+                }
+                let mut clean_parts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let po = part
+                        .as_object()
+                        .ok_or_else(|| "content part must be an object".to_string())?;
+                    match po.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text = po
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| "text part requires string text".to_string())?;
+                            chars += text.chars().count();
+                            clean_parts.push(json!({ "type": "text", "text": text }));
+                        }
+                        Some("image_url") => {
+                            let url = po
+                                .get("image_url")
+                                .and_then(|iu| iu.get("url"))
+                                .and_then(Value::as_str)
+                                .filter(|u| is_valid_image_url(u))
+                                .ok_or_else(|| {
+                                    "image_url part has an invalid or oversized url".to_string()
+                                })?;
+                            clean_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                        _ => {
+                            return Err("content part type must be text or image_url".to_string());
+                        }
+                    }
+                }
+                Value::Array(clean_parts)
+            }
+            _ => return Err("message content must be a string for this role".to_string()),
+        };
+
         if chars > max_message_chars {
             return Err(format!(
                 "message exceeds maximum length of {} characters",
@@ -1394,9 +2173,113 @@ pub fn build_allowlisted_payload(
         if total_chars > max_total_chars {
             return Err("total prompt size exceeds limit".to_string());
         }
-        clean_msgs.push(json!({ "role": role, "content": content }));
+
+        let mut cm = Map::new();
+        cm.insert("role".into(), Value::String(role.to_string()));
+        cm.insert("content".into(), clean_content);
+        if let Some(tcs) = cleaned_tcs {
+            cm.insert("tool_calls".into(), Value::Array(tcs));
+        }
+        if role == "tool" {
+            let tid = mo
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+                .ok_or_else(|| {
+                    "tool message requires tool_call_id of 1 to 128 characters".to_string()
+                })?;
+            cm.insert("tool_call_id".into(), Value::String(tid.to_string()));
+        }
+        clean_msgs.push(Value::Object(cm));
     }
     clean.insert("messages".into(), Value::Array(clean_msgs));
+
+    if let Some(v) = obj.get("tools").filter(|v| !v.is_null()) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| "tools must be an array".to_string())?;
+        if arr.len() > 16 {
+            return Err("tools must contain at most 16 items".to_string());
+        }
+        let mut clean_tools = Vec::with_capacity(arr.len());
+        for item in arr {
+            let tobj = item
+                .as_object()
+                .ok_or_else(|| "each tool must be an object".to_string())?;
+            if tobj.get("type").and_then(Value::as_str) != Some("function") {
+                return Err("tool type must be function".to_string());
+            }
+            let fobj = tobj
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "tool function must be an object".to_string())?;
+            let name = fobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_tool_name(s))
+                .ok_or_else(|| "tool function name is invalid".to_string())?;
+            let mut fclean = Map::new();
+            fclean.insert("name".into(), Value::String(name.to_string()));
+            if let Some(d) = fobj.get("description").filter(|v| !v.is_null()) {
+                let ds = d
+                    .as_str()
+                    .filter(|s| s.chars().count() <= 1024)
+                    .ok_or_else(|| {
+                        "tool description must be a string up to 1024 characters".to_string()
+                    })?;
+                fclean.insert("description".into(), Value::String(ds.to_string()));
+            }
+            if let Some(p) = fobj.get("parameters").filter(|v| !v.is_null()) {
+                if !p.is_object() {
+                    return Err("tool parameters must be a JSON object".to_string());
+                }
+                let serialized = serde_json::to_string(p)
+                    .map_err(|_| "tool parameters could not be serialized".to_string())?;
+                if serialized.len() > 16_384 {
+                    return Err("tool parameters exceed 16384 bytes".to_string());
+                }
+                fclean.insert("parameters".into(), p.clone());
+            }
+            clean_tools.push(json!({ "type": "function", "function": Value::Object(fclean) }));
+        }
+        clean.insert("tools".into(), Value::Array(clean_tools));
+    }
+
+    if let Some(v) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        match v {
+            Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => {
+                clean.insert("tool_choice".into(), Value::String(s.clone()));
+            }
+            Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => {
+                let name = o
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| is_safe_tool_name(n))
+                    .ok_or_else(|| "tool_choice function name is invalid".to_string())?;
+                clean.insert(
+                    "tool_choice".into(),
+                    json!({
+                        "type": "function",
+                        "function": { "name": name }
+                    }),
+                );
+            }
+            _ => {
+                return Err(
+                    "tool_choice must be auto, none, required, or a function object".to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(v) = obj.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| "parallel_tool_calls must be a boolean".to_string())?;
+        clean.insert("parallel_tool_calls".into(), Value::Bool(b));
+    }
 
     let max_tokens = match obj.get("max_tokens") {
         None | Some(Value::Null) => default_max_tokens,

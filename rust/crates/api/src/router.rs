@@ -405,6 +405,43 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
             "/openai/v1/keys/{id}",
             post(routes::keys::revoke_key).delete(routes::keys::revoke_key),
         )
+        .route("/api/v1/chats", get(routes::webui_chats::list_chats))
+        .route(
+            "/api/v1/chats/sync",
+            post(routes::webui_chats::sync_chats).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/chats/{id}",
+            axum::routing::delete(routes::webui_chats::delete_chat),
+        )
+        .route(
+            "/api/v1/shares",
+            get(routes::webui_shares::list_shares)
+                .post(routes::webui_shares::create_share)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/shares/{id}",
+            axum::routing::delete(routes::webui_shares::revoke_share),
+        )
+        .route(
+            "/api/v1/files",
+            get(routes::webui_files::list_files)
+                .post(routes::webui_files::upload_file)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/files/{id}",
+            axum::routing::delete(routes::webui_files::delete_file),
+        )
+        .route("/api/v1/rag/query", post(routes::webui_files::rag_query))
+        .route(
+            "/api/v1/tools/web_search",
+            post(routes::webui_search::web_search).layer(middleware::from_fn_with_state(
+                routes::webui_search::WebSearchRateLimiter::new(),
+                routes::webui_search::web_search_rate_limit_middleware,
+            )),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -414,7 +451,14 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
     let public = Router::new()
         .route("/healthz", get(routes::health::healthz))
         .route("/ready", get(routes::health::ready))
-        .route("/live", get(routes::health::live));
+        .route("/live", get(routes::health::live))
+        .route(
+            "/api/v1/shares/public/{token}",
+            get(routes::webui_shares::get_public_share).layer(middleware::from_fn_with_state(
+                routes::webui_shares::PublicShareRateLimiter::new(),
+                routes::webui_shares::public_share_rate_limit_middleware,
+            )),
+        );
 
     public
         .merge(protected)

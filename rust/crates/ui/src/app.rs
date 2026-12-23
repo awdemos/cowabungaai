@@ -15,12 +15,15 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                 </div>
                 <div class="sidebar-search">
                     <input id="thread-search" type="search" placeholder="Search chats (Ctrl+K)" aria-label="Search chats" autocomplete="off"/>
+                    <select id="folder-filter" aria-label="Filter chats by folder"><option value="">"All folders"</option></select>
                 </div>
                 <ul id="thread-list" class="thread-list"></ul>
                 <div class="sidebar-foot">
                     <div class="sidebar-tools">
                         <button id="preferences-btn" type="button" class="secondary-btn" aria-haspopup="dialog" aria-controls="preferences-dialog">"Preferences"</button>
                         <button id="api-keys-btn" type="button" class="secondary-btn" aria-haspopup="dialog" aria-controls="api-keys-dialog">"API keys"</button>
+                        <button id="prompts-btn" type="button" class="secondary-btn" aria-haspopup="dialog" aria-controls="prompts-dialog">"Prompts"</button>
+                        <button id="files-btn" type="button" class="secondary-btn" aria-haspopup="dialog" aria-controls="files-dialog">"Files / RAG"</button>
                         <button id="zen-toggle" type="button" class="secondary-btn sidebar-zen-btn" aria-pressed="false" aria-keyshortcuts="Alt+Z" title="Toggle Zen mode (Alt+Z)">"Zen mode"</button>
                     </div>
                     <button id="logout-btn" type="button" class="secondary-btn">"Sign out"</button>
@@ -42,6 +45,13 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     </div>
                 </header>
                 <div id="model-status" class="model-status hidden" role="status"></div>
+                <div id="branch-bar" class="branch-bar hidden">
+                    <span class="branch-label">"Branch"</span>
+                    <select id="branch-select" aria-label="Active chat branch"></select>
+                    <button id="branch-new-btn" type="button" class="secondary-btn">"New branch"</button>
+                    <button id="branch-rename-btn" type="button" class="secondary-btn">"Rename"</button>
+                    <button id="branch-delete-btn" type="button" class="secondary-btn">"Delete"</button>
+                </div>
                 <div class="chat-area">
                     <main id="messages" class="messages" role="log" aria-live="polite" data-context-window=context_window.to_string()>
                         <div class="empty" id="empty-state">
@@ -57,6 +67,11 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                         <details class="params">
                             <summary>"Chat parameters"</summary>
                             <div id="params-error" class="params-error hidden" role="alert"></div>
+                            <div class="param-preset-bar">
+                                <label><span>"Preset"</span><select id="param-preset-select"><option value="">"Apply preset..."</option></select></label>
+                                <button id="param-preset-save" type="button" class="secondary-btn">"Save preset"</button>
+                                <button id="param-preset-delete" type="button" class="secondary-btn">"Delete preset"</button>
+                            </div>
                             <div class="params-grid">
                                 <label class="field-wide">
                                     <span>"System prompt"</span>
@@ -111,9 +126,32 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                     <button id="reset-chat-params" type="button" class="secondary-btn">"Reset to defaults"</button>
                                     <button id="export-md-btn" type="button" class="secondary-btn">"Export Markdown"</button>
                                     <button id="export-json-btn" type="button" class="secondary-btn">"Export JSON"</button>
+                                    <button id="share-chat-btn" type="button" class="secondary-btn">"Share link"</button>
+                                </div>
+                            </div>
+                            <div class="chat-meta-grid">
+                                <label><span>"Folder"</span><input id="chat-folder" type="text" maxlength="60" placeholder="No folder"/></label>
+                                <label><span>"Tags (comma-separated)"</span><input id="chat-tags" type="text" maxlength="200" placeholder="work, research"/></label>
+                                <label class="check-row"><input id="chat-tools-enabled" type="checkbox"/><span>"Enable tools (calculator, time, web search)"</span></label>
+                                <label class="check-row"><input id="chat-rag-enabled" type="checkbox"/><span>"Use attached documents (RAG)"</span></label>
+                            </div>
+                            <div id="share-link-box" class="created-key-box hidden">
+                                <p class="created-key-warning">"Public read-only link. Revoke from the link manager if shared by mistake."</p>
+                                <div class="created-key-row">
+                                    <code id="share-link-value" class="created-key-value"></code>
+                                    <button id="copy-share-link-btn" type="button" class="secondary-btn">"Copy link"</button>
                                 </div>
                             </div>
                         </details>
+                        <div class="composer-attach-bar">
+                            <button id="image-attach-btn" type="button" class="secondary-btn" title="Attach an image for a vision-capable model">"Image"</button>
+                            <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden" tabindex="-1" aria-hidden="true"/>
+                            <button id="voice-input-btn" type="button" class="secondary-btn" title="Dictate into composer with browser speech recognition">"Mic"</button>
+                            <button id="read-last-btn" type="button" class="secondary-btn" title="Read the last assistant reply aloud">"Read aloud"</button>
+                            <button id="web-search-btn" type="button" class="secondary-btn" title="Search the web for this prompt and include results">"Web search"</button>
+                            <span id="voice-status" class="voice-status" role="status"></span>
+                        </div>
+                        <div id="image-preview-strip" class="image-preview-strip hidden"></div>
                         <div class="composer-row">
                             <div class="composer-input">
                                 <label r#for="prompt" class="composer-label sr-only">"Message"</label>
@@ -177,6 +215,22 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                     <option value="off">"off"</option>
                                 </select>
                             </label>
+                            <label>
+                                <span>"Theme"</span>
+                                <select id="pref-theme">
+                                    <option value="dark">"Dark"</option>
+                                    <option value="light">"Light"</option>
+                                    <option value="contrast">"High contrast"</option>
+                                </select>
+                            </label>
+                            <label>
+                                <span>"Font size"</span>
+                                <select id="pref-font-size">
+                                    <option value="small">"Small"</option>
+                                    <option value="medium">"Medium"</option>
+                                    <option value="large">"Large"</option>
+                                </select>
+                            </label>
                         </div>
                         <div class="prefs-checks">
                             <label class="check-row">
@@ -195,8 +249,17 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                 <input id="pref-zen-mode" type="checkbox"/>
                                 <span>"Zen mode (minimal distraction-free chat)"</span>
                             </label>
+                            <label class="check-row">
+                                <input id="pref-sync-chats" type="checkbox"/>
+                                <span>"Sync chats across browsers via this server"</span>
+                            </label>
+                            <label class="check-row">
+                                <input id="pref-tools-enabled" type="checkbox"/>
+                                <span>"Enable tools by default for new chats"</span>
+                            </label>
                         </div>
                         <div id="preferences-status" class="modal-status" role="status"></div>
+                        <button id="sync-chats-btn" type="button" class="secondary-btn sync-now-btn">"Sync chats now"</button>
                         <div class="modal-actions">
                             <button id="preferences-reset" type="button" class="secondary-btn">"Reset defaults"</button>
                             <button id="preferences-save" type="button">"Save preferences"</button>
@@ -229,6 +292,42 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                             <button id="refresh-keys-btn" type="button" class="secondary-btn">"Refresh"</button>
                         </div>
                         <ul id="api-key-list" class="api-key-list"></ul>
+                    </div>
+                </dialog>
+
+                <dialog id="prompts-dialog" class="modal-card" aria-labelledby="prompts-title">
+                    <div class="modal-head">
+                        <h2 id="prompts-title">"Prompt library"</h2>
+                        <button id="prompts-close" type="button" class="icon-btn" aria-label="Close prompt library">"×"</button>
+                    </div>
+                    <div class="modal-body">
+                        <p class="modal-sub">"Reusable prompts. Use {{input}} in a template as placeholder for typed text. Type /name in the composer to invoke. Built-in commands: /branch, /zen, /clear, /search."</p>
+                        <form id="prompt-form" class="prompt-form" novalidate>
+                            <label class="field-wide"><span>"Name (slash command)"</span><input id="prompt-name-input" type="text" maxlength="40" placeholder="summarize"/></label>
+                            <label class="field-wide"><span>"Template"</span><textarea id="prompt-template-input" rows="4" placeholder="Summarize this: {{input}}"></textarea></label>
+                            <div class="modal-actions">
+                                <button id="prompt-reset-btn" type="button" class="secondary-btn">"Clear form"</button>
+                                <button id="prompt-save-btn" type="submit">"Save prompt"</button>
+                            </div>
+                        </form>
+                        <div id="prompts-status" class="modal-status" role="status"></div>
+                        <ul id="prompts-list" class="prompt-list"></ul>
+                    </div>
+                </dialog>
+
+                <dialog id="files-dialog" class="modal-card" aria-labelledby="files-title">
+                    <div class="modal-head">
+                        <h2 id="files-title">"Documents & RAG"</h2>
+                        <button id="files-close" type="button" class="icon-btn" aria-label="Close documents">"×"</button>
+                    </div>
+                    <div class="modal-body">
+                        <p class="modal-sub">"Upload text documents (.txt, .md, .csv, .json, code files). Selected documents can be attached to this chat and retrieved with local BM25 search."</p>
+                        <div class="file-upload-row">
+                            <input id="file-upload-input" type="file" accept=".txt,.md,.markdown,.csv,.json,.log,.yaml,.yml,.toml,.py,.rs,.js,.ts,.html"/>
+                            <button id="file-upload-btn" type="button">"Upload"</button>
+                        </div>
+                        <div id="files-status" class="modal-status" role="status" aria-live="polite"></div>
+                        <ul id="files-list" class="files-list"></ul>
                     </div>
                 </dialog>
                 <script src="/app.js" type="module"></script>
