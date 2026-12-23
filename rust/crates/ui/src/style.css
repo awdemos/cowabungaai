@@ -186,6 +186,87 @@ textarea { flex: 1; resize: none; background: #141d33; color: #e7ecf5; width: 10
 .login-error { color: #fca5a5; font-size: 13px; line-height: 1.4; margin: 10px 0 0; }
 .login-card .hint { font-size: 12px; line-height: 1.45; margin: 0; color: #9fb0d0; }
 
+.login-body { flex-direction: column; gap: 14px; }
+.login-footer { color: #8ea0c2; font-size: 12px; text-align: center; }
+
+.sidebar-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+.sidebar-tools button { font-size: 12px; padding: 6px 8px; min-height: 32px; }
+.sidebar-tools .sidebar-zen-btn { grid-column: 1 / -1; }
+.sidebar-zen-btn[aria-pressed="true"] { background: #1b2b4d; border-color: #3b82f6; color: #dbeafe; }
+
+.product-copyright {
+  text-align: right; font-size: 11px; line-height: 1.3; color: #8ea0c2;
+  margin: 6px auto 0; max-width: var(--chat-col); width: 100%;
+}
+
+dialog.modal-card {
+  border: 1px solid #2c3d63; border-radius: 14px; background: #0e1529; color: #e7ecf5;
+  padding: 0; width: min(560px, calc(100vw - 28px)); max-height: calc(100dvh - 40px);
+  overflow: hidden; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+dialog.modal-card::backdrop { background: rgba(4, 8, 20, 0.68); }
+.modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px; border-bottom: 1px solid #1f2b45;
+}
+.modal-head h2 { margin: 0; font-size: 17px; }
+.modal-head .icon-btn { font-size: 18px; padding: 2px 10px; line-height: 1.2; min-height: 32px; }
+.modal-body { padding: 16px 18px 18px; overflow-y: auto; max-height: calc(100dvh - 112px); }
+.modal-sub { margin: 0 0 14px; font-size: 13px; color: #a5b8da; line-height: 1.45; }
+
+.prefs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.prefs-grid label { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: #b6c4de; min-width: 0; }
+.prefs-grid input, .prefs-grid select { width: 100%; min-width: 0; }
+.prefs-checks { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+.check-row { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; color: #d7e1f3; cursor: pointer; line-height: 1.4; }
+.check-row input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; flex-shrink: 0; accent-color: #2563eb; padding: 0; }
+.modal-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 16px; }
+#preferences-save { background: #2563eb; border-color: #3b82f6; font-weight: 600; min-height: 40px; padding: 8px 16px; }
+#preferences-save:hover:not(:disabled) { background: #3b82f6; }
+.modal-status { min-height: 18px; margin-top: 12px; font-size: 12.5px; color: #a5b8da; line-height: 1.4; }
+.modal-status.error { color: #fca5a5; }
+.modal-status.success { color: #86efac; }
+
+.create-key-row { display: flex; gap: 8px; align-items: stretch; }
+.create-key-row input { flex: 1; min-width: 0; }
+#create-key-btn { background: #2563eb; border-color: #3b82f6; font-weight: 600; min-height: 40px; white-space: nowrap; }
+#created-key-box { margin-top: 12px; padding: 12px; border: 1px solid #2563eb; background: #10203f; border-radius: 10px; }
+.created-key-warning { margin: 0 0 8px; font-size: 12.5px; color: #bfdbfe; line-height: 1.4; }
+.created-key-row { display: flex; gap: 8px; align-items: center; }
+.created-key-value {
+  flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; word-break: break-all; user-select: all; background: #0b1326; padding: 8px 10px; border-radius: 6px;
+}
+.key-list-head { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; margin-bottom: 8px; }
+.key-list-head h3 { margin: 0; font-size: 14px; }
+.api-key-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.api-key-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border: 1px solid #253559; border-radius: 10px; background: #131c34;
+}
+.api-key-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.api-key-name { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.api-key-badge { font-size: 11px; font-weight: 400; color: #86efac; margin-left: 8px; }
+.api-key-meta { font-size: 11.5px; color: #9fb0d0; line-height: 1.4; overflow-wrap: anywhere; }
+.api-key-item.revoked { opacity: 0.62; }
+.api-key-item.revoked .api-key-badge { color: #fca5a5; }
+.api-key-revoke { font-size: 12px; padding: 5px 10px; min-height: 32px; white-space: nowrap; }
+.api-key-revoke.confirm { background: #7f1d1d; border-color: #ef4444; color: #ffffff; }
+
+.density-compact .msg { padding: 9px 12px; line-height: 1.45; }
+.density-compact .messages { gap: 10px; }
+.density-compact .composer-wrap { padding-top: 6px; padding-bottom: 6px; }
+
+.app-layout.zen-mode { --chat-col: 820px; }
+.app-layout.zen-mode .sidebar, .app-layout.zen-mode .sidebar-backdrop { display: none !important; }
+.app-layout.zen-mode .topbar { display: none; }
+.app-layout.zen-mode .params, .app-layout.zen-mode .composer-meta { display: none; }
+.app-layout.zen-mode .messages { padding-top: 48px; }
+.app-layout.zen-mode .composer-wrap { border-top-color: transparent; background: transparent; padding-top: 6px; }
+.app-layout.zen-mode .composer-row { margin-top: 0; }
+.zen-exit { position: fixed; top: 14px; right: 16px; z-index: 60; opacity: 0.65; }
+.zen-exit:hover { opacity: 1; }
+
 @media (min-width: 641px) {
   .app-layout.sidebar-collapsed .sidebar { display: none; }
   #close-sidebar { display: none; }
@@ -224,4 +305,13 @@ textarea { flex: 1; resize: none; background: #141d33; color: #e7ecf5; width: 10
   .shell:has(#empty-state) .composer-meta { display: none; }
   .login-body { padding: 16px; }
   .login-card { padding: 22px 20px; }
+  .prefs-grid { grid-template-columns: 1fr; gap: 10px; }
+  .modal-head { padding: 12px 14px; }
+  .modal-body { padding: 14px; }
+  .create-key-row { flex-wrap: wrap; }
+  .create-key-row input { flex: 1 1 100%; font-size: 16px; }
+  #create-key-btn { width: 100%; }
+  .created-key-row { flex-wrap: wrap; }
+  .product-copyright { text-align: center; font-size: 11px; }
+  .app-layout.zen-mode .messages { padding-top: 44px; }
 }

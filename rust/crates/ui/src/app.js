@@ -1154,6 +1154,50 @@ export function planRegenerate(messages) {
   return { prompt: list[lastUser].content, messages: list.slice(0, lastUser) };
 }
 
+export const USER_PREFS_STORAGE_KEY = 'cowabunga:user-preferences:v1';
+export const VALID_REASONING_EFFORTS = ['', 'low', 'high', 'xhigh', 'off'];
+
+export function sanitizeUserPreferences(raw) {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const mt = r.maxTokens === '' || r.maxTokens === null || r.maxTokens === undefined ? NaN : Number(r.maxTokens);
+  const t = r.temperature === '' || r.temperature === null || r.temperature === undefined ? NaN : Number(r.temperature);
+  const p = r.topP === '' || r.topP === null || r.topP === undefined ? NaN : Number(r.topP);
+  return {
+    maxTokens: Number.isInteger(mt) && mt >= 1 && mt <= 32768 ? mt : 4096,
+    temperature: Number.isFinite(t) && t >= 0 && t <= 2 ? t : null,
+    topP: Number.isFinite(p) && p > 0 && p <= 1 ? p : null,
+    reasoningEffort: typeof r.reasoningEffort === 'string' && VALID_REASONING_EFFORTS.includes(r.reasoningEffort) ? r.reasoningEffort : '',
+    enterToSend: typeof r.enterToSend === 'boolean' ? r.enterToSend : true,
+    expandThinking: r.expandThinking === true,
+    compactDensity: r.compactDensity === true,
+    zenMode: r.zenMode === true,
+  };
+}
+
+export function loadUserPreferences(storage) {
+  try {
+    const raw = storage?.getItem?.(USER_PREFS_STORAGE_KEY);
+    if (!raw) return sanitizeUserPreferences({});
+    return sanitizeUserPreferences(JSON.parse(raw));
+  } catch {
+    return sanitizeUserPreferences({});
+  }
+}
+
+export function saveUserPreferences(storage, prefs) {
+  const clean = sanitizeUserPreferences(prefs);
+  try { storage?.setItem?.(USER_PREFS_STORAGE_KEY, JSON.stringify(clean)); } catch {}
+  return clean;
+}
+
+export function validateNewKeyName(raw) {
+  const name = String(raw ?? '').trim();
+  if (!name) return { valid: false, name: '', error: 'Enter a name for the API key.' };
+  if ([...name].length > 64) return { valid: false, name, error: 'Key name must be 64 characters or fewer.' };
+  if (/[\u0000-\u001f\u007f]/.test(name)) return { valid: false, name, error: 'Key name cannot contain control characters.' };
+  return { valid: true, name, error: '' };
+}
+
 export function restorePromptText(currentDraft, failedText) {
   if (typeof currentDraft === 'string' && currentDraft.trim().length > 0) return currentDraft;
   return String(failedText ?? '');
@@ -1833,6 +1877,35 @@ export function initBrowserApp(doc = document, win = window) {
   const toggleSidebarBtn = byId('toggle-sidebar');
   const closeSidebarBtn = byId('close-sidebar');
   const backdropEl = byId('sidebar-backdrop');
+  const zenToggleBtn = byId('zen-toggle');
+  const zenExitBtn = byId('zen-exit');
+  const preferencesBtn = byId('preferences-btn');
+  const preferencesDialog = byId('preferences-dialog');
+  const preferencesCloseBtn = byId('preferences-close');
+  const preferencesSaveBtn = byId('preferences-save');
+  const preferencesResetBtn = byId('preferences-reset');
+  const prefMaxTokensInput = byId('pref-max-tokens');
+  const prefTemperatureInput = byId('pref-temperature');
+  const prefTopPInput = byId('pref-top-p');
+  const prefReasoningSelect = byId('pref-reasoning-effort');
+  const prefEnterToSendInput = byId('pref-enter-to-send');
+  const prefExpandThinkingInput = byId('pref-expand-thinking');
+  const prefCompactDensityInput = byId('pref-compact-density');
+  const prefZenModeInput = byId('pref-zen-mode');
+  const preferencesStatusEl = byId('preferences-status');
+  const apiKeysBtn = byId('api-keys-btn');
+  const apiKeysDialog = byId('api-keys-dialog');
+  const apiKeysCloseBtn = byId('api-keys-close');
+  const createKeyForm = byId('create-key-form');
+  const newKeyNameInput = byId('new-key-name');
+  const createKeyBtn = byId('create-key-btn');
+  const createdKeyBox = byId('created-key-box');
+  const createdKeyValueEl = byId('created-key-value');
+  const copyCreatedKeyBtn = byId('copy-created-key');
+  const keyActionStatusEl = byId('key-action-status');
+  const refreshKeysBtn = byId('refresh-keys-btn');
+  const apiKeyListEl = byId('api-key-list');
+  const composerHintEl = byId('composer-hint');
   const logoutBtn = byId('logout-btn');
   const statusLiveEl = byId('status-live');
   const runStatusEl = byId('run-status');
@@ -1853,6 +1926,7 @@ export function initBrowserApp(doc = document, win = window) {
   const defaultContextWindow = Number(layoutEl?.getAttribute('data-context-window') || messagesEl.getAttribute('data-context-window')) || DEFAULT_CONTEXT_WINDOW;
   const modelContextSizes = new Map();
   const storage = getSafeStorage(win);
+  let currentPrefs = loadUserPreferences(storage);
   const loaded = loadThreadsFromStorage(storage, defaultModel);
   let threads = loaded.threads;
   let activeThreadId = loaded.activeThreadId;
@@ -1955,11 +2029,18 @@ export function initBrowserApp(doc = document, win = window) {
     onCopyCode: (code, btn) => copyTextToClipboard(code, btn, doc, win.navigator),
   };
 
-  const paintAssistantBubble = (root, m, thread) => renderAssistantBubbleInto(root, m, doc, {
-    copyHooks: copyHandler,
-    onCopyText: (text, btn) => copyTextToClipboard(text, btn, doc, win.navigator),
-    onRetry: (msg) => retryAssistantMessage(thread, msg),
-  });
+  const paintAssistantBubble = (root, m, thread) => {
+    const out = renderAssistantBubbleInto(root, m, doc, {
+      copyHooks: copyHandler,
+      onCopyText: (text, btn) => copyTextToClipboard(text, btn, doc, win.navigator),
+      onRetry: (msg) => retryAssistantMessage(thread, msg),
+    });
+    if (currentPrefs.expandThinking) {
+      const det = root.querySelector?.('.thinking');
+      if (det) det.open = true;
+    }
+    return out;
+  };
 
   const renderUserBubbleInto = (root, m, thread) => {
     root.replaceChildren();
@@ -2345,6 +2426,311 @@ export function initBrowserApp(doc = document, win = window) {
     backdropEl?.classList.toggle('visible', isMobile && expanded);
   }
 
+  function applyZenMode(on) {
+    const enabled = Boolean(on);
+    layoutEl?.classList.toggle('zen-mode', enabled);
+    zenToggleBtn?.setAttribute('aria-pressed', String(enabled));
+    zenExitBtn?.classList.toggle('hidden', !enabled);
+    if (prefZenModeInput) prefZenModeInput.checked = enabled;
+    if (enabled && sidebarEl?.classList.contains('open')) {
+      sidebarEl.classList.remove('open');
+      syncSidebarToggle();
+    }
+  }
+
+  function applyPreferences(p, applyFields) {
+    layoutEl?.classList.toggle('density-compact', Boolean(p.compactDensity));
+    if (applyFields !== false) {
+      if (maxTokensInput) maxTokensInput.value = String(p.maxTokens);
+      if (temperatureInput) temperatureInput.value = p.temperature === null ? '' : String(p.temperature);
+      if (topPInput) topPInput.value = p.topP === null ? '' : String(p.topP);
+      if (reasoningSelect) reasoningSelect.value = p.reasoningEffort;
+    }
+    if (composerHintEl) {
+      composerHintEl.textContent = p.enterToSend
+        ? 'Enter to send, Shift+Enter for newline'
+        : 'Use Send button to submit (Enter adds newline)';
+    }
+    applyZenMode(p.zenMode);
+    if (p.expandThinking) {
+      messagesEl.querySelectorAll?.('details.thinking')?.forEach((d) => { d.open = true; });
+    }
+  }
+
+  function fillPreferencesForm(p) {
+    if (prefMaxTokensInput) prefMaxTokensInput.value = String(p.maxTokens);
+    if (prefTemperatureInput) prefTemperatureInput.value = p.temperature === null ? '' : String(p.temperature);
+    if (prefTopPInput) prefTopPInput.value = p.topP === null ? '' : String(p.topP);
+    if (prefReasoningSelect) prefReasoningSelect.value = p.reasoningEffort;
+    if (prefEnterToSendInput) prefEnterToSendInput.checked = p.enterToSend;
+    if (prefExpandThinkingInput) prefExpandThinkingInput.checked = p.expandThinking;
+    if (prefCompactDensityInput) prefCompactDensityInput.checked = p.compactDensity;
+    if (prefZenModeInput) prefZenModeInput.checked = p.zenMode;
+  }
+
+  function readPreferencesForm() {
+    return {
+      maxTokens: prefMaxTokensInput ? prefMaxTokensInput.value : 4096,
+      temperature: prefTemperatureInput ? prefTemperatureInput.value : '',
+      topP: prefTopPInput ? prefTopPInput.value : '',
+      reasoningEffort: prefReasoningSelect ? prefReasoningSelect.value : '',
+      enterToSend: prefEnterToSendInput ? Boolean(prefEnterToSendInput.checked) : true,
+      expandThinking: Boolean(prefExpandThinkingInput?.checked),
+      compactDensity: Boolean(prefCompactDensityInput?.checked),
+      zenMode: Boolean(prefZenModeInput?.checked),
+    };
+  }
+
+  function setPrefsStatus(text, kind) {
+    if (!preferencesStatusEl) return;
+    preferencesStatusEl.textContent = text || '';
+    preferencesStatusEl.className = 'modal-status' + (kind ? ` ${kind}` : '');
+  }
+
+  function setKeyStatus(text, kind) {
+    if (!keyActionStatusEl) return;
+    keyActionStatusEl.textContent = text || '';
+    keyActionStatusEl.className = 'modal-status' + (kind ? ` ${kind}` : '');
+  }
+
+  function openModal(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.open = true;
+      dlg.setAttribute('open', '');
+    }
+  }
+
+  function closeModal(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.close === 'function') {
+      dlg.close();
+    } else {
+      dlg.open = false;
+      dlg.removeAttribute?.('open');
+    }
+  }
+
+  function clearCreatedKeyDisplay() {
+    if (createdKeyValueEl) createdKeyValueEl.textContent = '';
+    createdKeyBox?.classList.add('hidden');
+  }
+
+  function errorMessageFromPayload(data, status) {
+    const msg = data?.error?.message || data?.message;
+    return typeof msg === 'string' && msg ? msg : `Request failed (HTTP ${status})`;
+  }
+
+  async function loadApiKeys() {
+    if (!apiKeyListEl) return;
+    setKeyStatus('', '');
+    try {
+      const r = await win.fetch('/ui-api/keys', { method: 'GET', cache: 'no-store' });
+      const data = await r.json().catch(() => null);
+      if (!r.ok) {
+        setKeyStatus(errorMessageFromPayload(data, r.status), 'error');
+        return;
+      }
+      apiKeyListEl.replaceChildren();
+      const items = Array.isArray(data?.data) ? data.data : [];
+      if (!items.length) {
+        const empty = doc.createElement('li');
+        empty.className = 'api-key-meta';
+        empty.textContent = 'No API keys found for this account.';
+        apiKeyListEl.appendChild(empty);
+        return;
+      }
+      for (const item of items) {
+        const li = doc.createElement('li');
+        li.className = 'api-key-item' + (item.is_active ? '' : ' revoked');
+
+        const info = doc.createElement('div');
+        info.className = 'api-key-info';
+
+        const nameEl = doc.createElement('div');
+        nameEl.className = 'api-key-name';
+        nameEl.textContent = String(item.name || item.id || 'key');
+        const badge = doc.createElement('span');
+        badge.className = 'api-key-badge';
+        badge.textContent = item.is_active ? (item.current ? 'Current session' : 'Active') : 'Revoked';
+        nameEl.appendChild(badge);
+
+        const metaEl = doc.createElement('div');
+        metaEl.className = 'api-key-meta';
+        metaEl.textContent = `ID: ${item.id} | Created: ${item.created_at || 'n/a'}${item.last_used_at ? ` | Last used: ${item.last_used_at}` : ''}`;
+
+        info.appendChild(nameEl);
+        info.appendChild(metaEl);
+        li.appendChild(info);
+
+        if (item.is_active) {
+          const revokeBtn = doc.createElement('button');
+          revokeBtn.type = 'button';
+          revokeBtn.className = 'api-key-revoke';
+          revokeBtn.textContent = 'Revoke';
+          if (item.current) {
+            revokeBtn.disabled = true;
+            revokeBtn.setAttribute('title', 'This key is used by your current session');
+          } else {
+            let confirmTimer = null;
+            revokeBtn.addEventListener('click', () => {
+              if (revokeBtn.dataset.confirm === '1') {
+                if (confirmTimer) clearTimeout(confirmTimer);
+                revokeBtn.dataset.confirm = '0';
+                revokeApiKey(String(item.id));
+                return;
+              }
+              revokeBtn.dataset.confirm = '1';
+              revokeBtn.textContent = 'Confirm revoke';
+              revokeBtn.classList.add('confirm');
+              confirmTimer = setTimeout(() => {
+                if (revokeBtn.isConnected) {
+                  revokeBtn.dataset.confirm = '0';
+                  revokeBtn.textContent = 'Revoke';
+                  revokeBtn.classList.remove('confirm');
+                }
+              }, 4000);
+            });
+          }
+          li.appendChild(revokeBtn);
+        }
+        apiKeyListEl.appendChild(li);
+      }
+    } catch {
+      setKeyStatus('Could not load API keys from the server.', 'error');
+    }
+  }
+
+  async function createApiKey() {
+    const v = validateNewKeyName(newKeyNameInput?.value || '');
+    if (!v.valid) {
+      setKeyStatus(v.error, 'error');
+      newKeyNameInput?.focus?.();
+      return;
+    }
+    if (createKeyBtn?.disabled) return;
+    if (createKeyBtn) {
+      createKeyBtn.disabled = true;
+      createKeyBtn.textContent = 'Creating...';
+    }
+    setKeyStatus('Creating API key...', '');
+    try {
+      const r = await win.fetch('/ui-api/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: v.name }),
+      });
+      const data = await r.json().catch(() => null);
+      if (r.ok && data && typeof data.key === 'string' && data.key.length > 0) {
+        if (createdKeyValueEl) createdKeyValueEl.textContent = data.key;
+        createdKeyBox?.classList.remove('hidden');
+        if (newKeyNameInput) newKeyNameInput.value = '';
+        await loadApiKeys();
+        setKeyStatus('API key created. Copy it now; it is shown only once.', 'success');
+      } else {
+        setKeyStatus(errorMessageFromPayload(data, r.status), 'error');
+      }
+    } catch {
+      setKeyStatus('Could not reach the server to create a key.', 'error');
+    } finally {
+      if (createKeyBtn) {
+        createKeyBtn.disabled = false;
+        createKeyBtn.textContent = 'Create key';
+      }
+    }
+  }
+
+  async function revokeApiKey(keyId) {
+    try {
+      const r = await win.fetch(`/ui-api/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
+      const data = await r.json().catch(() => null);
+      if (r.ok) {
+        await loadApiKeys();
+        setKeyStatus('API key revoked.', 'success');
+      } else {
+        setKeyStatus(errorMessageFromPayload(data, r.status), 'error');
+      }
+    } catch {
+      setKeyStatus('Could not reach the server to revoke key.', 'error');
+    }
+  }
+
+  zenToggleBtn?.addEventListener('click', () => {
+    const next = !layoutEl?.classList.contains('zen-mode');
+    currentPrefs = saveUserPreferences(storage, { ...currentPrefs, zenMode: next });
+    applyZenMode(next);
+  });
+  zenExitBtn?.addEventListener('click', () => {
+    currentPrefs = saveUserPreferences(storage, { ...currentPrefs, zenMode: false });
+    applyZenMode(false);
+    input.focus?.();
+  });
+
+  preferencesBtn?.addEventListener('click', () => {
+    currentPrefs = loadUserPreferences(storage);
+    fillPreferencesForm(currentPrefs);
+    setPrefsStatus('', '');
+    openModal(preferencesDialog);
+  });
+  preferencesCloseBtn?.addEventListener('click', () => closeModal(preferencesDialog));
+  preferencesDialog?.addEventListener('click', (e) => {
+    if (e.target === preferencesDialog) closeModal(preferencesDialog);
+  });
+  preferencesResetBtn?.addEventListener('click', () => {
+    fillPreferencesForm(sanitizeUserPreferences({}));
+    setPrefsStatus('Defaults loaded into form. Click Save preferences to apply.', '');
+  });
+  preferencesSaveBtn?.addEventListener('click', () => {
+    const next = sanitizeUserPreferences(readPreferencesForm());
+    currentPrefs = saveUserPreferences(storage, next);
+    applyPreferences(currentPrefs, true);
+    fillPreferencesForm(currentPrefs);
+    setPrefsStatus('Preferences saved.', 'success');
+  });
+
+  apiKeysBtn?.addEventListener('click', () => {
+    clearCreatedKeyDisplay();
+    setKeyStatus('', '');
+    openModal(apiKeysDialog);
+    loadApiKeys();
+  });
+  apiKeysCloseBtn?.addEventListener('click', () => {
+    clearCreatedKeyDisplay();
+    closeModal(apiKeysDialog);
+  });
+  apiKeysDialog?.addEventListener('close', clearCreatedKeyDisplay);
+  apiKeysDialog?.addEventListener('click', (e) => {
+    if (e.target === apiKeysDialog) {
+      clearCreatedKeyDisplay();
+      closeModal(apiKeysDialog);
+    }
+  });
+  refreshKeysBtn?.addEventListener('click', () => { loadApiKeys(); });
+  createKeyForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    createApiKey();
+  });
+  copyCreatedKeyBtn?.addEventListener('click', () => {
+    const val = createdKeyValueEl?.textContent || '';
+    if (val) copyTextToClipboard(val, copyCreatedKeyBtn, doc, win.navigator);
+  });
+
+  win.addEventListener?.('keydown', (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'z' || e.key === 'Z')) {
+      e.preventDefault?.();
+      const next = !layoutEl?.classList.contains('zen-mode');
+      currentPrefs = saveUserPreferences(storage, { ...currentPrefs, zenMode: next });
+      applyZenMode(next);
+      return;
+    }
+    if (e.key === 'Escape' && layoutEl?.classList.contains('zen-mode') && !preferencesDialog?.open && !apiKeysDialog?.open) {
+      currentPrefs = saveUserPreferences(storage, { ...currentPrefs, zenMode: false });
+      applyZenMode(false);
+    }
+  });
+
   const readRawNumeric = () => ({
     maxTokensRaw: (maxTokensInput?.validity?.badInput ? 'NaN' : maxTokensInput?.value) ?? '',
     temperatureRaw: (temperatureInput?.validity?.badInput ? 'NaN' : temperatureInput?.value) ?? '',
@@ -2451,6 +2837,7 @@ export function initBrowserApp(doc = document, win = window) {
   input.addEventListener('compositionend', () => { isComposing = false; });
   input.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey) return;
+    if (!currentPrefs.enterToSend) return;
     if (!shouldSubmitOnEnter(e, isComposing)) return;
     e.preventDefault();
     if (runController.isBusy()) {
@@ -2587,6 +2974,7 @@ export function initBrowserApp(doc = document, win = window) {
     }
   };
 
+  applyPreferences(currentPrefs, true);
   setBusyUI(false);
   renderSidebar();
   renderActiveThread();

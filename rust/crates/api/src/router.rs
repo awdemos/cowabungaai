@@ -397,6 +397,14 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
             get(routes::threads::list_assistants),
         )
         .route("/openai/v1/files", get(routes::threads::list_files))
+        .route(
+            "/openai/v1/keys",
+            get(routes::keys::list_keys).post(routes::keys::create_key),
+        )
+        .route(
+            "/openai/v1/keys/{id}",
+            post(routes::keys::revoke_key).delete(routes::keys::revoke_key),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
