@@ -290,7 +290,7 @@ impl Storage for LibsqlStorage {
             }
             Err(err) => {
                 let _ = tx.rollback().await;
-                Err(StorageError::from(err))
+                Err(err)
             }
         }
     }
@@ -386,6 +386,7 @@ impl Storage for LibsqlStorage {
         Ok(changed > 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share(
         &self,
         user_id: &str,
@@ -408,6 +409,7 @@ impl Storage for LibsqlStorage {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share_full(
         &self,
         user_id: &str,
@@ -2332,11 +2334,10 @@ mod tests {
             .unwrap();
         assert!(cross.is_empty());
         assert!(
-            store
+            !store
                 .delete_webui_document("user-a", "doc-other-user")
                 .await
                 .unwrap()
-                == false
         );
         assert!(
             store

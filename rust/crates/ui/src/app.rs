@@ -337,6 +337,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                 <script src="/pack3_logic.js" type="module"></script>
                 <script src="/pack3_chat.js" type="module"></script>
                 <script src="/pack3_admin.js" type="module"></script>
+                <script src="/security_ui.js" type="module"></script>
             </div>
         </div>
     }

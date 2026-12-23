@@ -33,6 +33,10 @@ async fn test_storage() -> Arc<dyn Storage> {
                 id: "key-1".to_string(),
                 user_id: "user-1".to_string(),
                 name: "default".to_string(),
+                scopes: Vec::new(),
+                allowed_models: Vec::new(),
+                allowed_cidrs: Vec::new(),
+                workspace_id: None,
             },
         )
         .await;

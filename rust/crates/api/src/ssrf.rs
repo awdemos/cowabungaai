@@ -68,14 +68,10 @@ pub async fn validate_outbound_url(raw: &str, allow_private: bool) -> Result<req
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.starts_with("metadata.")
-        || host_lower == "metadata"
-    {
-        if !(allow_private && (host_lower == "localhost" || host_lower.ends_with(".localhost"))) {
-            return Err("Host is not permitted for outbound requests".to_string());
-        }
+    let is_local = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    let is_metadata = host_lower.starts_with("metadata.") || host_lower == "metadata";
+    if (is_local || is_metadata) && !(allow_private && is_local) {
+        return Err("Host is not permitted for outbound requests".to_string());
     }
     let port = url.port_or_known_default().unwrap_or(80);
     if let Ok(ip) = host_lower.parse::<IpAddr>() {

@@ -52,6 +52,10 @@ fn summary_json(s: &cowabunga_db::storage::ApiKeySummary, current_key_id: &str) 
         "last_used_at": s.last_used_at,
         "is_active": s.is_active,
         "current": s.id == current_key_id,
+        "scopes": s.scopes,
+        "allowedModels": s.allowed_models,
+        "allowedCidrs": s.allowed_cidrs,
+        "workspaceId": s.workspace_id,
     })
 }
 
@@ -135,6 +139,21 @@ pub async fn create_key(
             )
         }
     }
+}
+
+pub async fn update_key_policy(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(key_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let _ = (state, auth, key_id, payload);
+    error_response(
+        StatusCode::NOT_IMPLEMENTED,
+        "server_error",
+        "update_key_policy not implemented",
+        None,
+    )
 }
 
 pub async fn revoke_key(

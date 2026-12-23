@@ -710,6 +710,11 @@ impl OpenAiCompatBackend {
                 rb = rb.bearer_auth(key);
             }
         }
+        if let Ok(tp) = crate::otel::CURRENT_TRACEPARENT.try_with(|s| s.clone()) {
+            if !tp.is_empty() {
+                rb = rb.header("traceparent", tp);
+            }
+        }
         rb
     }
 

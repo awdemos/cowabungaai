@@ -140,5 +140,10 @@ fn authed_user() -> cowabunga_api::auth::AuthUser {
         api_key_id: "key-1".to_string(),
         api_key_name: "default".to_string(),
         is_admin: false,
+        scopes: vec![],
+        allowed_models: vec![],
+        allowed_cidrs: vec![],
+        workspace_id: None,
+        client_ip: "127.0.0.1".to_string(),
     }
 }

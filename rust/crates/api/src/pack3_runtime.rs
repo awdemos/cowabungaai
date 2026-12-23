@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -37,6 +37,9 @@ pub struct Pack3Runtime {
     pub sidecars: SidecarConfig,
     pub default_context_window: usize,
     pub internal_session_secret: String,
+    pub telemetry: Arc<crate::otel::SpanHub>,
+    pub router_state: Arc<crate::routing::RouterState>,
+    pub runs: Arc<crate::run_manager::RunManager>,
 }
 
 fn env_string(key: &str, default: &str) -> String {
@@ -169,6 +172,9 @@ impl Pack3Runtime {
             },
             default_context_window,
             internal_session_secret: env_string("COWABUNGA_INTERNAL_SESSION_SECRET", ""),
+            telemetry: Arc::new(crate::otel::SpanHub::default()),
+            router_state: Arc::new(crate::routing::RouterState::default()),
+            runs: Arc::new(crate::run_manager::RunManager::default()),
         }
     }
 

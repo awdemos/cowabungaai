@@ -98,7 +98,7 @@ pub async fn overview(
                     match result {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
-                            let ok = status >= 200 && status < 300;
+                            let ok = (200..300).contains(&status);
                             let body_val = resp.json::<Value>().await.ok();
                             let upstream_ids = body_val
                                 .as_ref()

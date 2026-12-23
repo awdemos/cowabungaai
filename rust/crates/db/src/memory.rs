@@ -364,6 +364,7 @@ impl Storage for MemoryStorage {
             .is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share(
         &self,
         user_id: &str,
@@ -386,6 +387,7 @@ impl Storage for MemoryStorage {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share_full(
         &self,
         user_id: &str,
