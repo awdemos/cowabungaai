@@ -68,7 +68,7 @@ cowabungaai/
 │   ├── leapfrogai_api/   # source code for the API
 │   ├── leapfrogai_evals/ # source code for the CowabungaAI evaluation framework
 │   ├── leapfrogai_sdk/   # source code for the SDK
-│   └── leapfrogai_ui/    # source code for the UI
+│   └── rust/crates/ui/   # Rust Leptos WebUI source code
 ├── packages/
 │   ├── api/              # deployment infrastructure for the API
 │   ├── llama-cpp-python/ # source code & deployment infrastructure for the llama-cpp-python backend
@@ -105,7 +105,7 @@ The CowabungaAI [SDK](src/leapfrogai_sdk/) provides a standard set of protobufs 
 
 ### UI
 
-CowabungaAI provides a [UI](src/leapfrogai_ui/) with support for common use-cases such as general chat and "Q&A with your documents".
+CowabungaAI provides a Rust WebUI ([UI](rust/crates/ui/)) with support for general chat against the CowabungaAI API.
 
 ### Backends
 

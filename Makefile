@@ -22,7 +22,7 @@ $(if $(filter true,$(MODEL_DATA)),$(1),.build/$(notdir $(1)))
 endef
 ######################################################################################
 
-.PHONY: build-forge build-ui-forge test-forge run-forge
+.PHONY: build-forge build-ui-forge test-forge run-forge run-ui-forge
 build-forge: ## Build the Rust API natively with Forge (https://forge.prismsdk.dev)
 	cd rust && forge build --release -p cowabunga-api
 
@@ -34,6 +34,10 @@ test-forge: ## Run Rust API tests compiled with Forge
 
 run-forge: build-forge ## Build with Forge and run the API locally (defaults to local Qwen4 on :8330)
 	cd rust && COWABUNGA_MODEL_BASE_URL=$${COWABUNGA_MODEL_BASE_URL:-http://127.0.0.1:8330/v1} ./target/release/cowabunga-api
+
+.PHONY: run-ui-forge
+run-ui-forge: build-ui-forge ## Build with Forge and run the Rust WebUI on port 3000
+	cd rust && COWABUNGA_API_BASE_URL=$${COWABUNGA_API_BASE_URL:-http://127.0.0.1:8080} COWABUNGA_UI_BIND=$${COWABUNGA_UI_BIND:-0.0.0.0:3000} ./target/release/cowabunga-ui
 
 .PHONY: help
 help: ## Display this help information
@@ -125,13 +129,10 @@ docker-ui:
 	docker tag ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
 
 	## Build the migration container for the version of the UI
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION} -f Dockerfile.migrations .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION}
 
 build-ui: local-registry docker-ui ## Build the cowabunga-ui Rust container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
 	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/ui-migrations:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/ui --flavor ${FLAVOR} -a ${ARCH} -o packages/ui --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
