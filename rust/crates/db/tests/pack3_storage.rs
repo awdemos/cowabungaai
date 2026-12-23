@@ -53,9 +53,9 @@ fn doc_row(id: &str, user_id: &str) -> WebuiDocRow {
 }
 
 #[test]
-fn migrations_list_registers_v4_after_v3() {
+fn migrations_list_registers_v5_after_v4() {
     let list = migrations();
-    assert_eq!(list.len(), 4);
+    assert_eq!(list.len(), 5);
     let versions: Vec<(&str, &str)> = list
         .iter()
         .map(|m| (m.version.as_str(), m.name.as_str()))
@@ -67,6 +67,7 @@ fn migrations_list_registers_v4_after_v3() {
             ("2", "reconcile_assistant_table"),
             ("3", "webui_pack2"),
             ("4", "webui_pack3"),
+            ("5", "webui_sessions"),
         ]
     );
 }
@@ -90,7 +91,7 @@ async fn libsql_v4_applies_over_existing_v3_data() {
         .await
         .unwrap();
 
-        for m in all.iter().filter(|m| m.version != "4") {
+        for m in all.iter().filter(|m| m.version != "4" && m.version != "5") {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .await
@@ -128,7 +129,7 @@ async fn libsql_v4_applies_over_existing_v3_data() {
         .unwrap();
 
         let applied = run_migrations(&mut conn).await.unwrap();
-        assert_eq!(applied, vec!["4".to_string()]);
+        assert_eq!(applied, vec!["4".to_string(), "5".to_string()]);
         let applied_again = run_migrations(&mut conn).await.unwrap();
         assert!(applied_again.is_empty());
 
@@ -198,7 +199,7 @@ async fn libsql_fresh_db_runs_all_migrations_once() {
     let mut conn = cowabunga_db::libsql::connect_local(&db).unwrap();
 
     let applied = run_migrations(&mut conn).await.unwrap();
-    assert_eq!(applied, vec!["1", "2", "3", "4"]);
+    assert_eq!(applied, vec!["1", "2", "3", "4", "5"]);
 
     let mut rows = conn
         .query(
@@ -211,8 +212,9 @@ async fn libsql_fresh_db_runs_all_migrations_once() {
     while let Some(row) = rows.next().await.unwrap() {
         found.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
     }
-    assert_eq!(found.len(), 4);
+    assert_eq!(found.len(), 5);
     assert_eq!(found[3], ("4".to_string(), "webui_pack3".to_string()));
+    assert_eq!(found[4], ("5".to_string(), "webui_sessions".to_string()));
 
     for table in [
         "webui_kv",

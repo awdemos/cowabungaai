@@ -17,6 +17,7 @@ pub struct AuthUser {
     pub user_id: String,
     pub api_key_id: String,
     pub api_key_name: String,
+    pub is_admin: bool,
 }
 
 /// Extract an Authorization header of the form `Bearer <api-key>` and validate
@@ -42,10 +43,16 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         match state.storage.get_api_key(token).await {
             Ok(record) => {
                 let _ = state.storage.record_api_key_usage(&record.id).await;
+                let is_admin = state
+                    .storage
+                    .is_admin_user(&record.user_id)
+                    .await
+                    .unwrap_or(false);
                 Ok(AuthUser {
                     user_id: record.user_id,
                     api_key_id: record.id,
                     api_key_name: record.name,
+                    is_admin,
                 })
             }
             Err(cowabunga_db::StorageError::NotFound) => Err(AuthError::Invalid),

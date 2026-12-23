@@ -63,6 +63,14 @@ pub async fn overview(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthUser>,
 ) -> Response {
+    if !auth.is_admin {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Admin role required",
+            Some(json!("admin_required")),
+        );
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
@@ -350,6 +358,14 @@ pub async fn set_quota(
     Extension(auth): Extension<AuthUser>,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    if !auth.is_admin {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Admin role required",
+            Some(json!("admin_required")),
+        );
+    }
     let Ok(Json(body)) = payload else {
         return invalid_request_error("Body must be a JSON object");
     };

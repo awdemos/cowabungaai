@@ -139,5 +139,6 @@ fn authed_user() -> cowabunga_api::auth::AuthUser {
         user_id: "user-1".to_string(),
         api_key_id: "key-1".to_string(),
         api_key_name: "default".to_string(),
+        is_admin: false,
     }
 }

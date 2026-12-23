@@ -36,6 +36,7 @@ pub struct Pack3Runtime {
     pub backend_slots: Vec<(String, String)>,
     pub sidecars: SidecarConfig,
     pub default_context_window: usize,
+    pub internal_session_secret: String,
 }
 
 fn env_string(key: &str, default: &str) -> String {
@@ -167,6 +168,7 @@ impl Pack3Runtime {
                 search_base,
             },
             default_context_window,
+            internal_session_secret: env_string("COWABUNGA_INTERNAL_SESSION_SECRET", ""),
         }
     }
 
