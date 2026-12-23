@@ -457,3 +457,23 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   context `.` without `sdk-wheel-registry` prereq. CI `rust-ui-checks.yml`
   installs `libssl-dev` and runs `--locked` clippy/tests including
   `cowabunga-db`. `.github/scripts` / pre-commit hooks must pass on all files.
+
+Public prebuilt GHCR images (published by `.github/workflows/supply-chain.yml`):
+`ghcr.io/awdemos/cowabungaai/{cowabunga-api,cowabunga-ui,api-migrations,repeater}`.
+Workflow `build-arch` matrix builds native amd64 (`ubuntu-latest`) and arm64
+(`ubuntu-24.04-arm`, public-repo ARM runner, never QEMU Rust cross-compile) for
+all 4 images with `--provenance=false`, pushes fixed arch tags `:amd64` and
+`:arm64`, smoke-tests each arch natively on its runner (API `/healthz`, UI
+`/healthz`, migrations run exit 0, repeater TCP 50051), then `merge-sign-publish`
+merges multi-arch indexes via `docker buildx imagetools create` for `:latest`,
+commit SHA tag, and optional version tag (`v*` push or `release_tag` dispatch
+input). Job-level `concurrency` (`supply-chain-${{ ... 'release-images' }}`,
+`cancel-in-progress: false`) serializes main/tag image runs so concurrent main and
+tag pushes never race on tags. `repeater` package Dockerfile has source label so
+new package links and stays public like the other 3 (all 4 verified `public`).
+Signing by immutable `@sha256` index digest + cosign attest SPDX SBOM + verify
+before publishing GitHub Release (tags only) with SBOMs and `sha256sums.txt`.
+Root `compose.ghcr.yaml` pulls public GHCR `latest` images and runs API + UI +
+gRPC `repeater` echo model on loopback ports with named volume `/data` and
+`COWABUNGA_DEV_MODE=0`; `COWABUNGA_GRPC_MODELS` uses `${VAR-default}` (no colon)
+so setting it empty overrides to `COWABUNGA_MODEL_BASE_URL` HTTP model.

@@ -4,7 +4,18 @@ name: supply-chain
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional extra image tag to publish (for example v2026.12.23)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: supply-chain-${{ github.event_name == 'pull_request' && github.head_ref || 'release-images' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,12 +47,157 @@ jobs:
           upload-artifact: "true"
           upload-release-assets: "false"
 
-  build-sign-publish:
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+  build-arch:
+    if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+          - slug: cowabunga-api
+            dockerfile: packages/api/Dockerfile
+            kind: api
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - slug: cowabunga-api
+            dockerfile: packages/api/Dockerfile
+            kind: api
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - slug: cowabunga-ui
+            dockerfile: packages/ui/Dockerfile
+            kind: ui
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - slug: cowabunga-ui
+            dockerfile: packages/ui/Dockerfile
+            kind: ui
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - slug: api-migrations
+            dockerfile: Dockerfile.migrations
+            kind: migrations
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - slug: api-migrations
+            dockerfile: Dockerfile.migrations
+            kind: migrations
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - slug: repeater
+            dockerfile: packages/repeater/Dockerfile
+            kind: repeater
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - slug: repeater
+            dockerfile: packages/repeater/Dockerfile
+            kind: repeater
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        shell: bash
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push native arch image
+        shell: bash
+        env:
+          SLUG: ${{ matrix.slug }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/${SLUG}"
+          docker buildx build \
+            --platform "${PLATFORM}" \
+            --provenance=false \
+            -f "${DOCKERFILE}" \
+            -t "$IMG:${ARCH}" \
+            --cache-from "type=gha,scope=${SLUG}-${ARCH}" \
+            --cache-to "type=gha,mode=max,scope=${SLUG}-${ARCH}" \
+            --push \
+            --metadata-file "/tmp/meta-${SLUG}-${ARCH}.json" \
+            .
+          DIGEST=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['containerimage.digest'])" "/tmp/meta-${SLUG}-${ARCH}.json")
+          echo "Built $IMG:$ARCH digest=$DIGEST"
+
+      - name: Smoke test pushed native arch image
+        shell: bash
+        env:
+          SLUG: ${{ matrix.slug }}
+          ARCH: ${{ matrix.arch }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/${SLUG}"
+          REF="$IMG:${ARCH}"
+          docker pull "$REF"
+          if [ "$KIND" = "migrations" ]; then
+            docker run --rm -e TURSO_URL=/tmp/p6-smoke-migrate.db "$REF"
+            exit 0
+          fi
+          if [ "$KIND" = "repeater" ]; then
+            docker run -d --name "p6-smoke-${SLUG}" -p 127.0.0.1:15051:50051 -e REPEATER_BIND=0.0.0.0:50051 "$REF"
+            ok=0
+            for _ in $(seq 1 20); do
+              if python3 -c "import socket; s=socket.create_connection(('127.0.0.1',15051),2); s.close()" 2>/dev/null; then ok=1; break; fi
+              sleep 1
+            done
+            if [ "$ok" != "1" ]; then
+              docker logs "p6-smoke-${SLUG}" >&2 || true
+              docker rm -f "p6-smoke-${SLUG}" >/dev/null 2>&1 || true
+              echo "Repeater image failed TCP smoke" >&2
+              exit 1
+            fi
+            docker rm -f "p6-smoke-${SLUG}" >/dev/null 2>&1 || true
+            exit 0
+          fi
+          if [ "$KIND" = "api" ]; then
+            docker run -d --name "p6-smoke-${SLUG}" -p 127.0.0.1:18080:8080 -e COWABUNGA_DEV_MODE=1 -e COWABUNGA_BIND=0.0.0.0:8080 "$REF"
+            url="http://127.0.0.1:18080/healthz"
+          else
+            docker run -d --name "p6-smoke-${SLUG}" -p 127.0.0.1:13000:3000 -e COWABUNGA_UI_BIND=0.0.0.0:3000 -e COWABUNGA_API_BASE_URL=http://127.0.0.1:9 "$REF"
+            url="http://127.0.0.1:13000/healthz"
+          fi
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS -m 3 "$url" >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then
+            docker logs "p6-smoke-${SLUG}" >&2 || true
+            docker rm -f "p6-smoke-${SLUG}" >/dev/null 2>&1 || true
+            echo "${SLUG} ${ARCH} image failed smoke check" >&2
+            exit 1
+          fi
+          docker rm -f "p6-smoke-${SLUG}" >/dev/null 2>&1 || true
+
+  merge-sign-publish:
+    needs: build-arch
+    if: ${{ always() && needs.build-arch.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
       packages: write
       id-token: write
     steps:
@@ -54,171 +210,160 @@ jobs:
         shell: bash
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Build and push API image
-        id: build_api
-        shell: bash
-        run: |
-          set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/cowabunga-api"
-          docker buildx build \
-            --platform linux/amd64 \
-            -f packages/api/Dockerfile \
-            -t "$IMG:latest" \
-            -t "$IMG:${{ github.sha }}" \
-            --cache-from "type=gha,scope=api" \
-            --cache-to "type=gha,mode=max,scope=api" \
-            --push \
-            --metadata-file /tmp/meta-api.json \
-            .
-          DIGEST=$(python3 -c "import json; print(json.load(open('/tmp/meta-api.json'))['containerimage.digest'])")
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_ref=$IMG@$DIGEST" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push UI image
-        id: build_ui
-        shell: bash
-        run: |
-          set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/cowabunga-ui"
-          docker buildx build \
-            --platform linux/amd64 \
-            -f packages/ui/Dockerfile \
-            -t "$IMG:latest" \
-            -t "$IMG:${{ github.sha }}" \
-            --cache-from "type=gha,scope=ui" \
-            --cache-to "type=gha,mode=max,scope=ui" \
-            --push \
-            --metadata-file /tmp/meta-ui.json \
-            .
-          DIGEST=$(python3 -c "import json; print(json.load(open('/tmp/meta-ui.json'))['containerimage.digest'])")
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_ref=$IMG@$DIGEST" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push migrations image
-        id: build_migrations
-        shell: bash
-        run: |
-          set -euo pipefail
-          IMG="ghcr.io/${{ github.repository_owner }}/cowabungaai/api-migrations"
-          docker buildx build \
-            --platform linux/amd64 \
-            -f Dockerfile.migrations \
-            -t "$IMG:latest" \
-            -t "$IMG:${{ github.sha }}" \
-            --cache-from "type=gha,scope=migrations" \
-            --cache-to "type=gha,mode=max,scope=migrations" \
-            --push \
-            --metadata-file /tmp/meta-migrations.json \
-            .
-          DIGEST=$(python3 -c "import json; print(json.load(open('/tmp/meta-migrations.json'))['containerimage.digest'])")
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "image_ref=$IMG@$DIGEST" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test pushed API and UI images before signing
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker pull "${{ steps.build_api.outputs.image_ref }}"
-          docker run -d --name p6-api-smoke -p 127.0.0.1:18080:8080 -e COWABUNGA_DEV_MODE=1 -e COWABUNGA_BIND=0.0.0.0:8080 "${{ steps.build_api.outputs.image_ref }}"
-          ok_api=0
-          for i in $(seq 1 30); do
-            if curl -fsS -m 3 http://127.0.0.1:18080/healthz >/dev/null 2>&1; then ok_api=1; break; fi
-            sleep 1
-          done
-          if [ "$ok_api" != "1" ]; then
-            docker logs p6-api-smoke >&2 || true
-            docker rm -f p6-api-smoke >/dev/null 2>&1 || true
-            echo "API image failed smoke check before signing" >&2
-            exit 1
-          fi
-          docker rm -f p6-api-smoke >/dev/null 2>&1 || true
-
-          docker pull "${{ steps.build_ui.outputs.image_ref }}"
-          docker run -d --name p6-ui-smoke -p 127.0.0.1:13000:3000 -e COWABUNGA_UI_BIND=0.0.0.0:3000 -e COWABUNGA_API_BASE_URL=http://127.0.0.1:9 "${{ steps.build_ui.outputs.image_ref }}"
-          ok_ui=0
-          for i in $(seq 1 30); do
-            if curl -fsS -m 3 http://127.0.0.1:13000/healthz >/dev/null 2>&1; then ok_ui=1; break; fi
-            sleep 1
-          done
-          if [ "$ok_ui" != "1" ]; then
-            docker logs p6-ui-smoke >&2 || true
-            docker rm -f p6-ui-smoke >/dev/null 2>&1 || true
-            echo "UI image failed smoke check before signing" >&2
-            exit 1
-          fi
-          docker rm -f p6-ui-smoke >/dev/null 2>&1 || true
-
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
-      - name: Sign pushed image digests with keyless OIDC
+      - name: Merge multi-arch manifests and write image digest outputs
+        id: merge_manifests
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          cosign sign --yes "${{ steps.build_api.outputs.image_ref }}"
-          cosign sign --yes "${{ steps.build_ui.outputs.image_ref }}"
-          cosign sign --yes "${{ steps.build_migrations.outputs.image_ref }}"
+          ORG="ghcr.io/${{ github.repository_owner }}/cowabungaai"
+          SHA="${{ github.sha }}"
+          EXTRA_TAG=""
+          if [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF_VALUE" == refs/tags/v* ]]; then
+            EXTRA_TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            EXTRA_TAG="$INPUT_TAG"
+          fi
+          : > /tmp/all-signed-refs.txt
+          for slug in cowabunga-api cowabunga-ui api-migrations repeater; do
+            IMG="$ORG/$slug"
+            tags=(-t "$IMG:$SHA" -t "$IMG:latest")
+            if [ -n "$EXTRA_TAG" ]; then tags+=(-t "$IMG:$EXTRA_TAG"); fi
+            docker buildx imagetools create "${tags[@]}" "$IMG:amd64" "$IMG:arm64"
+            LATEST_DIGEST=$(docker buildx imagetools inspect "$IMG:latest" --raw | sha256sum | cut -d' ' -f1)
+            REF="$IMG@sha256:$LATEST_DIGEST"
+            echo "$REF" >> /tmp/all-signed-refs.txt
+            echo "- $IMG:$SHA (multi-arch amd64+arm64, signed digest $REF)" >> "$GITHUB_STEP_SUMMARY"
+            key=$(echo "$slug" | tr '-' '_')
+            echo "${key}_ref=$REF" >> "$GITHUB_OUTPUT"
+          done
 
-      - name: Generate SBOM for pushed API image
+      - name: Generate SBOM for cowabunga-api image
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: ${{ steps.build_api.outputs.image_ref }}
+          image: ${{ steps.merge_manifests.outputs.cowabunga_api_ref }}
           format: spdx-json
-          output-file: sbom-api.spdx.json
-          artifact-name: api-image-sbom.spdx.json
+          output-file: sbom-cowabunga-api.spdx.json
+          artifact-name: cowabunga-api-image-sbom.spdx.json
           upload-artifact: "true"
           upload-release-assets: "false"
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate SBOM for pushed UI image
+      - name: Generate SBOM for cowabunga-ui image
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: ${{ steps.build_ui.outputs.image_ref }}
+          image: ${{ steps.merge_manifests.outputs.cowabunga_ui_ref }}
           format: spdx-json
-          output-file: sbom-ui.spdx.json
-          artifact-name: ui-image-sbom.spdx.json
+          output-file: sbom-cowabunga-ui.spdx.json
+          artifact-name: cowabunga-ui-image-sbom.spdx.json
           upload-artifact: "true"
           upload-release-assets: "false"
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate SBOM for pushed migrations image
+      - name: Generate SBOM for api-migrations image
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: ${{ steps.build_migrations.outputs.image_ref }}
+          image: ${{ steps.merge_manifests.outputs.api_migrations_ref }}
           format: spdx-json
-          output-file: sbom-migrations.spdx.json
-          artifact-name: migrations-image-sbom.spdx.json
+          output-file: sbom-api-migrations.spdx.json
+          artifact-name: api-migrations-image-sbom.spdx.json
           upload-artifact: "true"
           upload-release-assets: "false"
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Attest image SBOMs with keyless cosign
-        shell: bash
-        run: |
-          set -euo pipefail
-          cosign attest --yes --predicate sbom-api.spdx.json --type spdxjson "${{ steps.build_api.outputs.image_ref }}"
-          cosign attest --yes --predicate sbom-ui.spdx.json --type spdxjson "${{ steps.build_ui.outputs.image_ref }}"
-          cosign attest --yes --predicate sbom-migrations.spdx.json --type spdxjson "${{ steps.build_migrations.outputs.image_ref }}"
+      - name: Generate SBOM for repeater image
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: ${{ steps.merge_manifests.outputs.repeater_ref }}
+          format: spdx-json
+          output-file: sbom-repeater.spdx.json
+          artifact-name: repeater-image-sbom.spdx.json
+          upload-artifact: "true"
+          upload-release-assets: "false"
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify cosign signatures and SBOM attestations
+      - name: Sign, attest SBOMs, and verify all images
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for ref in \
-            "${{ steps.build_api.outputs.image_ref }}" \
-            "${{ steps.build_ui.outputs.image_ref }}" \
-            "${{ steps.build_migrations.outputs.image_ref }}"; do
+          refs=(
+            "${{ steps.merge_manifests.outputs.cowabunga_api_ref }}"
+            "${{ steps.merge_manifests.outputs.cowabunga_ui_ref }}"
+            "${{ steps.merge_manifests.outputs.api_migrations_ref }}"
+            "${{ steps.merge_manifests.outputs.repeater_ref }}"
+          )
+          slugs=(cowabunga-api cowabunga-ui api-migrations repeater)
+          for i in "${!refs[@]}"; do
+            ref="${refs[$i]}"
+            slug="${slugs[$i]}"
+            cosign sign --yes "$ref"
+            cosign attest --yes --predicate "sbom-${slug}.spdx.json" --type spdxjson "$ref"
             cosign verify \
               --certificate-identity-regexp "https://github.com/${{ github.repository }}/" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-              "$ref"
+              "$ref" > /dev/null
             cosign verify-attestation \
               --type spdxjson \
               --certificate-identity-regexp "https://github.com/${{ github.repository }}/" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
               "$ref" > /dev/null
-            echo "- $ref (signed and attested)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Verified $ref" >> "$GITHUB_STEP_SUMMARY"
           done
+          sha256sum sbom-*.spdx.json > sha256sums.txt
+
+      - name: Publish or update GitHub Release for version tags
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.release_tag != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF_VALUE" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          ORG="ghcr.io/${{ github.repository_owner }}/cowabungaai"
+          {
+            echo "Prebuilt multi-arch container images for CowabungaAI ($TAG), built from commit \`${{ github.sha }}\`."
+            echo ""
+            echo "Platforms: linux/amd64 and linux/arm64. Public anonymous pulls (no login required). All image digests are signed with keyless Sigstore cosign and carry SPDX SBOM attestations."
+            echo ""
+            echo "## Images"
+            echo ""
+            echo "- \`$ORG/cowabunga-api:$TAG\`"
+            echo "- \`$ORG/cowabunga-ui:$TAG\`"
+            echo "- \`$ORG/api-migrations:$TAG\`"
+            echo "- \`$ORG/repeater:$TAG\` (zero-GPU echo gRPC backend for smoke tests)"
+            echo ""
+            echo "## Pull and verify"
+            echo ""
+            echo '```bash'
+            echo "docker pull $ORG/cowabunga-api:$TAG"
+            echo "docker pull $ORG/cowabunga-ui:$TAG"
+            echo "cosign verify --certificate-identity-regexp \"https://github.com/awdemos/cowabungaai/\" --certificate-oidc-issuer \"https://token.actions.githubusercontent.com\" $ORG/cowabunga-api:$TAG"
+            echo '```'
+          } > release-notes.md
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" sbom-*.spdx.json sha256sums.txt --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "CowabungaAI $TAG" --notes-file release-notes.md sbom-*.spdx.json sha256sums.txt
+          fi
