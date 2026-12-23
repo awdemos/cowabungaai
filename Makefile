@@ -14,6 +14,7 @@ SILENT_ZARF_FLAGS := --no-progress -l warn --no-color
 # Dev builds: MODEL_DATA=false strips dataInjections (embedded model weights)
 # for small, fast zarf packages; air-gapped release builds keep the default.
 MODEL_DATA ?= true
+.DEFAULT_GOAL := help
 
 # Directory handed to zarf: the real package dir, or a weights-stripped copy
 # under .build/ when MODEL_DATA=false.
@@ -21,6 +22,25 @@ define zarf_pkg_dir
 $(if $(filter true,$(MODEL_DATA)),$(1),.build/$(notdir $(1)))
 endef
 ######################################################################################
+
+.PHONY: build-rust run-api run-ui test-rust lint-rust fmt-rust
+build-rust: ## Build native Rust API and WebUI release binaries with Cargo
+	cd rust && cargo build --release -p cowabunga-api -p cowabunga-ui
+
+run-api: ## Run native Rust API with Cargo (defaults: COWABUNGA_DEV_MODE=1, backend http://127.0.0.1:8330/v1)
+	cd rust && COWABUNGA_DEV_MODE=$${COWABUNGA_DEV_MODE:-1} COWABUNGA_MODEL_BASE_URL=$${COWABUNGA_MODEL_BASE_URL:-http://127.0.0.1:8330/v1} cargo run -p cowabunga-api
+
+run-ui: ## Run native Rust WebUI with Cargo on 127.0.0.1:3000 (OPENAI_API_KEY defaults to dev test-key)
+	cd rust && COWABUNGA_API_BASE_URL=$${COWABUNGA_API_BASE_URL:-http://127.0.0.1:8080} COWABUNGA_UI_BIND=$${COWABUNGA_UI_BIND:-127.0.0.1:3000} OPENAI_API_KEY=$${OPENAI_API_KEY:-test-key} cargo run -p cowabunga-ui
+
+test-rust: ## Run native Rust unit and integration tests for core crates
+	cd rust && cargo test -p cowabunga-api -p cowabunga-db -p cowabunga-ui
+
+lint-rust: ## Run rustfmt check and clippy for the Rust workspace
+	cd rust && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
+
+fmt-rust: ## Format Rust sources with rustfmt
+	cd rust && cargo fmt --all
 
 .PHONY: build-forge build-ui-forge test-forge run-forge run-ui-forge
 build-forge: ## Build the Rust API natively with Forge (https://forge.prismsdk.dev)
@@ -41,11 +61,10 @@ run-ui-forge: build-ui-forge ## Run Rust WebUI on loopback :3000 (OPENAI_API_KEY
 
 .PHONY: help
 help: ## Display this help information
-	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
-		| sort | awk 'BEGIN {FS = ":.*?## "}; \
-		{printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
+	@grep -h -E '^[a-zA-Z0-9_-]+: *## ' $(MAKEFILE_LIST) \
+		| sort | awk -F ': *## ' '{printf "\033[36m%-28s\033[0m %s\n", $$1, $$2}'
 
-## Clean up targets for test artifacts, cachce, etc.
+## Clean up targets for test artifacts, cache, etc.
 include mk-clean.mk
 
 gen-proto: ## Generate the Rust SDK from protobuf definitions
@@ -70,7 +89,7 @@ clean-registry:
 	@docker stop ${REG_NAME}
 	@docker rm ${REG_NAME}
 
-sdk-wheel: ## build wheels for the legacy cowabunga_sdk package as a dependency for other lfai components
+sdk-wheel: ## build wheel image for the legacy Python gRPC SDK used by model packages
 	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} -f legacy/cowabunga_sdk/Dockerfile .
 
 sdk-wheel-registry: sdk-wheel local-registry ## tag and push the SDK image to the local registry for docker-container builders
@@ -82,18 +101,15 @@ docker-turso:
 	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION} -f packages/turso/Dockerfile packages/turso/.
 	docker tag ghcr.io/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION}
 
-turso-upstream-images: local-registry ## pull/push upstream Turso dependency images to the local registry
-	# Digests pinned 2026-09-12; keep in sync with packages/turso/zarf.yaml and
+turso-upstream-images: local-registry ## pull/push upstream Turso and Chainguard curl dependency images to the local registry
+	# Digests pinned; keep in sync with packages/turso/zarf.yaml and
 	# packages/turso/chart. Pushing the manifest makes it retrievable by digest.
 	docker pull ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
 	docker tag ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67 localhost:${REG_PORT}/tursodatabase/libsql-server:local
 	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/tursodatabase/libsql-server:local
-	docker pull alpine:3.19
-	docker tag alpine:3.19 localhost:${REG_PORT}/library/alpine:3.19
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/library/alpine:3.19
-	docker pull curlimages/curl@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777
-	docker tag curlimages/curl@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777 localhost:${REG_PORT}/curlimages/curl:local
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/curlimages/curl:local
+	docker pull cgr.dev/chainguard/curl:latest-dev@sha256:c8d70c7011c86c5cb89f6dfe43baa701952beea39f343befa09e78b5fab2cf19
+	docker tag cgr.dev/chainguard/curl:latest-dev@sha256:c8d70c7011c86c5cb89f6dfe43baa701952beea39f343befa09e78b5fab2cf19 localhost:${REG_PORT}/chainguard/curl:latest-dev
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/chainguard/curl:latest-dev
 
 build-turso: local-registry docker-turso turso-upstream-images
 	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION}
@@ -222,11 +238,11 @@ sbom: ## Generate SPDX SBOMs for the docker-path images (zarf packages embed the
 	syft -o spdx-json=packages/api/zarf-sbom/tz-bridge-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
 	@echo "SBOMs written to packages/*/zarf-sbom/ (gitignored; archive with your release artifacts)"
 
-build-cpu: build-api build-ui build-llama-cpp-python build-text-embeddings build-whisper ## Build all zarf packages for a cpu-enabled deployment of LFAI (parallel: make -j$$(nproc) build-cpu)
+build-cpu: build-api build-ui build-llama-cpp-python build-text-embeddings build-whisper ## Build all zarf packages for a cpu-enabled deployment of CowabungaAI (parallel: make -j$$(nproc) build-cpu)
 
-build-gpu: build-api build-ui build-vllm build-text-embeddings build-whisper ## Build all zarf packages for a gpu-enabled deployment of LFAI
+build-gpu: build-api build-ui build-vllm build-text-embeddings build-whisper ## Build all zarf packages for a gpu-enabled deployment of CowabungaAI
 
-build-all: build-cpu build-gpu ## Build all of the LFAI packages
+build-all: build-cpu build-gpu ## Build all CowabungaAI packages
 
 include tests/Makefile
 

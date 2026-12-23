@@ -1,124 +1,58 @@
 # Turso Database Package for CowabungaAI
 
 ## Overview
-This package replaces Supabase with Turso (libSQL/SQLite) to reduce deployment complexity.
 
-## Why Turso?
+This package provides `libsql-server` Helm chart and Zarf packaging for CowabungaAI persistence. The Rust API (`cowabunga-api`) also supports embedded local-file libSQL directly through `TURSO_URL` without needing a separate database server container.
 
-### Supabase Complexity (Current)
-- 10+ microservices (PostgreSQL, Kong, GoTrue, PostgREST, etc.)
-- Complex authentication flow
-- Heavy resource requirements
-- Long deployment times
+## Deployment Modes
 
-### Turso Simplicity (New)
-- Single SQLite/libSQL server
-- Embedded-first architecture
-- Lightweight resource footprint
-- Fast deployment
+### 1. Embedded libSQL file (native Rust or Kubernetes PVC)
 
-## Features
-- ✅ SQLite/libSQL database server
-- ✅ HTTP API for database operations
-- ✅ Edge-compatible
-- ✅ Built-in authentication support
-- ✅ Simple backup/restore
-- ✅ Migration support
+For single-replica deployments, point `TURSO_URL` at a local file path on a persistent volume:
 
-## Quick Start
+- Local native run: `TURSO_URL=/var/lib/cowabunga/cowabunga.db`
+- Kubernetes PVC: mount the PVC at `/data` and set `TURSO_URL=/data/cowabunga.db` (chart default).
 
-### Local Development
+The Rust API runs embedded SQL migrations from `rust/migrations/refinery/` (`V1` through `V4`) in version-checked transactions.
+
+### 2. libSQL server Helm chart
+
+The chart in `chart/` deploys `ghcr.io/tursodatabase/libsql-server` (pinned by digest) with a `ClusterIP` service on port `8080`, an RWO PVC, and a migration hook job.
+
+- The migration hook job runs a Chainguard `curl` image (`latest-dev`, pinned by digest) that waits for `libsql-server` HTTP health and applies mounted SQL migrations.
+- For air-gapped or Zarf installs, `zarf.yaml` pins the `libsql-server` and Chainguard `curl` images in its `images` list.
+
+## Standalone HTTP Wrapper (Optional Legacy Image)
+
+`Dockerfile` and `api.py` build a lightweight non-root container based on `cgr.dev/chainguard/python` (pinned by digest).
+
+- Uses only the Python standard library (`http.server` and `sqlite3`), with zero pip dependencies and no shell or `sqlite3` CLI required in the runtime image.
+- Initializes `/data/cowabunga.db` on startup and applies `migrations/001_initial_schema.sql` (all `CREATE TABLE IF NOT EXISTS` and `INSERT OR IGNORE` statements, safe on restart).
+- Serves `GET /health` and `POST /query` (`{"query": "...", "params": [...]}` -> `{"data": [...]}`), with a 1 MB body cap and JSON error details on invalid SQL.
+- Handles SIGTERM cleanly as PID 1.
+
+Run it locally:
+
 ```bash
-# Run Turso server locally
-docker run -d \
-  --name turso \
-  -p 8080:8080 \
-  -v turso-data:/data \
-  ghcr.io/tursodatabase/libsql-server:latest
-
-# Connect to database
-sqlite3 http://localhost:8080
+docker build -t cowabunga-turso-http packages/turso
+docker run --rm -p 8080:8080 -v turso-data:/data cowabunga-turso-http
+curl http://localhost:8080/health
 ```
 
-### Kubernetes Deployment
-```bash
-# Deploy to Kubernetes
-kubectl apply -f https://raw.githubusercontent.com/awdemos/cowabungaai/main/packages/turso/chart/
+## Helm Values Summary
 
-# Or with Helm
-helm install turso ./packages/turso/chart -n cowabunga
-```
+The chart's `values.yaml` configures:
 
-## Configuration
+- `image.repository`, `image.digest`, `image.pullPolicy`: `libsql-server` image reference.
+- `service.port`: HTTP port (`8080`).
+- `persistence.size`, `persistence.storageClass`, `persistence.accessModes`: RWO storage for database files.
+- `turso.auth`: server authentication settings when using `libsql-server`.
+- `migrations`: migration hook configuration (`migrations.sql` list).
 
-### Environment Variables
-```bash
-TURSO_URL=turso.cowabunga.svc.cluster.local:8080
-TURSO_AUTH_TOKEN=your-auth-token
-TURSO_DATABASE_PATH=/data/cowabunga.db
-```
-
-### Helm Values
-```yaml
-# values.yaml
-replicaCount: 1
-
-image:
-  repository: ghcr.io/tursodatabase/libsql-server
-  tag: latest
-  pullPolicy: IfNotPresent
-
-service:
-  type: ClusterIP
-  port: 8080
-
-persistence:
-  enabled: true
-  size: 10Gi
-  storageClass: local-path
-
-auth:
-  enabled: true
-  existingSecret: turso-auth
-```
-
-## Database Schema
-
-See `migrations/` directory for complete schema:
-- `001_initial_schema.sql` - Core tables
-- `002_add_indexes.sql` - Performance indexes
-- `003_add_constraints.sql` - Data integrity
-
-## API Compatibility
-
-### With Supabase
-```python
-# Old (Supabase)
-from supabase import create_client
-supabase = create_client(url, key)
-result = supabase.table('users').select('*').execute()
-
-# New (Turso)
-from turso import TursoClient
-turso = TursoClient(url, token)
-result = turso.execute('SELECT * FROM users')
-```
-
-### With CowabungaAPI
-```python
-# API will auto-detect database type
-# No code changes needed!
-from cowabunga_api import app  # Works with both
-```
-
-## Migration from Supabase
-
-See `scripts/migrate-from-supabase.sh` for automated migration.
+For API-side database environment variables (`TURSO_URL`, `TURSO_AUTH_TOKEN`, storage fail-closed behavior), see the root `README.md` and `AGENTS.md`.
 
 ## Resources
+
 - [Turso Documentation](https://docs.turso.tech/)
 - [libSQL GitHub](https://github.com/tursodatabase/libsql)
 - [Migration Guide](./MIGRATION.md)
-
-## Status
-🚧 **In Development** - See [TURSO_INTEGRATION_PLAN.md](../../docs/notes/TURSO_INTEGRATION_PLAN.md) for timeline.

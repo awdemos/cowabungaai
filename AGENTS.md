@@ -52,6 +52,26 @@ backends, and a GPU k3d cluster runtime.
 
 ## Build & Deploy (the flow that actually works here)
 
+Native Cargo targets on root `Makefile` (alongside Forge `build-forge`/`run-forge` and Zarf targets):
+`build-rust` (`cargo build --release -p cowabunga-api -p cowabunga-ui`), `run-api` (dev mode defaults,
+`COWABUNGA_DEV_MODE=1` seeds `test-key`), `run-ui` (`COWABUNGA_UI_BIND=127.0.0.1:3000` default, `OPENAI_API_KEY`
+defaults to `test-key`), `test-rust` (`cargo test -p cowabunga-api -p cowabunga-db -p cowabunga-ui`),
+`lint-rust`, `fmt-rust`. See `README.md` for native Rust quick start and env vars.
+
+Container base images are Chainguard public images pinned by multi-arch index digest:
+`packages/api/Dockerfile`, `packages/ui/Dockerfile`, and root `Dockerfile.migrations` use a 2-stage build from
+`cgr.dev/chainguard/rust:latest-dev` (Wolfi `protoc` and `protobuf-dev` packages via retrying `apk add` (loop verifies `protoc --version` and `empty.proto` header; `build-base` preinstalled);
+`ENV RUSTFLAGS=""` overrides dev `-D warnings` for release image builds; Chainguard `/usr/local/bin/cargo` wraps
+cargo with `cargo-auditable`) into `cgr.dev/chainguard/glibc-dynamic:latest` runtime (`65532:65532`, API `/data`
+copied pre-owned from builder because runtime has no shell). `packages/turso/Dockerfile` uses
+`cgr.dev/chainguard/python:latest` pinned by digest with stdlib-only `packages/turso/api.py` (`http.server` +
+`sqlite3`, no FastAPI/pip/bash/sqlite3 CLI; `scripts/init-db.sh` removed; handles SIGTERM via `os._exit(0)` as PID 1).
+Turso migration job and `zarf.yaml` use pinned `cgr.dev/chainguard/curl:latest-dev`; unused `alpine:3.19` was removed.
+ML Python gRPC backends keep Wolfi-based `ghcr.io/defenseunicorns/leapfrogai/python:3.11(-dev)` because pinned
+cp311 ML wheels (`torch`, `onnxruntime==1.18.1`, `numpy==1.26.4`) and `python3.11` paths are ABI-bound while public
+Chainguard `python` is Python 3.15 (versioned tags are Enterprise). Remaining non-Chainguard exceptions (CUDA vLLM,
+`kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
+
 The build host runs docker = **podman 6.1.1 shim** over a rootful
 podman machine VM. Everything is non-root via the world-writable socket:
 
@@ -132,8 +152,7 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 - Python (backends): stdlib + SDK imports, log via `logging`, gRPC
   service classes subclass the SDK base classes (see
   `packages/*/main*.py`).
-- UI code lives in `rust/crates/ui` (Leptos SSR components plus static JS/CSS
-  assets); the legacy Leapfrog Svelte UI is retired and must not be rebuilt.
+- UI code lives in `rust/crates/ui` (Leptos SSR components plus ES module JS/CSS assets); the legacy Leapfrog Svelte UI is retired and must not be rebuilt.
 - Keep `zarf.yaml` variables defaulted; keep chart values valid
   Kubernetes quantities (never `cpu: 0`).
 
@@ -324,6 +343,8 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   `90`).
 - Pre-commit `js-syntax-check` uses the host `node` on `PATH` (`language:
   system` ignores `default_language_version`) and requires Node.js >= 18.
+- Pre-commit `hadolint-docker` sets `require_serial: true` to avoid concurrent
+  `:Z` SELinux relabel races on `.hadolint.yaml`.
 - NodePorts: UI on `30080/30081` (node-level; reach patterns documented
   in the podman-machine-k8s skill).
 - Model tooling venv for HF downloads: `.venv-modeltools/`

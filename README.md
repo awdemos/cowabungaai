@@ -2,234 +2,325 @@
 
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/awdemos/cowabungaai/badge)](https://api.securityscorecards.dev/projects/github.com/awdemos/cowabungaai)
 
-## 📣 CowabungaAI Status Update 📣
+## CowabungaAI
 
-> ⚠️ **Status Update** - CowabungaAI now uses Turso as its primary database. Supabase has been removed. See `docs/notes/TURSO_INTEGRATION_PLAN.md` for migration details.
+CowabungaAI is a Rust-native inference-as-a-service platform. It serves an OpenAI-compatible inference API, per-key authentication, model routing and fallbacks, quotas, tool and RAG services, and a full chat WebUI from two native Rust binaries (`cowabunga-api` and `cowabunga-ui`) backed by libSQL/Turso storage.
 
-Thank you for your interest in CowabungaAI!
+You do not need Kubernetes, Docker, Python, or an external identity provider to run the core platform. Point the Rust API at any reachable OpenAI-compatible HTTP inference server, such as `llama-server` (llama.cpp), vLLM's OpenAI server, Ollama, or another OpenAI-compatible endpoint, and it becomes a multi-tenant inference service with keys, usage accounting, and a complete WebUI.
+
+Optional deployment paths include OCI containers on Chainguard base images, Helm and Zarf packages for Kubernetes or air-gapped environments, and gRPC model backends built with the Rust SDK.
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [Why Host Your Own LLM?](#why-host-your-own-llm)
-- [Demo Video](#demo-video)
-- [Structure](#structure)
-- [Getting Started](#getting-started)
-- [Components](#components)
-  - [API](#api)
-  - [SDK](#sdk)
-  - [UI](#ui)
-  - [Backends](#backends)
-    - [Repeater](#repeater)
-  - [Evaluations](#evaluations)
-- [Usage](#usage)
-- [Local Development](#local-development)
-- [Contributing](#contributing)
-- [Sponsorship](#sponsorship)
-- [Community](#community)
+- [Highlights](#highlights)
+- [Architecture](#architecture)
+- [Quick Start (Native Rust)](#quick-start-native-rust)
+- [Configuration](#configuration)
+- [Authentication and Security](#authentication-and-security)
+- [HTTP API](#http-api)
+- [WebUI](#webui)
+- [macOS Sidecars (Vision, Embeddings, Voice, Sandbox)](#macos-sidecars-vision-embeddings-voice-sandbox)
+- [Containers and Chainguard Images](#containers-and-chainguard-images)
+- [Helm and Zarf Deployment (Optional)](#helm-and-zarf-deployment-optional)
+- [Repository Layout](#repository-layout)
+- [Development and Testing](#development-and-testing)
+- [Contributing and Community](#contributing-and-community)
 
-## Overview
+## Highlights
 
-CowabungaAI (a fork of LeapfrogAI) is a self-hosted AI platform designed to be deployed in air-gapped environments. This project aims to bring sophisticated AI solutions to air-gapped resource-constrained environments, by enabling the hosting all requisite components of an AI stack.
+- **Native Rust control plane**: `cowabunga-api` (Axum) and `cowabunga-ui` (Leptos SSR shell with modular ES frontend) build to standalone binaries.
+- **OpenAI-compatible HTTP inference backends**: `OpenAiCompatBackend` talks to any `/v1/chat/completions` server, including llama.cpp and vLLM, with SSE streaming and tool calls. Register one model with `COWABUNGA_MODEL_BASE_URL` or many models at once with `COWABUNGA_HTTP_MODELS`.
+- **Optional gRPC model SDK**: the Rust `cowabunga-sdk` and `cowabunga-repeater` crates support gRPC model backends via `COWABUNGA_GRPC_MODELS`. A gRPC model ID owns its name in the registry and cannot be shadowed by an HTTP model.
+- **Multi-model operations**: model Arena (blind A/B with win-rate and throughput leaderboard), Council synthesis, multi-candidate compare, user-defined routing rules, and pre-response automatic failover chains.
+- **Inference service guardrails**: SHA-256 hashed API keys, per-key request/token quotas, sliding-window rate limits, stream and non-stream concurrency caps, `max_tokens` ceilings, and non-stream timeouts.
+- **Persistent per-principal state**: libSQL (local file, `libsql://` or `https://` Turso URLs) with transactional versioned migrations (`V1` through `V4`), per-user chat sync, documents, embeddings, shares, schedules, feedback, and preferences.
+- **WebUI**: branching and edit-and-resend, inline rename, folders/pins/tags, Prompt Editor with live variable preview and revision history, personas, JSON Schema output with Repair JSON, hybrid BM25 plus embedding RAG with collections and `@` mentions, web search citations with SearXNG, MCP/OpenAPI/sandboxed Python tools with human approval, neural TTS/STT and hands-free voice mode, live share links with comments, SSE cross-browser sync, Incognito mode, schedules, backup/restore, admin dashboard, eval harness, Zen mode, themes, and PWA offline shell.
+- **Inference backends on supported platforms**: `llama.cpp`, vLLM, or external OpenAI-compatible endpoints. Legacy gRPC Python model backend packages remain in `packages/` for existing Zarf deployments.
 
-Our services include vector databases, model backends, API, and UI. These capabilities can be easily accessed and integrated with your existing infrastructure, ensuring the power of AI can be harnessed irrespective of your environment's limitations.
+## Architecture
 
-## Why Host Your Own LLM?
-
-Large Language Models (LLMs) are a powerful resource for AI-driven decision making, content generation, and more. How can CowabungaAI bring AI to your mission?
-
-- **Data Independence**: Sending sensitive information to a third-party service may not be suitable or permissible for all types of data or organizations. By hosting your own LLM, you retain full control over your data.
-
-- **Scalability**: Pay-as-you-go AI services can become expensive, especially when large volumes of data are involved and require constant connectivity. Running your own LLM can often be a more cost-effective solution for missions of all sizes.
-
-- **Mission Integration**: By hosting your own LLM, you have the ability to customize the model's parameters, training data, and more, tailoring the AI to your specific needs.
-
-## Demo Video
-
-<a href="https://www.youtube.com/watch?v=BowOJttHyPU" target="_blank">
- <img src="docs/imgs/walkthrough_thumbnail.jpg" alt="2 minute demo of features of CowabungaAI" width="540"/>
-</a>
-
-CowabungaAI is built on top of [Unicorn Delivery Service (UDS)](https://github.com/defenseunicorns/uds-core), Defense Unicorns' secure runtime environment, and includes several features such as:
-
-- **Single Sign-On**
-- **Non-proprietary API Compatible with OpenAI's API**
-- **Retrieval Augmented Generation (RAG)**
-- **Transcription and Translation**
-- **And More!**
-
-## Structure
-
-The CowabungaAI repository follows a monorepo structure based around an [API](#api) with each of the [components](#components) included in a dedicated `packages` directory. The UDS bundles that handle the development and latest deployments of CowabungaAI are in the `bundles` directory. The structure looks as follows:
-
-```bash
-cowabungaai/
-├── rust/
-│   └── crates/
-│       ├── api/          # Rust OpenAI-compatible API source (cowabunga-api)
-│       ├── sdk/          # Rust gRPC/protobuf SDK crate (cowabunga-sdk)
-│       └── ui/           # Rust Leptos WebUI source code (cowabunga-ui)
-├── legacy/
-│   ├── cowabunga_api/    # legacy Python API source
-│   ├── cowabunga_evals/  # source code for the CowabungaAI evaluation framework
-│   └── cowabunga_sdk/    # legacy Python SDK source
-├── packages/
-│   ├── api/              # deployment infrastructure for the API
-│   ├── llama-cpp-python/ # source code & deployment infrastructure for the llama-cpp-python backend
-│   ├── repeater/         # source code & deployment infrastructure for the repeater model backend
-│   ├── turso/            # deployment infrastructure for the Turso database
-│   ├── text-embeddings/  # source code & deployment infrastructure for the text-embeddings backend
-│   ├── ui/               # deployment infrastructure for the UI
-│   ├── vllm/             # source code & deployment infrastructure for the vllm backend
-│   └── whisper/          # source code & deployment infrastructure for the whisper backend
-├── bundles/
-│   ├── dev/              # uds bundles for local uds dev deployments
-│   └── latest/           # uds bundles for the most current uds deployments
-├── Makefile
-├── pyproject.toml
-├── README.md
-└── ...
+```text
+Browser / OpenAI clients
+        |
+        v
+cowabunga-ui (Rust :3000)     <-- same-origin /ui-api/* proxies and SSE, cookie or Bearer auth
+        |
+        v
+cowabunga-api (Rust :8080)    <-- OpenAI HTTP API, API-key auth, quotas, chat guards, tools/RAG/MCP/audio
+        |             |                  |
+        v             v                  v
+libSQL / Turso      HTTP OpenAI      Local sidecars (loopback only)
+persistence         backends        vision, embeddings, STT, TTS, code sandbox
+                    (llama.cpp,
+                     vLLM, Ollama)
 ```
 
-## Getting Started
+Why run your own inference service:
 
-The preferred method for running CowabungaAI is a local [Kubernetes](https://kubernetes.io/) deployment using [UDS](https://github.com/defenseunicorns/uds-core).
+- **Data control**: prompts, documents, and chat history stay on your own infrastructure instead of a third-party API.
+- **Cost and predictability**: serve local models on your own GPUs or Apple Silicon memory without per-token API billing or constant WAN dependence.
+- **Drop-in compatibility**: OpenAI-style `/openai/v1/chat/completions` and `/openai/v1/models` endpoints work with existing SDKs by pointing `base_url` at `http://<host>:8080/openai/v1` (or your configured ingress prefix).
+- **Air-gap and edge ready**: native binaries, local libSQL files, Chainguard minimal base images, and optional Zarf packages with data-injected weights.
 
-Please refer to the [Quick Start](https://docs.leapfrog.ai/docs/local-deploy-guide/quick_start/) section of the CowabungaAI documentation website for system requirements and instructions.
+## Quick Start (Native Rust)
 
-## Components
+Prerequisites:
 
-### API
+- Rust toolchain `1.85` (pinned in `rust/rust-toolchain.toml`, install via `rustup`) with `rustfmt` and `clippy`.
+- `protoc` on `PATH` (used by `prost-build` for the SDK crate).
+- A reachable OpenAI-compatible inference server. For llama.cpp, start `llama-server` with `--host 127.0.0.1 --port 8330` and load a model whose alias or id matches your model setting.
 
-CowabungaAI provides an [API](rust/crates/api/) that closely matches that of OpenAI's. This feature allows tools that have been built with OpenAI/ChatGPT to function seamlessly with a CowabungaAI backend. Deployment packaging lives in [packages/api](packages/api/).
+### 1. Start the API
 
-### SDK
+Development mode (in-memory storage, seeds the `test-key` API key, points at a local llama.cpp server on port `8330`):
 
-The CowabungaAI [SDK](rust/crates/sdk/) provides a standard set of protobufs and gRPC utilities for implementing backends; the legacy Python SDK is in [legacy/cowabunga_sdk](legacy/cowabunga_sdk/).
+```bash
+make run-api
+# Equivalent direct Cargo command:
+cd rust && COWABUNGA_DEV_MODE=1 \
+  COWABUNGA_MODEL=ThinkingCap-Qwen4-35B-A3B-Q4_K_M \
+  COWABUNGA_UPSTREAM_MODEL=ThinkingCap-Qwen4-35B-A3B-Q4_K_M \
+  COWABUNGA_MODEL_BASE_URL=http://127.0.0.1:8330/v1 \
+  cargo run -p cowabunga-api
+```
 
-### UI
+For a different model name on your backend (for example `llama3.2` on Ollama port `11434`):
 
-CowabungaAI provides a Rust WebUI ([UI](rust/crates/ui/)) with support for general chat against the CowabungaAI API, browser-local conversation persistence, and server-side auth (without Keycloak login in the WebUI).
+```bash
+cd rust && COWABUNGA_DEV_MODE=1 \
+  COWABUNGA_MODEL=llama3.2 COWABUNGA_UPSTREAM_MODEL=llama3.2 \
+  COWABUNGA_MODEL_BASE_URL=http://127.0.0.1:11434/v1 \
+  cargo run -p cowabunga-api
+```
 
-### Backends
+### 2. Start the WebUI
 
-CowabungaAI provides several backends for a variety of use cases. Below is the backends support and compatibility matrix:
+In a second terminal (for dev mode the login key is `test-key`; set `OPENAI_API_KEY` to match `COWABUNGA_API_KEY` if you configured one):
 
-| Backend                                        |  AMD64  |  ARM64  |  CUDA  | Docker | Kubernetes |   UDS   |
-| ---------------------------------------------- | ------- | ------- | ------ | ------ | ---------- | ------- |
-| [llama-cpp-python](packages/llama-cpp-python/) |   ✅   |   ✅   |   ✅   |   ✅   |     ✅     |   ✅   |
-| [whisper](packages/whisper/)                   |   ✅   |   ✅   |   ✅   |   ✅   |     ✅     |   ✅   |
-| [text-embeddings](packages/text-embeddings/)   |   ✅   |   ✅   |   ✅   |   ✅   |     ✅     |   ✅   |
-| [vllm](packages/vllm/)                         |   ✅   | ❌[^1] |   ✅   |   ✅   |     ✅     |   ✅   |
+```bash
+make run-ui
+```
 
-[^1]: vLLM requires a CUDA-enabled PyTorch built for ARM64, which is not available via pip or conda
+Open `http://127.0.0.1:3000`, sign in with the API key (`test-key` in default dev mode), and chat. When exposing the WebUI on a LAN IP or hostname, set `COWABUNGA_UI_BIND=0.0.0.0:3000` and add the hostname or IP to `COWABUNGA_UI_ALLOWED_HOSTS`.
 
-#### Repeater
+### 3. Persistent production-style mode (non-dev)
 
-The [repeater](packages/repeater/) "model" is a basic "backend" that parrots all inputs it receives back to the user. It is built out the same way all the actual backends are and it is primarily used for testing the API.
+Non-dev mode never falls back silently to in-memory storage. Use a local libSQL file path (or `libsql://`/`https://` TLS URL) and set an explicit API key:
 
-### Evaluations
+```bash
+mkdir -p data
+cd rust && COWABUNGA_DEV_MODE=0 \
+  TURSO_URL="$(pwd)/../data/cowabunga.db" \
+  COWABUNGA_API_KEY="cb-local-$(openssl rand -hex 24)" \
+  COWABUNGA_BIND=0.0.0.0:8080 \
+  COWABUNGA_MODEL_BASE_URL=http://127.0.0.1:8330/v1 \
+  cargo run --release -p cowabunga-api
+```
 
-CowabungaAI comes with an evaluation framework that is integrated with [DeepEval](https://docs.confident-ai.com/). For more information on running and utilizing evaluations in CowabungaAI, please see the [Evals README](legacy/cowabunga_evals/README.md).
+On startup, local-file `LibsqlStorage` runs migrations `V1` through `V4` and seeds `COWABUNGA_API_KEY` with SHA-256 hash storage (`name = 'env-bootstrap'`). Rotating `COWABUNGA_API_KEY` revokes earlier `env-bootstrap` rows without touching operator-created keys, and revocations survive restart.
 
-### Flavors
+### Faster builds with Forge
 
-Each component has different images and values that refer to a specific image registry and/or hardening source. These images are packaged using [Zarf Flavors](https://docs.zarf.dev/ref/examples/package-flavors/):
+[Forge](https://forge.prismsdk.dev/) native compilation targets are also wired into the `Makefile` and `rust/justfile`:
 
-1. `upstream`: uses upstream vendor images from open source container registries and repositories
-2. 🚧 `registry1`: uses [IronBank hardened images](https://repo1.dso.mil/dsop) from the Repo1 harbor registry
+```bash
+make build-forge      # forge build --release -p cowabunga-api
+make build-ui-forge   # forge build --release -p cowabunga-ui
+make run-forge        # build and run API with Forge
+make run-ui-forge     # build and run Rust WebUI with Forge
+```
 
-Below is the current component flavors list:
+## Configuration
 
-| Component                                      |  `upstream`  |  `registry1`  |
-| ---------------------------------------------- | ------------ | ------------- |
-| [api](packages/api/)                           |      ✅      |      ✅      |
-| [ui](packages/ui/)                             |      ✅      |      🚧      |
-| [migrations](./Dockerfile.migrations)          |      ✅      |      🚧      |
-| [llama-cpp-python](packages/llama-cpp-python/) |      ✅      |      🚧      |
-| [whisper](packages/whisper/)                   |      ✅      |      🚧      |
-| [text-embeddings](packages/text-embeddings/)   |      ✅      |      🚧      |
-| [vllm](packages/vllm/)                         |      ✅      |      🚧      |
-| [vllm](packages/vllm/)                         |      ✅      |      🚧      |
+### Core API environment variables
 
-Flavors with any components labelled as 🚧 are not available as a quick start bundle deployment yet. Please refer to the [DEVELOPMENT.md](./docs/DEVELOPMENT_legacy.md) for instructions on how to build a component's Zarf package for local testing.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `COWABUNGA_BIND` | `0.0.0.0:8080` | API listen address (`PORT` fallback supported). |
+| `COWABUNGA_DEV_MODE` | `0` | `1` enables dev mode and seeds `test-key`. Never enable on shared deployments. |
+| `COWABUNGA_API_KEY` | unset | Bootstrap operator key. Seeded as SHA-256 hash in non-dev and also usable in dev. |
+| `TURSO_URL` | unset | Local SQLite/libSQL file path (no `://`), or TLS `libsql://`/`https://` URL. Non-dev requires this (or explicit `COWABUNGA_ALLOW_INMEMORY=1` plus `COWABUNGA_API_KEY`). |
+| `TURSO_AUTH_TOKEN` | unset | Token for remote `libsql://` or `https://` databases. |
+| `COWABUNGA_MODEL` | `ThinkingCap-Qwen4-35B-A3B-Q4_K_M` | Public model ID clients pass in `model` and shown in `/openai/v1/models`. |
+| `COWABUNGA_UPSTREAM_MODEL` | `COWABUNGA_MODEL` | Upstream model string sent to the HTTP backend. |
+| `COWABUNGA_MODEL_BASE_URL` | `http://127.0.0.1:8330/v1` (no gRPC) | Base `/v1` URL of the primary OpenAI-compatible HTTP inference server. Leave unset only for pure gRPC mode. |
+| `COWABUNGA_MODEL_API_KEY` | `qwen4` | Bearer token sent to upstream HTTP backends (many local servers ignore it). |
+| `COWABUNGA_HTTP_MODELS` | unset | Extra HTTP models as `public=url` or `public=url@upstream_id`, comma-separated. Example: `spark=http://192.168.2.4:8320/v1,vision=http://127.0.0.1:8340/v1`. |
+| `COWABUNGA_VISION_MODELS` | unset | Comma-separated model IDs allowed to accept image attachments. |
+| `COWABUNGA_MODEL_CONTEXTS` | unset | Per-model context window overrides `name=tokens`, for example `qwen4=262144,vision=16384`. |
+| `COWABUNGA_GRPC_MODELS` | unset | gRPC model endpoints as `name=http://host:port,...` (`http://`/`https://` URI required). |
 
-## Usage
+### Chat guard limits (per API key)
 
-To build a CowabungaAI UDS bundle and deploy it, please refer to the [CowabungaAI Documentation Website](https://docs.leapfrog.ai/docs/). In the documentation website, you'll find system requirements and instructions for all things CowabungaAI that aren't associated to local development and contributing.
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `COWABUNGA_CHAT_RATE_LIMIT` | `120` | Sliding-window chat POSTs per window (`0` disables). |
+| `COWABUNGA_CHAT_RATE_WINDOW_SECS` | `60` | Rate window length in seconds. |
+| `COWABUNGA_CHAT_CONCURRENCY_LIMIT` | `8` | Non-stream concurrent requests (`0` disables only concurrency cap). |
+| `COWABUNGA_STREAM_CONCURRENCY_LIMIT` | `4` | Concurrent SSE streams held by permit for stream lifetime (`0` disables). |
+| `COWABUNGA_NON_STREAM_TIMEOUT_SECS` | `90` | Non-stream upstream timeout (`0` falls back to `90`; `COWABUNGA_NON_STREAM_TIMEOUT_MS` takes precedence if > 0). |
+| `COWABUNGA_CHAT_MAX_TOKENS` | `32768` | Server `max_tokens` ceiling. |
 
-For contributing and local deployment and development for each component in a local Python or Node.js environment please continue on to the [next section](#local-development).
+Daily per-key request and token quotas (`0` = unlimited) are managed through `POST /api/v1/admin/quotas` or the WebUI Admin dialog and enforced with HTTP `429` (`quota_exceeded`).
 
-## Local Development
+### Sidecar and search URLs
 
-> [!NOTE]
-> Please start with the [CowabungaAI documentation website](https://docs.leapfrog.ai/docs/local-deploy-guide/) prior to attempting local development
+All default to loopback and can point to any reachable compatible service:
 
-Each of the CowabungaAI components can also be run individually outside of a Kubernetes or Containerized environment. This is useful when testing changes to a specific component, but will not assist in a full deployment of CowabungaAI. Please refer to the [above section](#usage) for deployment instructions. Please refer to the [next section](#contributing) for rules on contributing to CowabungaAI.
+| Variable | Default | Used for |
+| --- | --- | --- |
+| `COWABUNGA_EMBEDDINGS_BASE_URL` | `http://127.0.0.1:8341` | OpenAI `/v1/embeddings` server (llama.cpp `--embedding` with bge-small) for hybrid RAG. |
+| `COWABUNGA_STT_BASE_URL` | `http://127.0.0.1:8343` | Speech-to-text server with `/v1/audio/transcriptions` (whisper.cpp server). |
+| `COWABUNGA_TTS_BASE_URL` | `http://127.0.0.1:8344` | Text-to-speech server with `/v1/audio/speech` (Kokoro sidecar). |
+| `COWABUNGA_SANDBOX_BASE_URL` | `http://127.0.0.1:8342` | Code execution sandbox `/run` service. |
+| `COWABUNGA_SEARCH_BASE_URL` | `http://127.0.0.1:18080` | SearXNG base URL for `/api/v1/tools/web_search`. |
+| `COWABUNGA_BACKEND_SLOTS` | unset | Admin dashboard health probes as `name=http://host/health,...`. |
 
-**_First_** refer to the [DEVELOPMENT.md](docs/DEVELOPMENT_legacy.md) document for general development details.
+## Authentication and Security
 
-**_Then_** refer to the linked READMEs for each individual sub-directory's local development instructions.
+- **WebUI login**: `/login` accepts an API key (validated against the API) and sets an in-memory session cookie (`cb_session`). It does not require Keycloak or an external SSO server. Sessions expire and logout removes only the presented token.
+- **Bearer API access**: `/openai/v1/*` and `/api/v1/*` protected endpoints require `Authorization: Bearer <key>`.
+- **Key management**: `POST /openai/v1/keys` creates named keys for the caller's principal (`cb-` plus 64 hex characters). Plaintext is returned once; only the SHA-256 hash is persisted. Keys can be listed and revoked via the API or the WebUI API keys dialog. Maximum 50 active keys per user principal.
+- **Principal isolation**: each key maps to a deterministic `user_id` derived from key identity. Synced chats, documents, embeddings, collections, KV items, shares, schedules, and quotas are scoped to the owning `user_id` and cannot be read or mutated by other users.
+- **Storage fail-closed rules**: non-dev refuses `http://` or `ws://` remote database URLs and never auto-enables RAM storage. In-memory storage in non-dev requires both `COWABUNGA_ALLOW_INMEMORY=1` and a non-empty `COWABUNGA_API_KEY`.
+- **Outbound SSRF defenses**: web search full-page fetches, OpenAPI URL imports/calls, and webhook URLs validate scheme and DNS-resolved IP ranges, block cloud metadata addresses and loopback/private ranges unless `allowPrivate` is explicitly enabled for a user-configured local integration, never follow cross-host redirects blindly (`redirect(Policy::none())`), and cap response bytes.
+- **UI proxy safety**: the WebUI applies Host allowlist checks (`COWABUNGA_UI_ALLOWED_HOSTS`) and Origin/Fetch-Site CSRF checks on state-changing requests, builds an allowlisted chat payload (bounded `tools`, `top_k`, penalties, `stop`, `response_format`, image content parts), and scrubs upstream error bodies.
+- **Browser secure contexts**: browsers allow `getUserMedia` and service workers only on HTTPS or `localhost`. Plain LAN HTTP still serves chat; use HTTPS or an SSH port-forward to `http://localhost:3000` for microphone and PWA install features.
 
-- [SDK](legacy/cowabunga_sdk/README.md) (Rust crate: `rust/crates/sdk/`)[^2]
-- [API](packages/api/README.md) (Rust source: `rust/crates/api/`)[^3]
-- [UI](packages/ui/README.md) (Rust source: `rust/crates/ui/`)[^3]
-- [LLaMA C++ Python](packages/llama-cpp-python/README.md)
-- [vLLM](packages/vllm/README.md)
-- [Turso](packages/turso/README.md)
-- [Text Embeddings](packages/text-embeddings/README.md)
-- [Faster Whisper](packages/whisper/README.md)
-- [Repeater](packages/repeater/README.md)
-- [Tests](tests/README.md)
+## HTTP API
 
-[^2]: The SDK is not a functionally independent unit, and only becomes a functional unit when combined and packaged with the API and Backends as a dependency.
+Public endpoints (no auth):
 
-[^3]: Please be aware that the API and UI have artifacts under 2 sub-directories. The sub-directories under `packages/` are focused on the Zarf packaging and Helm charts, whereas `rust/crates/api/` and `rust/crates/ui/` contain the actual Rust source code.
+- `GET /healthz`, `GET /live`, `GET /ready` (readiness checks database and model backends).
+- `GET /api/v1/shares/public/{token}` (rate-limited public share view, includes `live` and `comments`).
+- `POST /api/v1/shares/public/{token}/comments` (rate-limited public comments).
 
-## Contributing
+Authenticated endpoints (`Authorization: Bearer`):
 
-All potential and current contributors must ensure that they have read the [Contributing documentation](.github/CONTRIBUTING.md), [Security Policies](.github/SECURITY.md) and [Code of Conduct](.github/CODE_OF_CONDUCT.md) prior to opening an issue or pull request to this repository.
+- Inference and models: `POST /openai/v1/chat/completions` (SSE or JSON), `GET /openai/v1/models`, `GET /openai/v1/models/{model}`. Responses carry `usage`, and model list entries include `context_window` and `capabilities`.
+- Keys: `GET`/`POST /openai/v1/keys`, `DELETE`/`POST /openai/v1/keys/{id}`.
+- Legacy OpenAI-compatible groups: `/openai/v1/threads`, `/openai/v1/messages`, `/openai/v1/assistants`, `/openai/v1/files`.
+- Audio: `POST /openai/v1/audio/transcriptions` (JSON `audioBase64` converted to multipart for Whisper server) and `POST /openai/v1/audio/speech` (returns binary `audio/wav` bytes).
+- Sync and shares: `GET /api/v1/chats`, `POST /api/v1/chats/sync` (transactional LWW merge and tombstone deletes), `DELETE /api/v1/chats/{id}`, `GET`/`POST /api/v1/shares`, `PUT`/`DELETE /api/v1/shares/{id}` (supports `live` links).
+- Documents and RAG: `GET`/`POST /api/v1/files` (upload indexes embeddings best-effort and returns `embeddings: bool`), `DELETE /api/v1/files/{id}`, `POST /api/v1/rag/query` (`method: "hybrid"` or `"bm25"`), and `/api/v1/collections` CRUD.
+- Tools and MCP: `POST /api/v1/tools/web_search`, `POST /api/v1/tools/run_code`, `/api/v1/mcp/servers` CRUD plus `/{id}/test`, `/api/v1/mcp/tools/list`, `/api/v1/mcp/call`, and `/api/v1/tools/openapi` import/list/call/delete.
+- Automation and ops: `/api/v1/schedules` CRUD plus `POST /api/v1/schedules/{id}/run`, `GET /api/v1/events` (SSE per-principal events), `GET`/`PUT /api/v1/preferences`, `GET /api/v1/backup`, `POST /api/v1/restore`, `/api/v1/feedback` (`/export`), `/api/v1/admin/overview`, and `POST /api/v1/admin/quotas`.
+- Whitelisted generic KV: `/api/v1/kv/{kind}` and `/api/v1/kv/{kind}/{id}` for `persona`, `routing_rule`, `eval_suite`, `eval_run`.
 
-When submitting an issue or opening a PR, please first ensure that you have searched your potential issue or PR against the existing or closed issues and PRs. Perceived duplicates will be closed, so please reference and differentiate your contributions from tangential or similar issues and PRs.
+The WebUI proxies these same-origin under `/ui-api/*` for logged-in cookie sessions or Bearer callers (including binary `/ui-api/audio/speech` and SSE `/ui-api/events`).
 
-## Sponsorship
+## WebUI
 
-**Want to support CowabungaAI?** [Become a sponsor](https://github.com/sponsors/awdemos)
+`cowabunga-ui` serves an SSR HTML shell (Leptos component in `rust/crates/ui/src/app.rs`) plus ES modules (`app.js` core pipeline and `CowabungaCore` bridge, `pack3_logic.js` pure helpers, `pack3_chat.js` chat/orchestration/voice features, `pack3_admin.js` workspace/admin/tools features) and `style.css` with dark, light, and high-contrast themes.
 
-CowabungaAI is free forever, but your sponsorship helps us:
+Highlights:
 
-- Fix bugs faster
-- Add new features
-- Maintain compatibility with new models
-- Keep the project alive and thriving
+- **Prompt Editor**: top-bar button, `Alt+P`, `/prompteditor`, or command palette. Edit chat system prompt or reusable templates, fill `{{variable}}` placeholders with live preview and token estimate, restore revision history, insert to composer, or run immediately. Templates sync with `/slash` commands.
+- **Chat organization**: branching (bubble button, edit-and-resend, `/branch`), inline sidebar rename, pin, folders, tags, search, drafts autosaved per chat, and Incognito memory-only threads.
+- **Sampling controls**: per-chat `temperature`, `top_p`, `top_k`, penalties, `seed`, `stop` sequences, reasoning effort, presets, and chat JSON schema mode.
+- **Tools and grounding**: built-in calculator and clock tools, SearXNG web search with citations, hybrid RAG collections, MCP servers (stdio and HTTP), OpenAPI tool imports, and Python sandbox tool with approval prompts and inline plot artifacts.
 
-Every dollar matters. Every sponsor gets our eternal gratitude. 🚀
+## macOS Sidecars (Vision, Embeddings, Voice, Sandbox)
 
-### How to Become a Sponsor
+For Mac Studio (Apple Silicon) deployments running native `llama-server` instances, `scripts/macos-sidecars/` provides loopback-only sidecar servers and LaunchAgent installers. All bind `127.0.0.1` so only the API proxy exposes them externally:
 
-1. Visit our [GitHub Sponsors page](https://github.com/sponsors/awdemos)
-2. Choose a sponsorship tier that fits your budget and needs
-3. Complete the sponsorship setup
+| Port | Sidecar | Backend |
+| --- | --- | --- |
+| `8340` | Vision | `llama-server` with Qwen2.5-VL GGUF and mmproj (`Qwen2.5-VL-3B-Instruct` alias). |
+| `8341` | Embeddings | `llama-server --embedding` with bge-small (`bge-small-en-v1.5` 384-dim vectors). |
+| `8342` | Code sandbox | `sandbox_server.py` running Python under `/usr/bin/sandbox-exec` seatbelt (no network, restricted file reads/writes, matplotlib auto-save). |
+| `8343` | Whisper STT | Homebrew `whisper-server` with `--inference-path /v1/audio/transcriptions`. |
+| `8344` | Kokoro TTS | `kokoro_server.py` wrapping `kokoro-onnx` (`/v1/audio/speech`, WAV PCM16). |
+| `3443` | HTTPS proxy | `https_proxy.py` TLS reverse proxy to `127.0.0.1:3000` for secure-context browser mic and PWA. |
 
-All sponsors receive priority support, recognition in our documentation, and the satisfaction of supporting open-source AI development.
+See `scripts/macos-sidecars/README.md` for setup, model downloads, and safe `bootout`/`bootstrap` reload procedures (`reload_agents.py`). On LAN networks, allow the Mac's subnet in `pf` or use loopback only.
 
-See [SPONSORS.md](./SPONSORS.md) for sponsorship tiers and our amazing supporters.
+## Containers and Chainguard Images
 
-## Community
+Rust service and migration images use Chainguard public base images pinned by digest:
 
-CowabungaAI is supported by a community of users and contributors, including:
+- Builders: `cgr.dev/chainguard/rust` (`latest-dev`, includes `cargo-auditable` wrapper and `apk`).
+- Runtimes: `cgr.dev/chainguard/glibc-dynamic` (`latest`) running as non-root `65532:65532`. `packages/api/Dockerfile` pre-creates and copies a `65532`-owned `/data` directory for local libSQL PVC mounts.
+- Helper images: `cgr.dev/chainguard/curl` (`latest-dev`, pinned by digest in Turso migration job and Zarf `images` list) and pre-existing pinned `cgr.dev/chainguard/bash` init containers in backend charts.
+- Python sidecar images: `packages/llm-stub/Dockerfile.tz-bridge` and `packages/turso/Dockerfile` use `cgr.dev/chainguard/python` (pinned by digest). The Turso wrapper is pure Python stdlib with zero pip installs and handles SIGTERM cleanly as PID 1.
 
-- [Defense Unicorns](https://defenseunicorns.com)
-- [Beast Code](https://beast-code.com)
-- [Chainguard](https://www.chainguard.dev/)
-- [Exovera](https://exovera.com/)
-- [Hypergiant](https://www.hypergiant.com/)
-- [Pulze](https://www.pulze.ai)
-- [SOSi](https://www.sosi.com/)
-- [United States Navy](https://www.navy.mil/)
-- [United States Air Force](https://www.airforce.com)
-- [United States Space Force](https://www.spaceforce.mil)
+Remaining non-Chainguard base or runtime images are intentional and limited to cases where public Chainguard does not offer a compatible anonymous-pull image:
 
-[![Defense Unicorns logo](/docs/imgs/user-logos/defense-unicorns.png)](https://defenseunicorns.com)[![Beast Code logo](/docs/imgs/user-logos/beast-code.png)](https://beast-code.com)[![Hypergiant logo](/docs/imgs/user-logos/hypergiant.png)](https://hypergiant.com)[![Pulze logo](/docs/imgs/user-logos/pulze.png)](https://pulze.ai)
+| Component | Image / source | Reason it stays |
+| --- | --- | --- |
+| ML gRPC backends (`packages/llama-cpp-python`, `text-embeddings`, `text-embeddings-tiny`, `whisper`, `repeater`, `llm-stub/Dockerfile`, `legacy/cowabunga_sdk/Dockerfile`) | `ghcr.io/defenseunicorns/leapfrogai/python:3.11` and `3.11-dev` | These are minimal Wolfi-based Python 3.11 images. Backend wheels (`torch`, `numpy==1.26.4`, `onnxruntime==1.18.1`, `llama-cpp-python`) are pinned to the CPython 3.11 ABI and hardcode `python3.11` paths. Public Chainguard `python` is currently Python 3.15 (`python:3.11` tags are Chainguard Enterprise). |
+| GPU vLLM backend (`packages/vllm/Dockerfile`) | `nvidia/cuda` | Requires vendor CUDA runtime/toolkit layers for GPU PyTorch/vLLM builds; public anonymous Chainguard catalog has no CUDA base image. |
+| Kubernetes GPU node image (`packages/k3d-gpu/Dockerfile`) | `rancher/k3s`, `nvidia/cuda` | Vendor k3s and CUDA node/device stack images. |
+| libSQL server (`packages/turso` chart) | `ghcr.io/tursodatabase/libsql-server` | Official vendor Rust libSQL server image. |
+| API config sidecar (`packages/api/chart/values.yaml`) | `kiwigrid/k8s-sidecar` | Chainguard `k8s-sidecar` is not in the anonymous public catalog (returns `403`). |
+| Local dev registry (`make local-registry`) | `registry:2` | Chainguard `registry` requires Enterprise auth (`403` anonymous). Used only as a local dev registry. |
 
-_Want to add your organization or logo to this list? [Open a PR!](https://github.com/awdemos/cowabungaai/edit/main/README.md)_
+Digest pins in Dockerfiles, Helm/Zarf files, and Makefile should be updated together so image lists match templates. Keep the unused-image list in Zarf packages clean (for example, the unused `alpine:3.19` reference in Turso was removed).
+
+## Helm and Zarf Deployment (Optional)
+
+`packages/` contains component charts and Zarf packages (`api`, `ui`, `turso`, `text-embeddings`, `text-embeddings-tiny`, `llama-cpp-python`, `vllm`, `whisper`, `repeater`, `llm-stub`, `k3d-gpu`). The API and UI charts package the Rust `cowabunga-api` and `cowabunga-ui` images and share a local libSQL file on a single-writer RWO PVC (`replicaCount: 1`, `Recreate` strategy). A pre-install/pre-upgrade migration Job runs the `migrate` binary with `TURSO_URL`.
+
+Key chart rules (verified):
+
+- Zarf variables must always have defaults so `ZARF_VAR_*` never renders a literal `###ZARF_VAR_...###`.
+- Non-UDS deployments must not render `uds-package.yaml` or Istio templates from the API/UI charts.
+- Migration Job and Deployment share the same local PVC-backed `TURSO_URL` file path (never `emptyDir`).
+- Bundles set `COWABUNGA_GRPC_MODELS` for gRPC backends or `MODEL_BASE_URL` (`COWABUNGA_MODEL_BASE_URL`) for OpenAI HTTP backends; keep `MODEL`/`COWABUNGA_MODEL` and UI `DEFAULT_MODEL` equal to the public model registry key.
+
+Use `make docker-api`, `make docker-ui`, `make build-api`, `make build-ui`, and `make local-registry` (requires `uds`/`zarf` and Podman/Docker) for the Zarf packaging flow. See `AGENTS.md` for detailed chart gotchas and environment notes.
+
+## Repository Layout
+
+```text
+cowabungaai/
+├── rust/
+│   ├── crates/
+│   │   ├── api/            # Rust OpenAI-compatible inference API (cowabunga-api)
+│   │   ├── ui/             # Rust WebUI server, Leptos SSR shell, ES modules (cowabunga-ui)
+│   │   ├── db/             # libSQL and memory Storage implementations and migrations
+│   │   ├── models/         # Model registry configuration
+│   │   ├── sdk/            # Rust protobuf/gRPC model SDK crate (cowabunga-sdk)
+│   │   └── repeater/       # Minimal Rust gRPC echo backend for tests
+│   ├── migrations/refinery # Embedded SQL migrations (V1..V4)
+│   └── proto/              # Protobuf definitions for gRPC SDK
+├── packages/               # Helm charts and Zarf packages (optional deploy path)
+├── scripts/
+│   ├── macos-sidecars/     # Loopback sidecar servers and LaunchAgent helpers
+│   └── ...
+├── legacy/                 # Optional legacy Python gRPC SDK and eval tooling
+├── bundles/                # Optional UDS bundles
+├── Makefile                # Native Rust, Forge, and optional Zarf build targets
+└── AGENTS.md               # Verified operational rules for agents and maintainers
+```
+
+## Development and Testing
+
+```bash
+# Rust unit and integration suites for core crates
+make test-rust
+# Or directly:
+cd rust && cargo test -p cowabunga-db -p cowabunga-api -p cowabunga-ui
+
+# Format and lint
+make lint-rust
+cd rust && cargo clippy --workspace --all-targets -- -D warnings
+
+# Node tests for WebUI logic (loads app.js via data URL, no bundler needed)
+node --test rust/crates/ui/tests/app_logic.test.mjs \
+  rust/crates/ui/tests/pack3_chat.test.mjs \
+  rust/crates/ui/tests/pack3_logic.test.mjs
+
+# Pre-commit hooks (requires Node >= 18 on PATH for js-syntax-check)
+pre-commit run --all-files
+```
+
+`rust/justfile` also provides `check`, `build`, `test` (nextest), `lint`, `fmt`, `audit`, `dev-api`, and `dev-repeater` recipes.
+
+## Contributing and Community
+
+Please read [Contributing](.github/CONTRIBUTING.md), [Security Policies](.github/SECURITY.md), and [Code of Conduct](.github/CODE_OF_CONDUCT.md) before opening issues or pull requests. Search existing issues before filing duplicates.
+
+**Sponsor CowabungaAI**: [GitHub Sponsors](https://github.com/sponsors/awdemos) keeps development moving. See [SPONSORS.md](./SPONSORS.md) for tiers and supporters.
+
+CowabungaAI was forked from LeapfrogAI and now runs a Rust-native API and WebUI stack. Thanks to community contributors and organizations, including Defense Unicorns, Chainguard, Beast Code, and Exovera. To add an organization or suggest an improvement, [open a PR](https://github.com/awdemos/cowabungaai/compare).

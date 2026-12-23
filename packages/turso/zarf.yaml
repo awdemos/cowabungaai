@@ -9,14 +9,13 @@ components:
   - name: turso
     required: true
     description: "Turso database server"
-    
+
     charts:
       - name: turso
         version: 0.1.0
         namespace: cowabunga
         localPath: chart
-    
+
     images:
       - ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
-      - alpine:3.19
-      - curlimages/curl@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777
+      - cgr.dev/chainguard/curl:latest-dev@sha256:c8d70c7011c86c5cb89f6dfe43baa701952beea39f343befa09e78b5fab2cf19
