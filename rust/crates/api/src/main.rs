@@ -24,10 +24,13 @@
 //!     `TURSO_URL` (local file path, `libsql://`, or `https://`), the
 //!     `COWABUNGA_API_KEY` requirement, and `COWABUNGA_ALLOW_INMEMORY=1` or
 //!     `COWABUNGA_DEV_MODE=1` escape hatches.
-//! - libSQL env-bootstrap rows use `name = 'env-bootstrap'`: conflict updates
-//!   never overwrite `is_active` (revocations survive restart). Seeding a new
-//!   `COWABUNGA_API_KEY` revokes prior `env-bootstrap` rows with a different
-//!   `key_hash` (operator-created keys with other names are never revoked).
+//! - libSQL env-bootstrap rows use `name = 'env-bootstrap'`: all rows share one
+//!   canonical operator `user_id` (`user-operator` on fresh installs, otherwise
+//!   the earliest existing bootstrap `user_id`) and that `users` row has
+//!   `is_admin = TRUE`. Conflict updates never overwrite `is_active`
+//!   (revocations survive restart). Seeding a new `COWABUNGA_API_KEY` revokes
+//!   prior `env-bootstrap` rows with a different `key_hash` (operator-created
+//!   keys with other names are never revoked).
 //!   Omitting `COWABUNGA_API_KEY` on restart leaves stored keys untouched.
 //!   One-shot operator recovery: `COWABUNGA_RESET_BOOTSTRAP_KEY=1` re-enables
 //!   only the currently configured `COWABUNGA_API_KEY` bootstrap row; unset
@@ -248,12 +251,34 @@ async fn seed_libsql_api_key(
         .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await?;
 
-    let (key_id, user_id, key_hash) = key_material(raw_key);
-    let email = format!("{key_id}@api-keys.cowabungaai.local");
+    let (key_id, _, key_hash) = key_material(raw_key);
     let step: Result<(), libsql::Error> = async {
+        let canonical_user_id = {
+            let mut rows = tx
+                .query(
+                    "SELECT user_id FROM api_keys WHERE name = 'env-bootstrap' \
+                     ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (),
+                )
+                .await?;
+            let found = match rows.next().await? {
+                Some(row) => row.get::<String>(0).ok(),
+                None => None,
+            };
+            found
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "user-operator".to_string())
+        };
+        let email = format!("{canonical_user_id}@operator.cowabunga.local");
         tx.execute(
-            "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE) ON CONFLICT(id) DO NOTHING",
-            libsql::params![user_id.clone(), email],
+            "INSERT INTO users (id, email, is_active, is_admin) VALUES (?1, ?2, TRUE, TRUE) \
+             ON CONFLICT(id) DO UPDATE SET is_admin = TRUE, is_active = TRUE",
+            libsql::params![canonical_user_id.clone(), email],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE api_keys SET user_id = ?1 WHERE name = 'env-bootstrap'",
+            libsql::params![canonical_user_id.clone()],
         )
         .await?;
         tx.execute(
@@ -262,7 +287,7 @@ async fn seed_libsql_api_key(
              ON CONFLICT(id) DO UPDATE SET \
                  user_id = excluded.user_id, key_hash = excluded.key_hash, \
                  name = excluded.name",
-            libsql::params![key_id.clone(), user_id, key_hash.clone()],
+            libsql::params![key_id.clone(), canonical_user_id, key_hash.clone()],
         )
         .await?;
         tx.execute(
@@ -1071,6 +1096,95 @@ mod tests {
             StatusCode::OK
         );
         drop(app4);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn libsql_bootstrap_rotation_preserves_unified_operator_principal() {
+        let path = temp_db_path("unified-operator");
+        let k1 = "unified-bootstrap-K1";
+        let k2 = "unified-bootstrap-K2";
+
+        let s1 = build_storage(&storage_env(Some(&path), Some(k1), false))
+            .await
+            .unwrap();
+        let rec1 = s1.get_api_key(k1).await.unwrap();
+        assert_eq!(rec1.user_id, "user-operator");
+        assert!(s1.is_admin_user("user-operator").await.unwrap());
+        s1.upsert_webui_chats(
+            "user-operator",
+            vec![cowabunga_db::storage::WebuiChatWrite {
+                id: "chat-operator-1".to_string(),
+                updated_at: 12_345,
+                payload_json: json!({"id": "chat-operator-1", "title": "kept"}).to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        insert_operator_key(&path, "non-bootstrap-op-key").await;
+        let (_, non_boot_uid, _) = key_material("non-bootstrap-op-key");
+        assert_ne!(non_boot_uid, rec1.user_id);
+        drop(s1);
+
+        let s2 = build_storage(&storage_env(Some(&path), Some(k2), false))
+            .await
+            .unwrap();
+        let rec2 = s2.get_api_key(k2).await.unwrap();
+        assert_eq!(rec2.user_id, "user-operator");
+        assert_eq!(rec1.user_id, rec2.user_id);
+        assert!(s2.get_api_key(k1).await.is_err());
+        assert!(s2.is_admin_user("user-operator").await.unwrap());
+        assert!(!s2.is_admin_user(&non_boot_uid).await.unwrap());
+
+        let non_boot_rec = s2.get_api_key("non-bootstrap-op-key").await.unwrap();
+        assert_eq!(non_boot_rec.user_id, non_boot_uid);
+
+        let chats = s2
+            .sync_webui_chats("user-operator", &[], Vec::new())
+            .await
+            .unwrap();
+        assert!(chats.iter().any(|c| c.id == "chat-operator-1"));
+
+        let db = libsql::Builder::new_local(&path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT user_id, is_active FROM api_keys WHERE name = 'env-bootstrap'",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut bootstrap_rows = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            let uid: String = row.get(0).unwrap();
+            let active: i64 = row.get(1).unwrap();
+            bootstrap_rows.push((uid, active));
+        }
+        assert_eq!(bootstrap_rows.len(), 2);
+        assert!(bootstrap_rows.iter().all(|(uid, _)| uid == "user-operator"));
+        assert_eq!(
+            bootstrap_rows.iter().filter(|(_, a)| *a == 0).count(),
+            1,
+            "prior bootstrap key revoked while current key stays active"
+        );
+        assert_eq!(bootstrap_rows.iter().filter(|(_, a)| *a == 1).count(), 1);
+
+        let mut urows = conn
+            .query("SELECT is_admin FROM users WHERE id = 'user-operator'", ())
+            .await
+            .unwrap();
+        let urow = urows
+            .next()
+            .await
+            .unwrap()
+            .expect("operator user row exists");
+        assert_eq!(urow.get::<i64>(0).unwrap(), 1);
+        drop(rows);
+        drop(urows);
+        drop(conn);
+        drop(db);
+        drop(s2);
         remove_db_files(&path);
     }
 

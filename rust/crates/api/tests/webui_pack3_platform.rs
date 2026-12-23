@@ -58,6 +58,7 @@ fn make_pack3(sidecar_base: &str) -> Arc<Pack3Runtime> {
             search_base: format!("{sidecar_base}-w"),
         },
         default_context_window: MODEL_CTX,
+        internal_session_secret: String::new(),
     })
 }
 
@@ -381,6 +382,16 @@ async fn response_format_and_chat_usage_and_quota_429() {
     assert_eq!(row.requests, 3);
     assert!(row.completion_tokens > 0);
 
+    let (st, _) = call_json(
+        &env.app,
+        Some("key-a"),
+        "POST",
+        "/api/v1/admin/quotas",
+        Some(json!({"keyId": "key-id-a1", "dailyRequests": 3, "dailyTokens": 0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    env.storage.ensure_user("user-A", None, true).await.unwrap();
     let (st, q) = call_json(
         &env.app,
         Some("key-a"),
@@ -884,8 +895,41 @@ async fn admin_quota_ownership_and_overview_fast_with_unreachable_sidecars() {
             search_base: format!("{dead}-5"),
         },
         default_context_window: MODEL_CTX,
+        internal_session_secret: String::new(),
     });
     let env = make_env(pack3, None).await;
+
+    let (st, body403) = call_json(
+        &env.app,
+        Some("key-a"),
+        "GET",
+        "/api/v1/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(body403["error"]["code"], json!("admin_required"));
+    let (st, _) = call_json(
+        &env.app,
+        Some("key-a"),
+        "POST",
+        "/api/v1/admin/quotas",
+        Some(json!({"keyId": "key-id-a1", "dailyRequests": 10})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    env.storage.ensure_user("user-A", None, true).await.unwrap();
+    assert!(env.storage.is_admin_user("user-A").await.unwrap());
+    let (st, _) = call_json(
+        &env.app,
+        Some("key-a"),
+        "GET",
+        "/api/v1/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // Key ownership checks.
     let (st, _) = call_json(
@@ -1547,6 +1591,31 @@ async fn live_share_update_public_get_comments_and_isolation() {
 async fn prewired_router_mounts_all_platform_routes() {
     let env = make_env(make_pack3("http://127.0.0.1:59995"), None).await;
     let real_app = cowabunga_api::router::router(env.state.clone());
+    assert_eq!(
+        call_json(
+            &real_app,
+            Some("key-a"),
+            "GET",
+            "/api/v1/admin/overview",
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_json(
+            &real_app,
+            Some("key-a"),
+            "POST",
+            "/api/v1/admin/quotas",
+            Some(json!({"keyId": "key-id-a1"})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    env.storage.ensure_user("user-A", None, true).await.unwrap();
 
     for (method, uri, body, expected) in [
         ("GET", "/api/v1/preferences", None, StatusCode::OK),

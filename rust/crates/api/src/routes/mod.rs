@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod health;
+pub mod internal_sessions;
 pub mod keys;
 pub mod models;
 pub mod pack3_admin;

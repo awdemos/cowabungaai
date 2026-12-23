@@ -10,8 +10,9 @@ use tokio::sync::RwLock;
 use crate::error::StorageError;
 use crate::storage::{
     ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
-    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow,
-    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
+    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, MAX_WEBUI_SESSIONS_PER_USER, ShareRow,
+    Storage, WebuiChatRow, WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
+    WebuiSessionRow, clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
 };
 
 const MAX_KV_PAYLOAD_BYTES: usize = 4_000_000;
@@ -52,6 +53,8 @@ struct WebuiMemoryData {
     comments: Vec<WebuiCommentRow>,
     usage_daily: HashMap<(String, String), StoredUsage>,
     quotas: HashMap<String, StoredQuota>,
+    webui_sessions: HashMap<String, WebuiSessionRow>,
+    users: HashMap<String, (String, bool)>,
 }
 
 fn today_utc() -> String {
@@ -227,6 +230,12 @@ impl Storage for MemoryStorage {
                 key_hash: key_hash.to_string(),
             },
         );
+        self.webui
+            .write()
+            .await
+            .users
+            .entry(user_id.to_string())
+            .or_insert_with(|| (format!("{user_id}@api-keys.cowabungaai.local"), false));
         Ok(())
     }
 
@@ -737,5 +746,94 @@ impl Storage for MemoryStorage {
             .collect();
         out.sort_by(|a, b| a.key_id.cmp(&b.key_id));
         Ok(out)
+    }
+
+    async fn put_webui_session(
+        &self,
+        row: WebuiSessionRow,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if !valid_webui_token_hash(&row.token_hash) {
+            return Err(StorageError::Conflict("invalid token_hash".to_string()));
+        }
+        if row.expires_at <= now_ms {
+            return Err(StorageError::Conflict(
+                "session already expired".to_string(),
+            ));
+        }
+
+        let mut data = self.webui.write().await;
+        data.webui_sessions.retain(|_, r| r.expires_at > now_ms);
+        data.webui_sessions
+            .insert(row.token_hash.clone(), row.clone());
+
+        let mut user_sessions: Vec<(String, i64)> = data
+            .webui_sessions
+            .iter()
+            .filter(|(_, r)| r.user_id == row.user_id)
+            .map(|(k, r)| (k.clone(), r.created_at))
+            .collect();
+        if user_sessions.len() > MAX_WEBUI_SESSIONS_PER_USER {
+            user_sessions.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+            for (key, _) in user_sessions.into_iter().skip(MAX_WEBUI_SESSIONS_PER_USER) {
+                data.webui_sessions.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_webui_session(
+        &self,
+        token_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        let mut data = self.webui.write().await;
+        let expired = data
+            .webui_sessions
+            .get(token_hash)
+            .is_some_and(|r| r.expires_at <= now_ms);
+        if expired {
+            data.webui_sessions.remove(token_hash);
+            return Ok(None);
+        }
+        Ok(data.webui_sessions.get(token_hash).cloned())
+    }
+
+    async fn delete_webui_session(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        let mut data = self.webui.write().await;
+        Ok(data.webui_sessions.remove(token_hash))
+    }
+
+    async fn ensure_user(
+        &self,
+        user_id: &str,
+        email: Option<&str>,
+        is_admin: bool,
+    ) -> Result<(), StorageError> {
+        if !valid_webui_user_id(user_id) {
+            return Err(StorageError::Conflict("invalid user_id".to_string()));
+        }
+        let mut chosen_email = clean_email_or_synthetic(user_id, email);
+        let mut data = self.webui.write().await;
+        let email_taken = data
+            .users
+            .iter()
+            .any(|(id, (existing_email, _))| id != user_id && existing_email == &chosen_email);
+        if email_taken {
+            chosen_email = format!("{user_id}@users.cowabunga.local");
+        }
+        data.users
+            .entry(user_id.to_string())
+            .and_modify(|existing| existing.1 = existing.1 || is_admin)
+            .or_insert((chosen_email, is_admin));
+        Ok(())
+    }
+
+    async fn is_admin_user(&self, user_id: &str) -> Result<bool, StorageError> {
+        let data = self.webui.read().await;
+        Ok(data.users.get(user_id).map(|u| u.1).unwrap_or(false))
     }
 }

@@ -107,8 +107,47 @@ pub struct WebuiDocRow {
     pub created_at: i64,
 }
 
+/// Maximum number of persisted WebUI sessions kept per user account.
+pub const MAX_WEBUI_SESSIONS_PER_USER: usize = 500;
+
+/// A persisted WebUI session row keyed by the session token hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebuiSessionRow {
+    pub token_hash: String,
+    pub user_id: String,
+    pub api_key: String,
+    pub api_key_id: String,
+    pub revoke_on_logout: bool,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
 fn unsupported(name: &str) -> StorageError {
     StorageError::Database(format!("{name} not supported by storage backend"))
+}
+
+pub(crate) fn valid_webui_token_hash(s: &str) -> bool {
+    (32..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_webui_user_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 120
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+pub(crate) fn clean_email_or_synthetic(user_id: &str, email: Option<&str>) -> String {
+    if let Some(trimmed) = email.map(str::trim) {
+        if !trimmed.is_empty()
+            && trimmed.len() <= 254
+            && trimmed.contains('@')
+            && !trimmed.chars().any(char::is_control)
+        {
+            return trimmed.to_string();
+        }
+    }
+    format!("{user_id}@users.cowabunga.local")
 }
 
 /// Abstract storage seam for all CowabungaAI persistence operations.
@@ -379,5 +418,46 @@ pub trait Storage: Send + Sync {
         _owner_user_id: &str,
     ) -> Result<Vec<KeyQuotaRow>, StorageError> {
         Err(unsupported("list_api_key_quotas"))
+    }
+
+    /// Upsert a WebUI session, prune expired rows, and cap sessions per user at 500.
+    async fn put_webui_session(
+        &self,
+        _row: WebuiSessionRow,
+        _now_ms: i64,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("put_webui_session"))
+    }
+
+    /// Look up a WebUI session by token hash, lazily deleting it if expired at `now_ms`.
+    async fn get_webui_session(
+        &self,
+        _token_hash: &str,
+        _now_ms: i64,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        Err(unsupported("get_webui_session"))
+    }
+
+    /// Delete a WebUI session by token hash and return the removed row if present.
+    async fn delete_webui_session(
+        &self,
+        _token_hash: &str,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        Err(unsupported("delete_webui_session"))
+    }
+
+    /// Ensure a user row exists and grant admin when requested without demoting admins.
+    async fn ensure_user(
+        &self,
+        _user_id: &str,
+        _email: Option<&str>,
+        _is_admin: bool,
+    ) -> Result<(), StorageError> {
+        Err(unsupported("ensure_user"))
+    }
+
+    /// Return whether `user_id` has `is_admin` set (false when missing).
+    async fn is_admin_user(&self, _user_id: &str) -> Result<bool, StorageError> {
+        Ok(false)
     }
 }

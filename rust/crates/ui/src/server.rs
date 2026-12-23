@@ -1,12 +1,12 @@
 //! Axum server, session authentication, and hardened API proxy for the WebUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Router,
@@ -17,7 +17,10 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::Engine as _;
 use futures::{StreamExt, stream::unfold};
+use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use leptos::prelude::*;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
@@ -83,10 +86,21 @@ pub struct AppCfg {
     pub trusted_proxies: Vec<CidrBlock>,
     pub context_window: usize,
     pub rate_ops: AtomicUsize,
+    pub internal_session_secret: Option<String>,
+    pub oidc: Option<OidcConfig>,
+    pub oidc_pending: Mutex<HashMap<String, PendingOidc>>,
+    pub oidc_discovery_cache: Mutex<HashMap<String, (tokio::time::Instant, Value)>>,
+    pub oidc_jwks_cache: Mutex<HashMap<String, (tokio::time::Instant, Value)>>,
+    pub oidc_client: reqwest::Client,
 }
 
 impl AppCfg {
     pub fn new(api_base: String, default_model: String) -> Self {
+        let internal_session_secret = env::var("COWABUNGA_INTERNAL_SESSION_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let oidc = OidcConfig::from_env(internal_session_secret.is_some());
         Self {
             api_base: api_base.trim_end_matches('/').to_string(),
             default_model,
@@ -121,6 +135,16 @@ impl AppCfg {
             trusted_proxies: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             rate_ops: AtomicUsize::new(0),
+            internal_session_secret,
+            oidc,
+            oidc_pending: Mutex::new(HashMap::new()),
+            oidc_discovery_cache: Mutex::new(HashMap::new()),
+            oidc_jwks_cache: Mutex::new(HashMap::new()),
+            oidc_client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
@@ -160,6 +184,217 @@ impl AppCfg {
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
         cfg
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_url: Option<String>,
+    pub provider_name: String,
+    pub admin_emails: Vec<String>,
+    pub token_auth_method: String,
+}
+
+impl OidcConfig {
+    pub fn from_env(internal_secret_present: bool) -> Option<Self> {
+        Self::from_lookup(internal_secret_present, |k| env::var(k).ok())
+    }
+
+    pub fn from_lookup<F>(internal_secret_present: bool, get: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let clean_opt = |key: &str| {
+            get(key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let issuer_raw = clean_opt("OIDC_ISSUER_URL");
+        if !internal_secret_present {
+            if issuer_raw.is_some() {
+                tracing::warn!(
+                    "OIDC_ISSUER_URL set but COWABUNGA_INTERNAL_SESSION_SECRET missing; OIDC login disabled"
+                );
+            }
+            return None;
+        }
+        let Some(issuer_trimmed) = issuer_raw else {
+            return None;
+        };
+        if !valid_oidc_issuer(&issuer_trimmed) {
+            tracing::warn!("OIDC_ISSUER_URL is not a valid OIDC issuer URL; OIDC login disabled");
+            return None;
+        }
+        let issuer = issuer_trimmed.trim_end_matches('/').to_string();
+        let Some(client_id) = clean_opt("OIDC_CLIENT_ID") else {
+            tracing::warn!("OIDC_ISSUER_URL set but OIDC_CLIENT_ID missing; OIDC login disabled");
+            return None;
+        };
+        if client_id.len() > 200 || client_id.chars().any(char::is_control) {
+            tracing::warn!("OIDC_CLIENT_ID invalid; OIDC login disabled");
+            return None;
+        }
+        let client_secret = clean_opt("OIDC_CLIENT_SECRET");
+        let redirect_url = match clean_opt("OIDC_REDIRECT_URL") {
+            Some(u) if valid_redirect_url(&u) => Some(u),
+            Some(_) => {
+                tracing::warn!("OIDC_REDIRECT_URL invalid; OIDC login disabled");
+                return None;
+            }
+            None => None,
+        };
+        let provider_name = clean_opt("OIDC_PROVIDER_NAME")
+            .filter(|s| s.chars().count() <= 60 && !s.chars().any(char::is_control))
+            .unwrap_or_else(|| "Single Sign-On".to_string());
+        let admin_emails = get("OIDC_ADMIN_EMAILS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .take(50)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let token_auth_method = clean_opt("OIDC_TOKEN_AUTH_METHOD")
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s == "post" || s == "basic")
+            .unwrap_or_else(|| "basic".to_string());
+        Some(Self {
+            issuer,
+            client_id,
+            client_secret,
+            redirect_url,
+            provider_name,
+            admin_emails,
+            token_auth_method,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOidc {
+    pub nonce: String,
+    pub verifier: String,
+    pub redirect_uri: String,
+    pub expected_iss: String,
+    pub expires_at: tokio::time::Instant,
+}
+
+pub fn valid_oidc_issuer(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 500 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.host_str().is_none() {
+        return false;
+    }
+    valid_oidc_scheme_host(&url)
+}
+
+fn valid_oidc_scheme_host(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        ),
+        _ => false,
+    }
+}
+
+fn valid_oidc_endpoint(s: &str) -> bool {
+    if s.is_empty() || s.len() > 1000 || s.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(s) else {
+        return false;
+    };
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.host_str().is_none() {
+        return false;
+    }
+    valid_oidc_scheme_host(&url)
+}
+
+fn valid_redirect_url(s: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(s) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+pub fn audience_contains(aud: &Value, client_id: &str) -> bool {
+    if let Some(s) = aud.as_str() {
+        return s == client_id;
+    }
+    if let Some(arr) = aud.as_array() {
+        return arr.iter().any(|v| v.as_str() == Some(client_id));
+    }
+    false
+}
+
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s.trim())
+        .ok()
+}
+
+fn hex_to_bytes(h: &str) -> Vec<u8> {
+    let bytes = h.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = hex_val(bytes[i]).unwrap_or(0);
+        let lo = hex_val(bytes[i + 1]).unwrap_or(0);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+pub fn s256_challenge(verifier: &str) -> String {
+    b64url_encode(&hex_to_bytes(&sha256_hex(verifier.as_bytes())))
+}
+
+fn random_hex_64() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn is_forwarded_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase().starts_with("https"))
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,6 +833,8 @@ pub fn build_router(cfg: Arc<AppCfg>) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/login", get(login_page).post(login_post))
+        .route("/login/oidc/start", get(oidc_login_start))
+        .route("/login/oidc/callback", get(oidc_login_callback))
         .route("/logout", get(logout_handler).post(logout_handler))
         .route("/", get(index_handler))
         .route("/shared/{token}", get(shared_page_handler))
@@ -755,12 +992,115 @@ fn find_valid_session(cfg: &AppCfg, headers: &HeaderMap) -> Option<(String, Sess
     Some((token, sess))
 }
 
+async fn find_valid_session_async(cfg: &AppCfg, headers: &HeaderMap) -> Option<(String, Session)> {
+    if let Some(hit) = find_valid_session(cfg, headers) {
+        return Some(hit);
+    }
+    if cfg.internal_session_secret.is_none() {
+        return None;
+    }
+    let token = read_cookie(headers, SESSION_COOKIE)?;
+    if token.is_empty()
+        || token.len() > 128
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let resp = internal_session_call(
+        cfg,
+        "/internal/sessions/lookup",
+        json!({ "tokenHash": sha256_hex(token.as_bytes()) }),
+    )
+    .await;
+    if let Some((status, val)) = resp {
+        if status.is_success() {
+            let api_key = val
+                .get("apiKey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let expires_at_ms = val.get("expiresAt").and_then(Value::as_i64);
+            let now_ms = now_unix_ms();
+            if let (Some(api_key), Some(expires_at_ms)) = (api_key, expires_at_ms) {
+                if expires_at_ms > now_ms {
+                    let ttl_ms = (expires_at_ms - now_ms) as u64;
+                    let session = Session {
+                        api_key: api_key.to_string(),
+                        expires_at: tokio::time::Instant::now() + Duration::from_millis(ttl_ms),
+                    };
+                    {
+                        let mut map = lock_map(&cfg.sessions);
+                        insert_session_bounded(
+                            &mut map,
+                            token.clone(),
+                            session.clone(),
+                            cfg.max_sessions,
+                        );
+                    }
+                    return Some((token, session));
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn internal_session_call(
+    cfg: &AppCfg,
+    path: &str,
+    body: Value,
+) -> Option<(StatusCode, Value)> {
+    let secret = cfg.internal_session_secret.as_deref()?;
+    let fut = cfg
+        .client
+        .post(format!("{}{}", cfg.api_base, path))
+        .header("x-cowabunga-internal-secret", secret)
+        .json(&body)
+        .send();
+    let resp = match tokio::time::timeout(Duration::from_secs(4), fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(path = %path, error = %err, "internal session call transport error");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(path = %path, "internal session call timed out");
+            return None;
+        }
+    };
+    let status = resp.status();
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(4),
+        read_body_bounded(resp, 64 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => {
+            tracing::warn!(path = %path, error = %err, "internal session response read error");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(path = %path, "internal session response read timed out");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(val) => Some((status, val)),
+        Err(_) => {
+            tracing::warn!(path = %path, status = %status, "internal session response was not JSON");
+            None
+        }
+    }
+}
+
 struct CallerIdentity {
     key: String,
     sem_key: String,
 }
 
-fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> {
+async fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -775,7 +1115,8 @@ fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> 
             }
         }
     }
-    find_valid_session(cfg, headers).map(|(_, sess)| CallerIdentity {
+    let (_, sess) = find_valid_session_async(cfg, headers).await?;
+    Some(CallerIdentity {
         sem_key: format!("keyhash:{}", sha256_hex(sess.api_key.as_bytes())),
         key: sess.api_key,
     })
@@ -902,7 +1243,7 @@ async fn service_worker_handler() -> Response {
 }
 
 async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    if find_valid_session(&cfg, &headers).is_none() {
+    if find_valid_session_async(&cfg, &headers).await.is_none() {
         return Redirect::to("/login").into_response();
     }
     let default_model = cfg.default_model.clone();
@@ -936,8 +1277,42 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
     resp
 }
 
-async fn login_page() -> Html<&'static str> {
-    Html(LOGIN_HTML)
+async fn login_page(State(cfg): State<Arc<AppCfg>>, req: Request) -> Html<String> {
+    let mut html = LOGIN_HTML.to_string();
+    if let Some(oc) = cfg.oidc.as_ref() {
+        let provider = escape_html(&oc.provider_name);
+        let snippet = format!(
+            "<div class=\"oidc-login-box\" style=\"margin-bottom:1rem\"><a class=\"oidc-login-btn\" href=\"/login/oidc/start\" style=\"display:inline-block;width:100%;text-align:center;padding:0.65rem 1rem;border-radius:8px;text-decoration:none;background:#2dd4bf;color:#0f172a;font-weight:600\">Sign in with {provider}</a></div><div class=\"oidc-divider\" style=\"margin:0.75rem 0;opacity:0.75;font-size:0.85rem;text-align:center\">or sign in with an API key</div>"
+        );
+        html = html.replacen(
+            "<form id=\"login-form\"",
+            &format!("{snippet}<form id=\"login-form\""),
+            1,
+        );
+    }
+    let oidc_error = req.uri().query().and_then(|q| {
+        if q.len() > 8192 {
+            return None;
+        }
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "oidc_error")
+            .map(|(_, v)| v.into_owned())
+    });
+    if let Some(code) = oidc_error {
+        let msg = match code.as_str() {
+            "access_denied" => "Single sign-on was cancelled or denied.",
+            "expired" => "Sign-in session expired or was already used. Please sign in again.",
+            "unavailable" => {
+                "Single sign-on is temporarily unavailable. You can sign in with an API key."
+            }
+            _ => "Single sign-on could not be verified. Please try again or use an API key.",
+        };
+        let p = format!(
+            "<p id=\"oidc-error-message\" role=\"alert\" style=\"color:#f87171\">{msg}</p><form id=\"login-form\""
+        );
+        html = html.replacen("<form id=\"login-form\"", &p, 1);
+    }
+    Html(html)
 }
 
 fn extract_login_key(content_type: &str, bytes: &[u8]) -> Option<String> {
@@ -1019,6 +1394,7 @@ async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
     let is_json = content_type
         .to_ascii_lowercase()
         .starts_with("application/json");
+    let is_https = is_forwarded_https(req.headers());
     let body_bytes = match to_bytes(req.into_body(), MAX_LOGIN_BODY).await {
         Ok(b) => b,
         Err(_) => {
@@ -1074,9 +1450,33 @@ async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
                 prune_key_sessions(&mut map, &key, cfg.max_sessions_per_key);
                 insert_session_bounded(&mut map, token.clone(), session, cfg.max_sessions);
             }
+            if cfg.internal_session_secret.is_some() {
+                let now_ms = now_unix_ms();
+                let token_hash = sha256_hex(token.as_bytes());
+                let user_id = format!("key-{}", &sha256_hex(key.as_bytes())[..16]);
+                let api_key_id = format!("sess-{}", &token_hash[..24]);
+                let saved = internal_session_call(
+                    &cfg,
+                    "/internal/sessions/put",
+                    json!({
+                        "tokenHash": token_hash,
+                        "userId": user_id,
+                        "apiKey": key,
+                        "apiKeyId": api_key_id,
+                        "revokeOnLogout": false,
+                        "expiresAt": now_ms + (SESSION_TTL_SECS as i64) * 1000,
+                        "createdAt": now_ms,
+                    }),
+                )
+                .await;
+                if !matches!(saved, Some((s, _)) if s.is_success()) {
+                    tracing::warn!("failed to persist API-key login session to internal store");
+                }
+            }
+            let secure_suffix = if is_https { "; Secure" } else { "" };
             let cookie = format!(
-                "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
-                SESSION_COOKIE, token, SESSION_TTL_SECS
+                "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
+                SESSION_COOKIE, token, SESSION_TTL_SECS, secure_suffix
             );
             if is_json {
                 let mut resp = json_response(StatusCode::OK, json!({ "ok": true }));
@@ -1122,12 +1522,521 @@ async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
 async fn logout_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
     if let Some(token) = read_cookie(&headers, SESSION_COOKIE) {
         lock_map(&cfg.sessions).remove(&token);
+        if cfg.internal_session_secret.is_some() {
+            let res = internal_session_call(
+                &cfg,
+                "/internal/sessions/delete",
+                json!({ "tokenHash": sha256_hex(token.as_bytes()) }),
+            )
+            .await;
+            if !matches!(res, Some((s, _)) if s.is_success()) {
+                tracing::warn!("internal session delete call did not confirm deletion");
+            }
+        }
     }
     let cookie = format!(
         "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
         SESSION_COOKIE
     );
     let mut resp = json_response(StatusCode::OK, json!({ "ok": true }));
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+fn oidc_unavailable_response() -> Response {
+    (StatusCode::NOT_FOUND, "OIDC login is not enabled").into_response()
+}
+
+fn oidc_login_error(code: &str) -> Response {
+    Redirect::temporary(&format!("/login?oidc_error={code}")).into_response()
+}
+
+async fn oidc_discovery(cfg: &AppCfg) -> Option<Value> {
+    let oc = cfg.oidc.as_ref()?;
+    let cache_key = oc.issuer.trim_end_matches('/').to_string();
+    {
+        let cache = lock_map(&cfg.oidc_discovery_cache);
+        if let Some((ts, doc)) = cache.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return Some(doc.clone());
+            }
+        }
+    }
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        oc.issuer.trim_end_matches('/')
+    );
+    let resp =
+        match tokio::time::timeout(Duration::from_secs(5), cfg.oidc_client.get(url).send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "OIDC discovery transport error");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("OIDC discovery timed out");
+                return None;
+            }
+        };
+    if !resp.status().is_success() {
+        tracing::warn!(status = %resp.status(), "OIDC discovery non-success status");
+        return None;
+    }
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(5), read_body_bounded(resp, 256 * 1024))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            _ => return None,
+        };
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if !doc.is_object() {
+        return None;
+    }
+    let disc_iss = doc.get("issuer").and_then(Value::as_str).unwrap_or("");
+    if disc_iss.is_empty() || disc_iss.trim_end_matches('/') != oc.issuer.trim_end_matches('/') {
+        tracing::warn!("OIDC discovery issuer does not match configured issuer");
+        return None;
+    }
+    for key in ["authorization_endpoint", "token_endpoint", "jwks_uri"] {
+        let ok = doc
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(valid_oidc_endpoint);
+        if !ok {
+            tracing::warn!(field = %key, "OIDC discovery endpoint URL rejected");
+            return None;
+        }
+    }
+    {
+        let mut cache = lock_map(&cfg.oidc_discovery_cache);
+        if cache.len() > 64 {
+            cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(600));
+        }
+        cache.insert(cache_key, (tokio::time::Instant::now(), doc.clone()));
+    }
+    Some(doc)
+}
+
+fn find_jwk_for_header<'a>(set: &'a JwkSet, kid: Option<&str>) -> Option<&'a Jwk> {
+    match kid {
+        Some(k) => set
+            .keys
+            .iter()
+            .find(|j| j.common.key_id.as_deref() == Some(k)),
+        None => {
+            if set.keys.len() == 1 {
+                set.keys.first()
+            } else {
+                set.keys.iter().find(|j| j.common.key_id.is_none())
+            }
+        }
+    }
+}
+
+async fn oidc_jwks(cfg: &AppCfg, jwks_uri: &str, force_refresh: bool) -> Option<JwkSet> {
+    if !force_refresh {
+        let cached = {
+            let cache = lock_map(&cfg.oidc_jwks_cache);
+            cache.get(jwks_uri).and_then(|(ts, val)| {
+                if ts.elapsed() < Duration::from_secs(600) {
+                    Some(val.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(val) = cached {
+            if let Ok(set) = serde_json::from_value::<JwkSet>(val) {
+                return Some(set);
+            }
+        }
+    }
+    let resp =
+        match tokio::time::timeout(Duration::from_secs(5), cfg.oidc_client.get(jwks_uri).send())
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "OIDC JWKS fetch transport error");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("OIDC JWKS fetch timed out");
+                return None;
+            }
+        };
+    if !resp.status().is_success() {
+        tracing::warn!(status = %resp.status(), "OIDC JWKS fetch non-success status");
+        return None;
+    }
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(5), read_body_bounded(resp, 256 * 1024))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            _ => return None,
+        };
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    if val.get("keys").and_then(Value::as_array).is_none() {
+        return None;
+    }
+    let set: JwkSet = serde_json::from_value(val.clone()).ok()?;
+    {
+        let mut cache = lock_map(&cfg.oidc_jwks_cache);
+        if cache.len() > 64 {
+            cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(600));
+        }
+        cache.insert(jwks_uri.to_string(), (tokio::time::Instant::now(), val));
+    }
+    Some(set)
+}
+
+async fn oidc_login_start(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let Some(oc) = cfg.oidc.clone() else {
+        return oidc_unavailable_response();
+    };
+    let Some(doc) = oidc_discovery(&cfg).await else {
+        return oidc_login_error("unavailable");
+    };
+    let Some(auth_ep) = doc.get("authorization_endpoint").and_then(Value::as_str) else {
+        return oidc_login_error("unavailable");
+    };
+    let Ok(mut auth_url) = reqwest::Url::parse(auth_ep) else {
+        return oidc_login_error("unavailable");
+    };
+    if !valid_oidc_endpoint(auth_ep) {
+        return oidc_login_error("unavailable");
+    }
+    let redirect_uri = match &oc.redirect_url {
+        Some(u) => u.clone(),
+        None => {
+            let proto = if is_forwarded_https(req.headers()) {
+                "https"
+            } else {
+                "http"
+            };
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && !h.chars().any(char::is_control));
+            match host {
+                Some(h) => format!("{proto}://{h}/login/oidc/callback"),
+                None => return oidc_login_error("invalid"),
+            }
+        }
+    };
+    let state = random_hex_64();
+    let nonce = random_hex_64();
+    let verifier = random_hex_64();
+    let challenge = s256_challenge(&verifier);
+    let expected_iss = doc
+        .get("issuer")
+        .and_then(Value::as_str)
+        .unwrap_or(&oc.issuer)
+        .to_string();
+    {
+        let mut pending = lock_map(&cfg.oidc_pending);
+        let now = tokio::time::Instant::now();
+        pending.retain(|_, p| p.expires_at > now);
+        if pending.len() >= 4096 {
+            let mut entries: Vec<(String, tokio::time::Instant)> = pending
+                .iter()
+                .map(|(k, v)| (k.clone(), v.expires_at))
+                .collect();
+            entries.sort_by_key(|(_, exp)| *exp);
+            let excess = pending.len() + 1 - 4096;
+            for (k, _) in entries.into_iter().take(excess) {
+                pending.remove(&k);
+            }
+        }
+        pending.insert(
+            sha256_hex(state.as_bytes()),
+            PendingOidc {
+                nonce: nonce.clone(),
+                verifier,
+                redirect_uri: redirect_uri.clone(),
+                expected_iss,
+                expires_at: now + Duration::from_secs(300),
+            },
+        );
+    }
+    auth_url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", oc.client_id.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("scope", "openid email profile"),
+        ("state", state.as_str()),
+        ("nonce", nonce.as_str()),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+    ]);
+    Redirect::temporary(auth_url.as_str()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct OidcClaims {
+    iss: String,
+    sub: String,
+    aud: Value,
+    exp: usize,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
+}
+
+async fn oidc_login_callback(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let Some(oc) = cfg.oidc.clone() else {
+        return oidc_unavailable_response();
+    };
+    let is_https = is_forwarded_https(req.headers());
+    let query = req.uri().query().unwrap_or("");
+    if query.len() > 8192 {
+        return oidc_login_error("invalid");
+    }
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error_param: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "code" if code.is_none() => code = Some(v.into_owned()),
+            "state" if state.is_none() => state = Some(v.into_owned()),
+            "error" if error_param.is_none() => error_param = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if error_param.is_some() {
+        return oidc_login_error("access_denied");
+    }
+    let (Some(code), Some(state)) = (code, state) else {
+        return oidc_login_error("invalid");
+    };
+    if code.is_empty() || code.len() > 2048 || state.is_empty() || state.len() > 512 {
+        return oidc_login_error("invalid");
+    }
+    let pending = lock_map(&cfg.oidc_pending).remove(&sha256_hex(state.as_bytes()));
+    let Some(pending) = pending.filter(|p| p.expires_at > tokio::time::Instant::now()) else {
+        return oidc_login_error("expired");
+    };
+    let Some(doc) = oidc_discovery(&cfg).await else {
+        return oidc_login_error("unavailable");
+    };
+    let Some(token_endpoint) = doc.get("token_endpoint").and_then(Value::as_str) else {
+        return oidc_login_error("unavailable");
+    };
+    let Some(jwks_uri) = doc.get("jwks_uri").and_then(Value::as_str) else {
+        return oidc_login_error("unavailable");
+    };
+    if !valid_oidc_endpoint(token_endpoint) || !valid_oidc_endpoint(jwks_uri) {
+        return oidc_login_error("unavailable");
+    }
+
+    let encoded = {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("grant_type", "authorization_code");
+        ser.append_pair("code", &code);
+        ser.append_pair("redirect_uri", &pending.redirect_uri);
+        ser.append_pair("client_id", &oc.client_id);
+        ser.append_pair("code_verifier", &pending.verifier);
+        if oc.token_auth_method == "post" {
+            if let Some(secret) = oc.client_secret.as_deref() {
+                ser.append_pair("client_secret", secret);
+            }
+        }
+        ser.finish()
+    };
+
+    let mut token_req = cfg
+        .oidc_client
+        .post(token_endpoint)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept", "application/json")
+        .body(encoded);
+    if oc.token_auth_method == "basic" {
+        if let Some(secret) = oc.client_secret.as_deref() {
+            token_req = token_req.basic_auth(&oc.client_id, Some(secret));
+        }
+    }
+    let token_resp = match tokio::time::timeout(Duration::from_secs(10), token_req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "OIDC token exchange transport error");
+            return oidc_login_error("invalid");
+        }
+        Err(_) => {
+            tracing::warn!("OIDC token exchange timed out");
+            return oidc_login_error("invalid");
+        }
+    };
+    if !token_resp.status().is_success() {
+        tracing::warn!(status = %token_resp.status(), "OIDC token exchange rejected");
+        return oidc_login_error("invalid");
+    }
+    let token_bytes = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_body_bounded(token_resp, 256 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        _ => return oidc_login_error("invalid"),
+    };
+    let token_json: Value = match serde_json::from_slice(&token_bytes) {
+        Ok(v) => v,
+        Err(_) => return oidc_login_error("invalid"),
+    };
+    let Some(id_token) = token_json
+        .get("id_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return oidc_login_error("invalid");
+    };
+
+    let header = match decode_header(id_token) {
+        Ok(h) => h,
+        Err(_) => return oidc_login_error("invalid"),
+    };
+    if header.alg != Algorithm::RS256 && header.alg != Algorithm::ES256 {
+        return oidc_login_error("invalid");
+    }
+
+    let mut jwk = match oidc_jwks(&cfg, jwks_uri, false).await {
+        Some(set) => find_jwk_for_header(&set, header.kid.as_deref()).cloned(),
+        None => None,
+    };
+    if jwk.is_none() {
+        jwk = match oidc_jwks(&cfg, jwks_uri, true).await {
+            Some(set) => find_jwk_for_header(&set, header.kid.as_deref()).cloned(),
+            None => None,
+        };
+    }
+    let Some(jwk) = jwk else {
+        return oidc_login_error("invalid");
+    };
+    let decoding_key = match DecodingKey::from_jwk(&jwk) {
+        Ok(k) => k,
+        Err(_) => return oidc_login_error("invalid"),
+    };
+
+    let mut validation = Validation::new(header.alg);
+    validation.iss = Some(HashSet::from([pending.expected_iss.clone()]));
+    validation.aud = Some(HashSet::from([oc.client_id.clone()]));
+    validation.leeway = 60;
+    let claims = match decode::<OidcClaims>(id_token, &decoding_key, &validation) {
+        Ok(data) => data.claims,
+        Err(err) => {
+            tracing::warn!(error = %err, "OIDC id_token verification failed");
+            return oidc_login_error("invalid");
+        }
+    };
+
+    if claims.nonce.as_deref() != Some(pending.nonce.as_str())
+        || claims.iss != pending.expected_iss
+        || claims.sub.trim().is_empty()
+        || claims.sub.len() > 255
+        || claims.sub.chars().any(char::is_control)
+        || !audience_contains(&claims.aud, &oc.client_id)
+    {
+        return oidc_login_error("invalid");
+    }
+    let now_secs = (now_unix_ms() / 1000) as usize;
+    if claims.exp == 0 || claims.exp.saturating_add(60) < now_secs {
+        return oidc_login_error("invalid");
+    }
+
+    let oidc_user_id = format!(
+        "user-{}",
+        &sha256_hex(format!("oidc:{}:{}", pending.expected_iss, claims.sub).as_bytes())[..24]
+    );
+    let email = claims.email.as_deref().map(str::trim).filter(|e| {
+        !e.is_empty() && e.len() <= 254 && e.contains('@') && !e.chars().any(char::is_control)
+    });
+    let is_admin_hint = claims.email_verified != Some(false)
+        && email.is_some_and(|e| oc.admin_emails.iter().any(|a| a.eq_ignore_ascii_case(e)));
+
+    let provision = internal_session_call(
+        &cfg,
+        "/internal/oidc/session",
+        json!({
+            "userId": oidc_user_id,
+            "email": email,
+            "isAdmin": is_admin_hint,
+        }),
+    )
+    .await;
+    let Some((status, prov_val)) = provision else {
+        return oidc_login_error("unavailable");
+    };
+    if !status.is_success() {
+        tracing::warn!(status = %status, "OIDC session provisioning rejected by API");
+        return oidc_login_error("unavailable");
+    }
+    let Some(api_key) = prov_val
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return oidc_login_error("unavailable");
+    };
+    let Some(api_key_id) = prov_val
+        .get("apiKeyId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return oidc_login_error("unavailable");
+    };
+    let resp_user_id = prov_val
+        .get("userId")
+        .and_then(Value::as_str)
+        .unwrap_or(&oidc_user_id)
+        .to_string();
+
+    let token = random_hex_64();
+    let session = Session {
+        api_key: api_key.clone(),
+        expires_at: tokio::time::Instant::now() + Duration::from_secs(SESSION_TTL_SECS),
+    };
+    {
+        let mut map = lock_map(&cfg.sessions);
+        insert_session_bounded(&mut map, token.clone(), session, cfg.max_sessions);
+    }
+    if cfg.internal_session_secret.is_some() {
+        let now_ms = now_unix_ms();
+        let saved = internal_session_call(
+            &cfg,
+            "/internal/sessions/put",
+            json!({
+                "tokenHash": sha256_hex(token.as_bytes()),
+                "userId": resp_user_id,
+                "apiKey": api_key,
+                "apiKeyId": api_key_id,
+                "revokeOnLogout": true,
+                "expiresAt": now_ms + (SESSION_TTL_SECS as i64) * 1000,
+                "createdAt": now_ms,
+            }),
+        )
+        .await;
+        if !matches!(saved, Some((s, _)) if s.is_success()) {
+            tracing::warn!("failed to persist OIDC session to internal store");
+        }
+    }
+
+    let secure_suffix = if is_https { "; Secure" } else { "" };
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
+        SESSION_COOKIE, token, SESSION_TTL_SECS, secure_suffix
+    );
+    let mut resp = Redirect::to("/").into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
@@ -1233,7 +2142,7 @@ async fn read_body_bounded(
 }
 
 async fn models_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let Some(caller) = caller_identity(&cfg, &headers) else {
+    let Some(caller) = caller_identity(&cfg, &headers).await else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",
@@ -1391,7 +2300,7 @@ fn clean_key_name(raw: &str) -> Option<String> {
 }
 
 async fn list_keys_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let Some(caller) = caller_identity(&cfg, &headers) else {
+    let Some(caller) = caller_identity(&cfg, &headers).await else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",
@@ -1416,7 +2325,7 @@ async fn list_keys_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> 
 }
 
 async fn create_key_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+    let Some(caller) = caller_identity(&cfg, req.headers()).await else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",
@@ -1466,7 +2375,7 @@ async fn revoke_key_proxy(
     axum::extract::Path(key_id): axum::extract::Path<String>,
     req: Request,
 ) -> Response {
-    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+    let Some(caller) = caller_identity(&cfg, req.headers()).await else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",
@@ -1621,8 +2530,8 @@ async fn read_json_object_body(
     Ok((bytes.to_vec(), obj))
 }
 
-fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
-    caller_identity(cfg, headers).ok_or_else(|| {
+async fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+    caller_identity(cfg, headers).await.ok_or_else(|| {
         error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",
@@ -1640,7 +2549,7 @@ fn invalid_id_response(kind: &str) -> Response {
 }
 
 async fn list_chats_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1656,7 +2565,7 @@ async fn list_chats_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) ->
 }
 
 async fn sync_chats_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1680,7 +2589,7 @@ async fn delete_chat_proxy(
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1699,7 +2608,7 @@ async fn delete_chat_proxy(
 }
 
 async fn list_shares_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1715,7 +2624,7 @@ async fn list_shares_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -
 }
 
 async fn create_share_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1746,7 +2655,7 @@ async fn delete_share_proxy(
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1765,7 +2674,7 @@ async fn delete_share_proxy(
 }
 
 async fn list_files_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1781,7 +2690,7 @@ async fn list_files_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) ->
 }
 
 async fn upload_file_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1824,7 +2733,7 @@ async fn delete_file_proxy(
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1843,7 +2752,7 @@ async fn delete_file_proxy(
 }
 
 async fn rag_query_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1923,7 +2832,7 @@ async fn rag_query_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Respon
 }
 
 async fn web_search_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2108,7 +3017,7 @@ async fn update_share_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2213,7 +3122,7 @@ async fn public_share_comment_proxy(
 }
 
 async fn events_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2263,7 +3172,7 @@ async fn events_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Res
 }
 
 async fn preferences_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2279,7 +3188,7 @@ async fn preferences_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMa
 }
 
 async fn preferences_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2299,7 +3208,7 @@ async fn preferences_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> 
 }
 
 async fn backup_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2315,7 +3224,7 @@ async fn backup_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) ->
 }
 
 async fn restore_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2339,7 +3248,7 @@ async fn kv_list_proxy(
     Path(kind): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2366,7 +3275,7 @@ async fn kv_item_get_proxy(
     Path((kind, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2396,7 +3305,7 @@ async fn kv_item_put_proxy(
     Path((kind, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2430,7 +3339,7 @@ async fn kv_item_delete_proxy(
     Path((kind, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2456,7 +3365,7 @@ async fn kv_item_delete_proxy(
 }
 
 async fn feedback_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2472,7 +3381,7 @@ async fn feedback_get_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) 
 }
 
 async fn feedback_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2492,7 +3401,7 @@ async fn feedback_put_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Res
 }
 
 async fn feedback_export_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2508,7 +3417,7 @@ async fn feedback_export_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMa
 }
 
 async fn admin_overview_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2524,7 +3433,7 @@ async fn admin_overview_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap
 }
 
 async fn admin_quotas_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2544,7 +3453,7 @@ async fn admin_quotas_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Res
 }
 
 async fn schedules_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2560,7 +3469,7 @@ async fn schedules_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap
 }
 
 async fn schedules_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2584,7 +3493,7 @@ async fn schedule_update_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2611,7 +3520,7 @@ async fn schedule_delete_proxy(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2634,7 +3543,7 @@ async fn schedule_run_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2657,7 +3566,7 @@ async fn schedule_run_proxy(
 }
 
 async fn collections_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2673,7 +3582,7 @@ async fn collections_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderM
 }
 
 async fn collections_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2697,7 +3606,7 @@ async fn collection_update_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2724,7 +3633,7 @@ async fn collection_delete_proxy(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2743,7 +3652,7 @@ async fn collection_delete_proxy(
 }
 
 async fn mcp_servers_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2759,7 +3668,7 @@ async fn mcp_servers_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderM
 }
 
 async fn mcp_servers_create_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2783,7 +3692,7 @@ async fn mcp_server_update_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2810,7 +3719,7 @@ async fn mcp_server_delete_proxy(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2833,7 +3742,7 @@ async fn mcp_server_test_proxy(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2856,7 +3765,7 @@ async fn mcp_server_test_proxy(
 }
 
 async fn mcp_tools_list_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2876,7 +3785,7 @@ async fn mcp_tools_list_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> R
 }
 
 async fn mcp_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2896,7 +3805,7 @@ async fn mcp_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Respons
 }
 
 async fn openapi_import_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2916,7 +3825,7 @@ async fn openapi_import_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> R
 }
 
 async fn openapi_list_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2936,7 +3845,7 @@ async fn openapi_delete_proxy(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_caller(&cfg, &headers) {
+    let caller = match require_caller(&cfg, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2955,7 +3864,7 @@ async fn openapi_delete_proxy(
 }
 
 async fn openapi_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2975,7 +3884,7 @@ async fn openapi_call_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Res
 }
 
 async fn run_code_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -3007,7 +3916,7 @@ async fn run_code_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Respons
 }
 
 async fn audio_transcriptions_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -3046,7 +3955,7 @@ fn valid_speech_voice(s: &str) -> bool {
 }
 
 async fn audio_speech_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let caller = match require_caller(&cfg, req.headers()) {
+    let caller = match require_caller(&cfg, req.headers()).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -3839,7 +4748,7 @@ struct StreamState {
 }
 
 async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+    let Some(caller) = caller_identity(&cfg, req.headers()).await else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required",

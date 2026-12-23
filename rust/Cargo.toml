@@ -30,6 +30,7 @@ tokio-stream = { version = "0.1", features = ["full"] }
 futures = "0.3"
 base64 = "0.22"
 url = "2.5"
+jsonwebtoken = { version = "9.3", default-features = false }
 
 [profile.release]
 opt-level = 3

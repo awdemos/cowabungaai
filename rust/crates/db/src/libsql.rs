@@ -13,7 +13,8 @@ use crate::migrations::run_migrations;
 use crate::storage::{
     ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
     MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow,
-    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
+    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow, WebuiSessionRow,
+    clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
 };
 
 /// Busy timeout applied to every local libSQL connection so concurrent
@@ -97,6 +98,39 @@ impl LibsqlStorage {
             self.db.connect().map_err(StorageError::from)
         } else {
             connect_local(&self.db)
+        }
+    }
+
+    async fn ensure_user_tx(
+        &self,
+        user_id: &str,
+        email: &str,
+        is_admin: bool,
+    ) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<(), StorageError> = async {
+            tx.execute(
+                "INSERT INTO users (id, email, is_active, is_admin) VALUES (?1, ?2, TRUE, ?3) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 is_admin = MAX(users.is_admin, excluded.is_admin), is_active = TRUE",
+                libsql::params![user_id.to_string(), email.to_string(), is_admin as i64],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
         }
     }
 }
@@ -1009,6 +1043,198 @@ impl Storage for LibsqlStorage {
         }
         Ok(out)
     }
+
+    async fn put_webui_session(
+        &self,
+        row: WebuiSessionRow,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if !valid_webui_token_hash(&row.token_hash) {
+            return Err(StorageError::Conflict("invalid token_hash".to_string()));
+        }
+        if row.expires_at <= now_ms {
+            return Err(StorageError::Conflict(
+                "session already expired".to_string(),
+            ));
+        }
+
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<(), StorageError> = async {
+            tx.execute(
+                "DELETE FROM webui_sessions WHERE expires_at <= ?1",
+                libsql::params![now_ms],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO webui_sessions \
+                 (token_hash, user_id, api_key, api_key_id, revoke_on_logout, expires_at, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(token_hash) DO UPDATE SET \
+                 user_id = excluded.user_id, api_key = excluded.api_key, \
+                 api_key_id = excluded.api_key_id, revoke_on_logout = excluded.revoke_on_logout, \
+                 expires_at = excluded.expires_at, created_at = excluded.created_at",
+                libsql::params![
+                    row.token_hash.clone(),
+                    row.user_id.clone(),
+                    row.api_key.clone(),
+                    row.api_key_id.clone(),
+                    row.revoke_on_logout as i64,
+                    row.expires_at,
+                    row.created_at,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM webui_sessions WHERE user_id = ?1 AND token_hash NOT IN \
+                 (SELECT token_hash FROM webui_sessions WHERE user_id = ?1 \
+                  ORDER BY created_at DESC, token_hash DESC LIMIT 500)",
+                libsql::params![row.user_id],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_webui_session(
+        &self,
+        token_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<Option<WebuiSessionRow>, StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT token_hash, user_id, api_key, api_key_id, revoke_on_logout, expires_at, created_at \
+                     FROM webui_sessions WHERE token_hash = ?1 LIMIT 1",
+                    libsql::params![token_hash.to_string()],
+                )
+                .await?;
+            let found = match rows.next().await? {
+                Some(row) => Some(session_from_row(&row)?),
+                None => None,
+            };
+            drop(rows);
+            match found {
+                Some(found) if found.expires_at <= now_ms => {
+                    tx.execute(
+                        "DELETE FROM webui_sessions WHERE token_hash = ?1 AND expires_at <= ?2",
+                        libsql::params![token_hash.to_string(), now_ms],
+                    )
+                    .await?;
+                    Ok(None)
+                }
+                other => Ok(other),
+            }
+        }
+        .await;
+        match step {
+            Ok(found) => {
+                tx.commit().await?;
+                Ok(found)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn delete_webui_session(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<WebuiSessionRow>, StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let step: Result<Option<WebuiSessionRow>, StorageError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT token_hash, user_id, api_key, api_key_id, revoke_on_logout, expires_at, created_at \
+                     FROM webui_sessions WHERE token_hash = ?1 LIMIT 1",
+                    libsql::params![token_hash.to_string()],
+                )
+                .await?;
+            let found = match rows.next().await? {
+                Some(row) => Some(session_from_row(&row)?),
+                None => None,
+            };
+            drop(rows);
+            if found.is_some() {
+                tx.execute(
+                    "DELETE FROM webui_sessions WHERE token_hash = ?1",
+                    libsql::params![token_hash.to_string()],
+                )
+                .await?;
+            }
+            Ok(found)
+        }
+        .await;
+        match step {
+            Ok(found) => {
+                tx.commit().await?;
+                Ok(found)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn ensure_user(
+        &self,
+        user_id: &str,
+        email: Option<&str>,
+        is_admin: bool,
+    ) -> Result<(), StorageError> {
+        if !valid_webui_user_id(user_id) {
+            return Err(StorageError::Conflict("invalid user_id".to_string()));
+        }
+        let cleaned = clean_email_or_synthetic(user_id, email);
+        match self.ensure_user_tx(user_id, &cleaned, is_admin).await {
+            Ok(()) => Ok(()),
+            Err(StorageError::Conflict(ref msg))
+                if msg.contains("users.email")
+                    || (msg.contains("UNIQUE") && msg.contains("email")) =>
+            {
+                let synthetic = format!("{user_id}@users.cowabunga.local");
+                self.ensure_user_tx(user_id, &synthetic, is_admin).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn is_admin_user(&self, user_id: &str) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT is_admin FROM users WHERE id = ?1",
+                libsql::params![user_id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(row.get::<i64>(0)? != 0),
+            None => Ok(false),
+        }
+    }
 }
 
 async fn query_chat_rows(
@@ -1060,6 +1286,18 @@ fn doc_from_row(row: &libsql::Row) -> Result<WebuiDocRow, libsql::Error> {
         chunks_json: row.get(3)?,
         chunk_count: row.get(4)?,
         size_bytes: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn session_from_row(row: &libsql::Row) -> Result<WebuiSessionRow, libsql::Error> {
+    Ok(WebuiSessionRow {
+        token_hash: row.get(0)?,
+        user_id: row.get(1)?,
+        api_key: row.get(2)?,
+        api_key_id: row.get(3)?,
+        revoke_on_logout: row.get::<i64>(4)? != 0,
+        expires_at: row.get(5)?,
         created_at: row.get(6)?,
     })
 }
