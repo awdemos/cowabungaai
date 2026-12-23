@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -11,7 +12,7 @@ use axum::{
 };
 use cowabunga_db::StorageError;
 use cowabunga_db::storage::WebuiDocRow;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
@@ -111,16 +112,16 @@ fn is_stopword(token: &str) -> bool {
     )
 }
 
-struct ScoredChunk {
-    doc_id: String,
-    doc_name: String,
-    chunk_index: usize,
-    text: String,
-    score: f64,
+pub struct ScoredChunk {
+    pub doc_id: String,
+    pub doc_name: String,
+    pub chunk_index: usize,
+    pub text: String,
+    pub score: f64,
 }
 
 /// Pure-Rust BM25 (k1 = 1.5, b = 0.75) over owned candidate documents' chunks.
-fn bm25_rank(docs: &[WebuiDocRow], query: &str, top_k: usize) -> Vec<ScoredChunk> {
+pub fn bm25_rank(docs: &[WebuiDocRow], query: &str, top_k: usize) -> Vec<ScoredChunk> {
     let mut corpus: Vec<(String, String, usize, String, Vec<String>)> = Vec::new();
     for doc in docs {
         let Ok(chunks) = serde_json::from_str::<Vec<String>>(&doc.chunks_json) else {
@@ -205,6 +206,132 @@ fn doc_meta_json(row: &WebuiDocRow) -> Value {
     })
 }
 
+/// Compute embeddings for texts via an OpenAI-compatible embeddings endpoint.
+pub async fn embed_texts(
+    base_url: &str,
+    texts: &[String],
+    timeout_dur: Duration,
+) -> Option<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Some(Vec::new());
+    }
+    let url = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
+    reqwest::Url::parse(&url).ok()?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout_dur)
+        .connect_timeout(timeout_dur.min(Duration::from_secs(3)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+
+    let work = async move {
+        let resp = client
+            .post(&url)
+            .json(&json!({ "model": "bge-small-en-v1.5", "input": texts }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        let data = val.get("data")?.as_array()?;
+        if data.len() != texts.len() {
+            return None;
+        }
+        let all_have_index = data
+            .iter()
+            .all(|d| d.get("index").and_then(Value::as_u64).is_some());
+        let mut ordered: Vec<(usize, &Value)> = data.iter().enumerate().collect();
+        if all_have_index {
+            ordered
+                .sort_by_key(|(_, d)| d.get("index").and_then(Value::as_u64).unwrap_or(0) as usize);
+        }
+        let mut out = Vec::with_capacity(texts.len());
+        for (_, item) in ordered {
+            let arr = item.get("embedding")?.as_array()?;
+            if arr.is_empty() {
+                return None;
+            }
+            let mut vec = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x.as_f64()?;
+                if !f.is_finite() {
+                    return None;
+                }
+                vec.push(f as f32);
+            }
+            out.push(vec);
+        }
+        Some(out)
+    };
+
+    tokio::time::timeout(timeout_dur, work).await.ok().flatten()
+}
+
+async fn index_doc_embeddings(
+    state: &AppState,
+    user_id: &str,
+    doc_id: &str,
+    chunks: &[String],
+) -> bool {
+    let base = state.pack3.sidecars.embeddings_base.clone();
+    let limit = chunks.len().min(250);
+    let to_embed = chunks[..limit].to_vec();
+    let fut = async move {
+        let mut all: Vec<Vec<f32>> = Vec::new();
+        for batch in to_embed.chunks(64) {
+            let vecs = embed_texts(&base, batch, Duration::from_secs(10)).await?;
+            all.extend(vecs);
+        }
+        Some(all)
+    };
+    let vectors = match tokio::time::timeout(Duration::from_secs(25), fut).await {
+        Ok(Some(v)) if !v.is_empty() => v,
+        _ => return false,
+    };
+    let rounded: Vec<Vec<f64>> = vectors
+        .iter()
+        .map(|v| {
+            v.iter()
+                .map(|x| (((*x as f64) * 100_000.0).round() / 100_000.0))
+                .collect()
+        })
+        .collect();
+    let Ok(serialized) = serde_json::to_string(&rounded) else {
+        return false;
+    };
+    state
+        .storage
+        .save_doc_embeddings(user_id, doc_id, &serialized)
+        .await
+        .is_ok()
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let xf = *x as f64;
+        let yf = *y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na <= 0.0 || nb <= 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthUser>,
@@ -258,7 +385,12 @@ pub async fn upload_file(
     };
 
     match state.storage.insert_webui_document(row.clone()).await {
-        Ok(()) => (StatusCode::CREATED, Json(doc_meta_json(&row))).into_response(),
+        Ok(()) => {
+            let embeddings_stored = index_doc_embeddings(&state, &auth.user_id, &id, &chunks).await;
+            let mut meta = doc_meta_json(&row);
+            meta["embeddings"] = json!(embeddings_stored);
+            (StatusCode::CREATED, Json(meta)).into_response()
+        }
         Err(StorageError::Conflict(msg)) => {
             error_response(StatusCode::CONFLICT, "invalid_request_error", msg, None)
         }
@@ -366,12 +498,65 @@ pub async fn rag_query(
         _ => return invalid_request_error("Field 'doc_ids' must be an array of strings"),
     };
 
-    let docs_result = if doc_ids.is_empty() {
+    let collection_ids: Vec<String> = match body.get("collection_ids").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > 20 {
+                return invalid_request_error("Field 'collection_ids' may contain at most 20 ids");
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                match v.as_str() {
+                    Some(s) if valid_pack2_id(s) => out.push(s.to_string()),
+                    _ => return invalid_request_error("Each 'collection_ids' entry is invalid"),
+                }
+            }
+            out
+        }
+        _ => return invalid_request_error("Field 'collection_ids' must be an array of strings"),
+    };
+
+    let use_embeddings = match body.get("use_embeddings").filter(|v| !v.is_null()) {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return invalid_request_error("Field 'use_embeddings' must be a boolean"),
+    };
+
+    let mut merged_ids: Vec<String> = Vec::new();
+    for id in &doc_ids {
+        if !merged_ids.contains(id) {
+            merged_ids.push(id.clone());
+        }
+    }
+    for cid in &collection_ids {
+        if let Ok(Some(row)) = state
+            .storage
+            .get_webui_kv(&auth.user_id, "collection", cid)
+            .await
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&row.payload_json) {
+                if let Some(arr) = val.get("docIds").and_then(Value::as_array) {
+                    for item in arr {
+                        if merged_ids.len() >= 100 {
+                            break;
+                        }
+                        if let Some(s) = item.as_str() {
+                            if valid_pack2_id(s) && !merged_ids.iter().any(|x| x == s) {
+                                merged_ids.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let docs_result = if merged_ids.is_empty() {
         state.storage.list_webui_documents(&auth.user_id).await
     } else {
         state
             .storage
-            .get_webui_documents(&auth.user_id, &doc_ids)
+            .get_webui_documents(&auth.user_id, &merged_ids)
             .await
     };
     let docs = match docs_result {
@@ -387,6 +572,144 @@ pub async fn rag_query(
         }
     };
     let doc_count = docs.len();
+    let cand_limit = (top_k * 4).min(40);
+    let bm25_candidates = bm25_rank(&docs, query, cand_limit);
+
+    if use_embeddings && !docs.is_empty() {
+        let candidate_doc_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+        let stored = state
+            .storage
+            .get_doc_embeddings(&auth.user_id, &candidate_doc_ids)
+            .await
+            .unwrap_or_default();
+        let stored_count = stored.len();
+        if stored_count > 0 {
+            let base = &state.pack3.sidecars.embeddings_base;
+            let query_input = vec![query.to_string()];
+            let qvecs = embed_texts(base, &query_input, Duration::from_millis(2500)).await;
+            if let Some(qvecs) = qvecs {
+                if let Some(qvec) = qvecs.into_iter().next() {
+                    let mut doc_lookup: HashMap<&str, (&str, Vec<String>)> = HashMap::new();
+                    for doc in &docs {
+                        if let Ok(chunks) = serde_json::from_str::<Vec<String>>(&doc.chunks_json) {
+                            doc_lookup.insert(doc.id.as_str(), (doc.name.as_str(), chunks));
+                        }
+                    }
+
+                    let mut vec_cands: Vec<(String, usize, f64)> = Vec::new();
+                    for (doc_id, emb_json) in stored {
+                        let Some((_, chunks)) = doc_lookup.get(doc_id.as_str()) else {
+                            continue;
+                        };
+                        let Ok(embs) = serde_json::from_str::<Vec<Vec<f32>>>(&emb_json) else {
+                            continue;
+                        };
+                        for (idx, emb) in embs.iter().take(chunks.len()).take(250).enumerate() {
+                            if emb.len() != qvec.len() {
+                                continue;
+                            }
+                            let sim = cosine_similarity(qvec.as_slice(), emb);
+                            if sim.is_finite() {
+                                vec_cands.push((doc_id.clone(), idx, sim));
+                            }
+                        }
+                    }
+                    vec_cands.sort_by(|a, b| {
+                        b.2.partial_cmp(&a.2)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(a.1.cmp(&b.1))
+                            .then(a.0.cmp(&b.0))
+                    });
+                    vec_cands.truncate(cand_limit);
+
+                    struct HybridAcc {
+                        doc_id: String,
+                        doc_name: String,
+                        chunk_index: usize,
+                        text: String,
+                        score: f64,
+                        bm25_score: Option<f64>,
+                        vector_score: Option<f64>,
+                    }
+                    let mut map: HashMap<(String, usize), HybridAcc> = HashMap::new();
+                    for (idx, cand) in bm25_candidates.into_iter().enumerate() {
+                        let key = (cand.doc_id.clone(), cand.chunk_index);
+                        let entry = map.entry(key).or_insert(HybridAcc {
+                            doc_id: cand.doc_id.clone(),
+                            doc_name: cand.doc_name.clone(),
+                            chunk_index: cand.chunk_index,
+                            text: cand.text.clone(),
+                            score: 0.0,
+                            bm25_score: None,
+                            vector_score: None,
+                        });
+                        entry.score += 1.0 / (60.0 + (idx + 1) as f64);
+                        entry.bm25_score = Some(cand.score);
+                    }
+                    for (idx, (doc_id, chunk_idx, vscore)) in vec_cands.into_iter().enumerate() {
+                        let key = (doc_id.clone(), chunk_idx);
+                        let Some((doc_name, chunks)) = doc_lookup.get(doc_id.as_str()) else {
+                            continue;
+                        };
+                        let Some(text) = chunks.get(chunk_idx) else {
+                            continue;
+                        };
+                        let entry = map.entry(key).or_insert(HybridAcc {
+                            doc_id,
+                            doc_name: (*doc_name).to_string(),
+                            chunk_index: chunk_idx,
+                            text: text.clone(),
+                            score: 0.0,
+                            bm25_score: None,
+                            vector_score: None,
+                        });
+                        entry.score += 1.0 / (60.0 + (idx + 1) as f64);
+                        entry.vector_score = Some(vscore);
+                    }
+
+                    let mut combined: Vec<HybridAcc> = map.into_values().collect();
+                    combined.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(a.chunk_index.cmp(&b.chunk_index))
+                            .then(a.doc_id.cmp(&b.doc_id))
+                    });
+                    combined.truncate(top_k);
+
+                    let results: Vec<Value> = combined
+                        .into_iter()
+                        .map(|r| {
+                            let mut m = Map::new();
+                            m.insert("doc_id".to_string(), json!(r.doc_id));
+                            m.insert("doc_name".to_string(), json!(r.doc_name));
+                            m.insert("chunk_index".to_string(), json!(r.chunk_index));
+                            m.insert("text".to_string(), json!(r.text));
+                            m.insert("score".to_string(), json!(round6(r.score)));
+                            if let Some(b) = r.bm25_score {
+                                m.insert("bm25_score".to_string(), json!(round6(b)));
+                            }
+                            if let Some(v) = r.vector_score {
+                                m.insert("vector_score".to_string(), json!(round6(v)));
+                            }
+                            Value::Object(m)
+                        })
+                        .collect();
+
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "results": results,
+                            "method": "hybrid",
+                            "doc_count": doc_count,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
     let ranked = bm25_rank(&docs, query, top_k);
     let results: Vec<Value> = ranked
         .into_iter()

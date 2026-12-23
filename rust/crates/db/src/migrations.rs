@@ -31,6 +31,11 @@ pub fn migrations() -> Vec<Migration> {
             name: "webui_pack2".to_string(),
             sql: include_str!("../../../migrations/refinery/V3__webui_pack2.sql").to_string(),
         },
+        Migration {
+            version: "4".to_string(),
+            name: "webui_pack3".to_string(),
+            sql: include_str!("../../../migrations/refinery/V4__webui_pack3.sql").to_string(),
+        },
     ]
 }
 

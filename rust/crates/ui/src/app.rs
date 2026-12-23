@@ -42,6 +42,8 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                             <option value=model_option_val>{default_model}</option>
                         </select>
                         <button id="new-chat" type="button">"New chat"</button>
+                        <button id="incognito-toggle" type="button" class="secondary-btn" aria-pressed="false" title="Incognito chat: kept only in memory, never saved or synced">"Incognito"</button>
+                        <button id="command-palette-btn" type="button" class="secondary-btn" title="Command palette (Ctrl+K)">"Commands"</button>
                     </div>
                 </header>
                 <div id="model-status" class="model-status hidden" role="status"></div>
@@ -332,6 +334,9 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     </div>
                 </dialog>
                 <script src="/app.js" type="module"></script>
+                <script src="/pack3_logic.js" type="module"></script>
+                <script src="/pack3_chat.js" type="module"></script>
+                <script src="/pack3_admin.js" type="module"></script>
             </div>
         </div>
     }

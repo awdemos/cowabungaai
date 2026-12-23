@@ -25,6 +25,10 @@ pub struct Model {
     pub object: &'static str,
     pub created: i64,
     pub owned_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl Model {
@@ -34,6 +38,8 @@ impl Model {
             object: "model",
             created: 0,
             owned_by: "cowabungaai".to_string(),
+            context_window: None,
+            capabilities: Vec::new(),
         }
     }
 }

@@ -56,7 +56,7 @@ fn thread_to_value(rows: Vec<cowabunga_db::storage::WebuiChatRow>) -> Vec<Value>
     out
 }
 
-fn prepare_thread(value: &Value) -> Result<WebuiChatWrite, Response> {
+pub(crate) fn prepare_thread(value: &Value) -> Result<WebuiChatWrite, Response> {
     let Some(obj) = value.as_object() else {
         return Err(bad("Each thread in 'threads' must be an object"));
     };
@@ -184,11 +184,16 @@ pub async fn sync_chats(
         .sync_webui_chats(&auth.user_id, &deleted_ids, items)
         .await
     {
-        Ok(rows) => (
-            StatusCode::OK,
-            Json(json!({ "threads": thread_to_value(rows) })),
-        )
-            .into_response(),
+        Ok(rows) => {
+            state
+                .pack3
+                .emit(&auth.user_id, "chats_changed", json!({ "origin": "sync" }));
+            (
+                StatusCode::OK,
+                Json(json!({ "threads": thread_to_value(rows) })),
+            )
+                .into_response()
+        }
         Err(err) => storage_error_response(&err, "sync_chats"),
     }
 }
@@ -202,7 +207,14 @@ pub async fn delete_chat(
         return bad("Invalid chat id");
     }
     match state.storage.delete_webui_chat(&auth.user_id, &id).await {
-        Ok(true) => (StatusCode::OK, Json(json!({ "id": id, "deleted": true }))).into_response(),
+        Ok(true) => {
+            state.pack3.emit(
+                &auth.user_id,
+                "chats_changed",
+                json!({ "origin": "delete" }),
+            );
+            (StatusCode::OK, Json(json!({ "id": id, "deleted": true }))).into_response()
+        }
         Ok(false) => not_found_error("Chat was not found"),
         Err(err) => storage_error_response(&err, "delete_chat"),
     }
