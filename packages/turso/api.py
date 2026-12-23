@@ -1,39 +1,111 @@
-"""Simple HTTP API for Turso SQLite database."""
+"""Stdlib-only SQLite HTTP wrapper for the legacy standalone Turso container."""
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-import aiosqlite
+import glob
+import json
 import os
+import signal
+import sqlite3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-app = FastAPI(title="Turso SQLite API")
 DB_PATH = os.getenv("TURSO_DATABASE_PATH", "/data/cowabunga.db")
+LISTEN_ADDR = os.getenv("TURSO_LISTEN_ADDR", "0.0.0.0:8080")
+MAX_BODY_BYTES = 1024 * 1024
 
 
-class QueryRequest(BaseModel):
-    """Request model for SQL queries."""
-    query: str
-    params: list = []
+def init_db():
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        for path in sorted(glob.glob("/migrations/*.sql")):
+            with open(path, "r", encoding="utf-8") as f:
+                conn.executescript(f.read())
+        conn.commit()
+    finally:
+        conn.close()
 
 
-@app.get("/health")
-async def health():
-    """Health check endpoint."""
-    return {"status": "healthy", "database": "turso"}
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
 
+    def _json(self, status, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-@app.post("/query")
-async def execute_query(request: QueryRequest):
-    """Execute SQL query."""
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
+    def do_GET(self):
+        if self.path == "/health":
+            self._json(200, {"status": "healthy", "database": "turso"})
+        else:
+            self._json(404, {"detail": "Not found"})
+
+    def do_POST(self):
+        if self.path != "/query":
+            self._json(404, {"detail": "Not found"})
+            return
         try:
-            async with db.execute(request.query, request.params) as cursor:
-                rows = await cursor.fetchall()
-                return {"data": [dict(row) for row in rows]}
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._json(400, {"detail": "Invalid Content-Length"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            query = body.get("query") if isinstance(body, dict) else None
+            params = body.get("params", []) if isinstance(body, dict) else []
+            if (
+                not isinstance(query, str)
+                or not query.strip()
+                or not isinstance(params, list)
+            ):
+                self._json(
+                    400,
+                    {
+                        "detail": "Body requires non-empty string 'query' and optional list 'params'"
+                    },
+                )
+                return
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, {"detail": "Invalid JSON body"})
+            return
+
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        try:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute(query, params)
+            rows = cur.fetchall()
+            conn.commit()
+            self._json(200, {"data": [dict(r) for r in rows]})
+        except sqlite3.Error as exc:
+            self._json(400, {"detail": str(exc)})
+        finally:
+            conn.close()
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    signal.signal(signal.SIGINT, lambda *_: os._exit(0))
+    init_db()
+    host, _, port_s = LISTEN_ADDR.rpartition(":")
+    host = host or "0.0.0.0"
+    port = int(port_s or "8080")
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    print(f"Turso SQLite HTTP API listening on {host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+    main()

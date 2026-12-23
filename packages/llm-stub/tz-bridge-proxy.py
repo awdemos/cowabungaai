@@ -1,4 +1,7 @@
 """TCP proxy to the host TensorZero gateway (deployed separately here)."""
+
+import os
+import signal
 import socket
 import threading
 
@@ -32,6 +35,8 @@ def handle(conn):
     threading.Thread(target=pipe, args=(conn, up), daemon=True).start()
     threading.Thread(target=pipe, args=(up, conn), daemon=True).start()
 
+
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
