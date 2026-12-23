@@ -11,10 +11,13 @@ use sha2::Digest;
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::storage::{
-    ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
-    MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, ShareRow, Storage, WebuiChatRow,
-    WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow, WebuiSessionRow,
-    clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
+    ApiKeyRecord, ApiKeySummary, ApiRequestMetricRow, ApiRunRow, ApiUsageRow, KeyPolicy,
+    KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER, MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER,
+    ShareRow, Storage, WebauthnCredentialRow, WebuiChatRow, WebuiChatWrite, WebuiCommentRow,
+    WebuiDocRow, WebuiKvRow, WebuiSessionRow, WorkspaceMemberRow, WorkspaceRow,
+    clean_email_or_synthetic, decode_policy_list, encode_policy_list, normalize_api_metric_row,
+    valid_webui_token_hash, valid_webui_user_id, validate_api_run_row, validate_key_policy,
+    validate_webauthn_row, validate_workspace_member_args, validate_workspace_new,
 };
 
 /// Busy timeout applied to every local libSQL connection so concurrent
@@ -151,7 +154,8 @@ impl Storage for LibsqlStorage {
         let conn = self.connect()?;
         let mut rows = conn
             .query(
-                "SELECT id, user_id, name FROM api_keys WHERE key_hash = ? AND is_active = TRUE AND (expires_at IS NULL OR expires_at > datetime('now'))",
+                "SELECT id, user_id, name, scopes, allowed_models, allowed_cidrs, workspace_id \
+                 FROM api_keys WHERE key_hash = ? AND is_active = TRUE AND (expires_at IS NULL OR expires_at > datetime('now'))",
                 [hash],
             )
             .await?;
@@ -161,6 +165,10 @@ impl Storage for LibsqlStorage {
             id: row.get(0)?,
             user_id: row.get(1)?,
             name: row.get(2)?,
+            scopes: decode_policy_list(row.get(3)?),
+            allowed_models: decode_policy_list(row.get(4)?),
+            allowed_cidrs: decode_policy_list(row.get(5)?),
+            workspace_id: row.get(6)?,
         })
     }
 
@@ -178,7 +186,8 @@ impl Storage for LibsqlStorage {
         let conn = self.connect()?;
         let mut rows = conn
             .query(
-                "SELECT id, name, CAST(created_at AS TEXT), CAST(last_used_at AS TEXT), is_active \
+                "SELECT id, name, CAST(created_at AS TEXT), CAST(last_used_at AS TEXT), is_active, \
+                 scopes, allowed_models, allowed_cidrs, workspace_id \
                  FROM api_keys WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 200",
                 [user_id],
             )
@@ -192,6 +201,10 @@ impl Storage for LibsqlStorage {
                 created_at,
                 last_used_at: row.get(3)?,
                 is_active: row.get::<i64>(4)? != 0,
+                scopes: decode_policy_list(row.get(5)?),
+                allowed_models: decode_policy_list(row.get(6)?),
+                allowed_cidrs: decode_policy_list(row.get(7)?),
+                workspace_id: row.get(8)?,
             });
         }
         Ok(out)
@@ -204,45 +217,65 @@ impl Storage for LibsqlStorage {
         key_hash: &str,
         name: &str,
     ) -> Result<(), StorageError> {
+        self.insert_api_key_with_policy(user_id, key_id, key_hash, name, &KeyPolicy::default())
+            .await
+    }
+
+    async fn insert_api_key_with_policy(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        key_hash: &str,
+        name: &str,
+        policy: &KeyPolicy,
+    ) -> Result<(), StorageError> {
+        validate_key_policy(policy)?;
+        let scopes_json = encode_policy_list(&policy.scopes);
+        let models_json = encode_policy_list(&policy.allowed_models);
+        let cidrs_json = encode_policy_list(&policy.allowed_cidrs);
+
         let conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
 
-        let active_count: i64 = {
-            let mut count_rows = tx
-                .query(
-                    "SELECT COUNT(*) FROM api_keys WHERE user_id = ?1 AND is_active = TRUE",
-                    libsql::params![user_id.to_string()],
-                )
-                .await?;
-            match count_rows.next().await? {
-                Some(row) => row.get(0)?,
-                None => 0,
+        let step: Result<(), StorageError> = async {
+            let active_count: i64 = {
+                let mut count_rows = tx
+                    .query(
+                        "SELECT COUNT(*) FROM api_keys WHERE user_id = ?1 AND is_active = TRUE",
+                        libsql::params![user_id.to_string()],
+                    )
+                    .await?;
+                match count_rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                }
+            };
+            if active_count >= MAX_ACTIVE_KEYS_PER_USER as i64 {
+                return Err(StorageError::Conflict(
+                    "Active API key limit reached (50). Revoke unused keys first.".to_string(),
+                ));
             }
-        };
-        if active_count >= MAX_ACTIVE_KEYS_PER_USER as i64 {
-            tx.rollback().await?;
-            return Err(StorageError::Conflict(
-                "Active API key limit reached (50). Revoke unused keys first.".to_string(),
-            ));
-        }
 
-        let email = format!("{user_id}@api-keys.cowabungaai.local");
-        let step: Result<(), libsql::Error> = async {
+            let email = format!("{user_id}@api-keys.cowabungaai.local");
             tx.execute(
                 "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE) ON CONFLICT(id) DO NOTHING",
                 libsql::params![user_id.to_string(), email],
             )
             .await?;
             tx.execute(
-                "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) \
-                 VALUES (?1, ?2, ?3, ?4, TRUE)",
+                "INSERT INTO api_keys (id, user_id, key_hash, name, is_active, scopes, allowed_models, allowed_cidrs, workspace_id) \
+                 VALUES (?1, ?2, ?3, ?4, TRUE, ?5, ?6, ?7, ?8)",
                 libsql::params![
                     key_id.to_string(),
                     user_id.to_string(),
                     key_hash.to_string(),
-                    name.to_string()
+                    name.to_string(),
+                    scopes_json,
+                    models_json,
+                    cidrs_json,
+                    policy.workspace_id.clone(),
                 ],
             )
             .await?;
@@ -1235,6 +1268,620 @@ impl Storage for LibsqlStorage {
             None => Ok(false),
         }
     }
+
+    async fn update_api_key_policy(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        policy: &KeyPolicy,
+    ) -> Result<bool, StorageError> {
+        validate_key_policy(policy)?;
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "UPDATE api_keys SET scopes = ?1, allowed_models = ?2, allowed_cidrs = ?3, workspace_id = ?4 \
+                 WHERE id = ?5 AND user_id = ?6",
+                libsql::params![
+                    encode_policy_list(&policy.scopes),
+                    encode_policy_list(&policy.allowed_models),
+                    encode_policy_list(&policy.allowed_cidrs),
+                    policy.workspace_id.clone(),
+                    key_id.to_string(),
+                    user_id.to_string(),
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn create_workspace(
+        &self,
+        id: &str,
+        name: &str,
+        owner_user_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let clean_name = validate_workspace_new(id, name, owner_user_id)?;
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<(), StorageError> = async {
+            let exists = {
+                let mut rows = tx
+                    .query(
+                        "SELECT 1 FROM workspaces WHERE id = ?1",
+                        libsql::params![id.to_string()],
+                    )
+                    .await?;
+                rows.next().await?.is_some()
+            };
+            if exists {
+                return Err(StorageError::Conflict("workspace exists".to_string()));
+            }
+            tx.execute(
+                "INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                libsql::params![
+                    id.to_string(),
+                    clean_name,
+                    owner_user_id.to_string(),
+                    now_ms,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) \
+                 VALUES (?1, ?2, 'owner', ?3)",
+                libsql::params![id.to_string(), owner_user_id.to_string(), now_ms],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT id, name, owner_user_id, created_at FROM workspaces WHERE id = ?1",
+                libsql::params![id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(workspace_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_user_workspaces(&self, user_id: &str) -> Result<Vec<WorkspaceRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT w.id, w.name, w.owner_user_id, w.created_at \
+                 FROM workspaces w INNER JOIN workspace_members m ON w.id = m.workspace_id \
+                 WHERE m.user_id = ?1 ORDER BY w.name ASC, w.id ASC",
+                libsql::params![user_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(workspace_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn add_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        role: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        validate_workspace_member_args(role, user_id)?;
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<(), StorageError> = async {
+            let exists = {
+                let mut rows = tx
+                    .query(
+                        "SELECT 1 FROM workspaces WHERE id = ?1",
+                        libsql::params![workspace_id.to_string()],
+                    )
+                    .await?;
+                rows.next().await?.is_some()
+            };
+            if !exists {
+                return Err(StorageError::NotFound);
+            }
+            tx.execute(
+                "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(workspace_id, user_id) DO UPDATE SET \
+                 role = CASE WHEN workspace_members.role = 'owner' THEN 'owner' ELSE excluded.role END",
+                libsql::params![
+                    workspace_id.to_string(),
+                    user_id.to_string(),
+                    role.to_string(),
+                    now_ms,
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn remove_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2 AND role != 'owner'",
+                libsql::params![workspace_id.to_string(), user_id.to_string()],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn list_workspace_members(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkspaceMemberRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT user_id, role, created_at FROM workspace_members \
+                 WHERE workspace_id = ?1 \
+                 ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, user_id ASC",
+                libsql::params![workspace_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(workspace_member_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn is_workspace_member(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+                libsql::params![workspace_id.to_string(), user_id.to_string()],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    async fn delete_workspace(
+        &self,
+        workspace_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<bool, StorageError> = async {
+            let existing_owner: Option<String> = {
+                let mut rows = tx
+                    .query(
+                        "SELECT owner_user_id FROM workspaces WHERE id = ?1",
+                        libsql::params![workspace_id.to_string()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Some(row.get(0)?),
+                    None => None,
+                }
+            };
+            match existing_owner {
+                None => return Ok(false),
+                Some(owner) if owner != owner_user_id => return Ok(false),
+                Some(_) => {}
+            }
+            tx.execute(
+                "DELETE FROM workspace_members WHERE workspace_id = ?1",
+                libsql::params![workspace_id.to_string()],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM workspaces WHERE id = ?1",
+                libsql::params![workspace_id.to_string()],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE api_keys SET workspace_id = NULL WHERE workspace_id = ?1",
+                libsql::params![workspace_id.to_string()],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+
+        match step {
+            Ok(deleted) => {
+                tx.commit().await?;
+                Ok(deleted)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn upsert_webauthn_credential(
+        &self,
+        row: WebauthnCredentialRow,
+    ) -> Result<(), StorageError> {
+        validate_webauthn_row(&row)?;
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<(), StorageError> = async {
+            let existing_user: Option<String> = {
+                let mut rows = tx
+                    .query(
+                        "SELECT user_id FROM webauthn_credentials WHERE cred_id = ?1",
+                        libsql::params![row.cred_id.clone()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(r) => Some(r.get(0)?),
+                    None => None,
+                }
+            };
+            if let Some(owner) = existing_user {
+                if owner != row.user_id {
+                    return Err(StorageError::Conflict(
+                        "credential already registered".to_string(),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE webauthn_credentials SET label = ?2, passkey_json = ?3, \
+                     last_used_at = COALESCE(?4, last_used_at) WHERE cred_id = ?1",
+                    libsql::params![
+                        row.cred_id.clone(),
+                        row.label.clone(),
+                        row.passkey_json.clone(),
+                        row.last_used_at,
+                    ],
+                )
+                .await?;
+            } else {
+                let count: i64 = {
+                    let mut rows = tx
+                        .query(
+                            "SELECT COUNT(*) FROM webauthn_credentials WHERE user_id = ?1",
+                            libsql::params![row.user_id.clone()],
+                        )
+                        .await?;
+                    match rows.next().await? {
+                        Some(r) => r.get(0)?,
+                        None => 0,
+                    }
+                };
+                if count >= 20 {
+                    return Err(StorageError::Conflict(
+                        "Maximum 20 passkeys per user".to_string(),
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO webauthn_credentials (cred_id, user_id, label, passkey_json, created_at, last_used_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    libsql::params![
+                        row.cred_id.clone(),
+                        row.user_id.clone(),
+                        row.label.clone(),
+                        row.passkey_json.clone(),
+                        row.created_at,
+                        row.last_used_at,
+                    ],
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_webauthn_credential(
+        &self,
+        cred_id: &str,
+    ) -> Result<Option<WebauthnCredentialRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT cred_id, user_id, label, passkey_json, created_at, last_used_at \
+                 FROM webauthn_credentials WHERE cred_id = ?1",
+                libsql::params![cred_id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(webauthn_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_webauthn_credentials(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<WebauthnCredentialRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT cred_id, user_id, label, passkey_json, created_at, last_used_at \
+                 FROM webauthn_credentials WHERE user_id = ?1 \
+                 ORDER BY created_at DESC, cred_id ASC",
+                libsql::params![user_id.to_string()],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(webauthn_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn touch_webauthn_credential(
+        &self,
+        cred_id: &str,
+        passkey_json: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "UPDATE webauthn_credentials SET passkey_json = ?1, last_used_at = ?2 WHERE cred_id = ?3",
+                libsql::params![passkey_json.to_string(), now_ms, cred_id.to_string()],
+            )
+            .await?;
+        if changed == 0 {
+            return Err(StorageError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_webauthn_credential(
+        &self,
+        user_id: &str,
+        cred_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "DELETE FROM webauthn_credentials WHERE user_id = ?1 AND cred_id = ?2",
+                libsql::params![user_id.to_string(), cred_id.to_string()],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn upsert_api_run(&self, row: ApiRunRow) -> Result<(), StorageError> {
+        validate_api_run_row(&row)?;
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<(), StorageError> = async {
+            tx.execute(
+                "INSERT INTO api_runs (run_id, user_id, thread_id, model, status, response_json, error, last_seq, created_at, updated_at, completed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT(run_id) DO UPDATE SET \
+                 thread_id = excluded.thread_id, model = excluded.model, status = excluded.status, \
+                 response_json = excluded.response_json, error = excluded.error, last_seq = excluded.last_seq, \
+                 updated_at = excluded.updated_at, completed_at = excluded.completed_at",
+                libsql::params![
+                    row.run_id.clone(),
+                    row.user_id.clone(),
+                    row.thread_id.clone(),
+                    row.model.clone(),
+                    row.status.clone(),
+                    row.response_json.clone(),
+                    row.error.clone(),
+                    row.last_seq,
+                    row.created_at,
+                    row.updated_at,
+                    row.completed_at,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM api_runs WHERE user_id = ?1 AND status != 'running' AND run_id NOT IN (\
+                 SELECT run_id FROM api_runs WHERE user_id = ?1 AND status != 'running' \
+                 ORDER BY updated_at DESC, run_id DESC LIMIT 480)",
+                libsql::params![row.user_id.clone()],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_api_run(
+        &self,
+        run_id: &str,
+        user_id: &str,
+    ) -> Result<Option<ApiRunRow>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT run_id, user_id, thread_id, model, status, response_json, error, last_seq, created_at, updated_at, completed_at \
+                 FROM api_runs WHERE run_id = ?1 AND user_id = ?2",
+                libsql::params![run_id.to_string(), user_id.to_string()],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(api_run_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_api_runs(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ApiRunRow>, StorageError> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT run_id, user_id, thread_id, model, status, response_json, error, last_seq, created_at, updated_at, completed_at \
+                 FROM api_runs WHERE user_id = ?1 ORDER BY created_at DESC, run_id ASC LIMIT ?2",
+                libsql::params![user_id.to_string(), limit],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(api_run_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn insert_api_request_metric(
+        &self,
+        row: ApiRequestMetricRow,
+    ) -> Result<(), StorageError> {
+        let row = normalize_api_metric_row(row)?;
+        let cutoff = row.created_at.saturating_sub(30 * 86_400_000);
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<(), StorageError> = async {
+            tx.execute(
+                "INSERT INTO api_request_metrics (\
+                 trace_id, span_id, user_id, key_id, model, backend, stream, status_code, \
+                 ttft_ms, total_ms, prompt_tokens, completion_tokens, tokens_per_sec, cost_usd, \
+                 queue_ms, route_reason, created_at\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                libsql::params![
+                    row.trace_id.clone(),
+                    row.span_id.clone(),
+                    row.user_id.clone(),
+                    row.key_id.clone(),
+                    row.model.clone(),
+                    row.backend.clone(),
+                    row.stream as i64,
+                    row.status_code,
+                    row.ttft_ms,
+                    row.total_ms,
+                    row.prompt_tokens,
+                    row.completion_tokens,
+                    row.tokens_per_sec,
+                    row.cost_usd,
+                    row.queue_ms,
+                    row.route_reason.clone(),
+                    row.created_at,
+                ],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM api_request_metrics WHERE created_at < ?1",
+                libsql::params![cutoff],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn list_api_request_metrics(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ApiRequestMetricRow>, StorageError> {
+        let limit = limit.clamp(1, 20_000) as i64;
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT trace_id, span_id, user_id, key_id, model, backend, stream, status_code, \
+                 ttft_ms, total_ms, prompt_tokens, completion_tokens, tokens_per_sec, cost_usd, \
+                 queue_ms, route_reason, created_at \
+                 FROM api_request_metrics WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
+                libsql::params![since_ms, limit],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(api_metric_from_row(&row)?);
+        }
+        Ok(out)
+    }
 }
 
 async fn query_chat_rows(
@@ -1299,6 +1946,72 @@ fn session_from_row(row: &libsql::Row) -> Result<WebuiSessionRow, libsql::Error>
         revoke_on_logout: row.get::<i64>(4)? != 0,
         expires_at: row.get(5)?,
         created_at: row.get(6)?,
+    })
+}
+
+fn workspace_from_row(row: &libsql::Row) -> Result<WorkspaceRow, libsql::Error> {
+    Ok(WorkspaceRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        owner_user_id: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
+fn workspace_member_from_row(row: &libsql::Row) -> Result<WorkspaceMemberRow, libsql::Error> {
+    Ok(WorkspaceMemberRow {
+        user_id: row.get(0)?,
+        role: row.get(1)?,
+        created_at: row.get(2)?,
+    })
+}
+
+fn webauthn_from_row(row: &libsql::Row) -> Result<WebauthnCredentialRow, libsql::Error> {
+    Ok(WebauthnCredentialRow {
+        cred_id: row.get(0)?,
+        user_id: row.get(1)?,
+        label: row.get(2)?,
+        passkey_json: row.get(3)?,
+        created_at: row.get(4)?,
+        last_used_at: row.get(5)?,
+    })
+}
+
+fn api_run_from_row(row: &libsql::Row) -> Result<ApiRunRow, libsql::Error> {
+    Ok(ApiRunRow {
+        run_id: row.get(0)?,
+        user_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        model: row.get(3)?,
+        status: row.get(4)?,
+        response_json: row.get(5)?,
+        error: row.get(6)?,
+        last_seq: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        completed_at: row.get(10)?,
+    })
+}
+
+fn api_metric_from_row(row: &libsql::Row) -> Result<ApiRequestMetricRow, libsql::Error> {
+    Ok(ApiRequestMetricRow {
+        trace_id: row.get(0)?,
+        span_id: row.get(1)?,
+        user_id: row.get(2)?,
+        key_id: row.get(3)?,
+        model: row.get(4)?,
+        backend: row.get(5)?,
+        stream: row.get::<i64>(6)? != 0,
+        status_code: row.get(7)?,
+        ttft_ms: row.get(8)?,
+        total_ms: row.get(9)?,
+        prompt_tokens: row.get(10)?,
+        completion_tokens: row.get(11)?,
+        tokens_per_sec: row.get(12)?,
+        cost_usd: row.get(13)?,
+        queue_ms: row.get(14)?,
+        route_reason: row.get(15)?,
+        created_at: row.get(16)?,
     })
 }
 
