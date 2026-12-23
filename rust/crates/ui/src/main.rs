@@ -1,81 +1,163 @@
-//! CowabungaAI UI server entry point (Leptos SSR on Axum).
+//! CowabungaAI Rust WebUI server (Leptos SSR + same-origin API proxy).
+
+use std::env;
+use std::sync::Arc;
 
 use axum::{
     Router,
     body::Body,
-    extract::State,
-    http::{Request, StatusCode},
-    response::IntoResponse,
+    extract::{Json, State},
+    http::{StatusCode, header},
+    response::{Html, Response},
+    routing::{get, post},
 };
 use leptos::prelude::*;
-use leptos_axum::{LeptosRoutes, generate_route_list, render_app_to_stream};
-use tower::ServiceExt;
-use tower_http::services::ServeDir;
+use serde_json::{Value, json};
 
 use cowabunga_ui::App;
 
+struct AppCfg {
+    api_base: String,
+    api_key: String,
+    default_model: String,
+    client: reqwest::Client,
+}
+
 #[tokio::main]
 async fn main() {
-    let conf = get_configuration(None).unwrap();
-    let leptos_options = conf.leptos_options;
-    let addr = leptos_options.site_addr;
-    let routes = generate_route_list(App);
-
-    tracing::info!("CowabungaAI UI listening on {}", addr);
+    tracing_subscriber::fmt().with_env_filter("info,cowabunga_ui=debug").init();
+    let cfg = Arc::new(AppCfg {
+        api_base: env::var("COWABUNGA_API_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string())
+            .trim_end_matches('/')
+            .to_string(),
+        api_key: env::var("OPENAI_API_KEY").unwrap_or_else(|_| "test-key".to_string()),
+        default_model: env::var("DEFAULT_MODEL")
+            .unwrap_or_else(|_| "ThinkingCap-Qwen4-35B-A3B-Q4_K_M".to_string()),
+        client: reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("failed to build HTTP client"),
+    });
+    let bind_addr = env::var("COWABUNGA_UI_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
 
     let app = Router::new()
-        .leptos_routes(&leptos_options, routes, {
-            let leptos_options = leptos_options.clone();
-            move || shell(leptos_options.clone())
-        })
-        .fallback(file_and_error_handler)
-        .with_state(leptos_options);
+        .route("/", get(index_handler))
+        .route("/style.css", get(css_handler))
+        .route("/app.js", get(js_handler))
+        .route("/ui-api/models", get(models_proxy))
+        .route("/ui-api/chat", post(chat_proxy))
+        .with_state(cfg);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .expect("failed to bind UI listener");
+    tracing::info!("CowabungaAI Rust WebUI listening on {}", listener.local_addr().unwrap());
+    axum::serve(listener, app).await.expect("UI server error");
 }
 
-fn shell(options: LeptosOptions) -> impl IntoView {
-    use leptos_meta::*;
-    view! {
-        <!DOCTYPE html>
-        <html lang="en">
-            <head>
-                <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width, initial-scale=1"/>
-                <AutoReload options=options.clone()/>
-                <HydrationScripts options/>
-                <MetaTags/>
-            </head>
-            <body>
-                <App/>
-            </body>
-        </html>
-    }
-}
-
-async fn file_and_error_handler(
-    uri: axum::http::Uri,
-    State(options): State<LeptosOptions>,
-    req: Request<Body>,
-) -> impl IntoResponse {
-    let root = options.site_root.clone();
-    if let Ok(res) = get_static_file(uri.clone(), &root).await {
-        if res.status() == StatusCode::OK {
-            return res.into_response();
+async fn index_handler(State(cfg): State<Arc<AppCfg>>) -> Html<String> {
+    let default_model = cfg.default_model.clone();
+    let default_base_url = cfg.api_base.clone();
+    Html(
+        view! {
+            <!DOCTYPE html>
+            <html lang="en">
+                <head>
+                    <meta charset="utf-8"/>
+                    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                    <title>"CowabungaAI"</title>
+                    <link rel="stylesheet" href="/style.css"/>
+                </head>
+                <body>
+                    <App default_model=default_model default_base_url=default_base_url/>
+                </body>
+            </html>
         }
-    }
-    let handler = render_app_to_stream(move || shell(options.clone()));
-    handler(req).await.into_response()
+        .to_html(),
+    )
 }
 
-async fn get_static_file(
-    uri: axum::http::Uri,
-    root: &str,
-) -> Result<axum::response::Response, (StatusCode, String)> {
-    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
-    match ServeDir::new(root).oneshot(req).await {
-        Ok(res) => Ok(res.into_response()),
-        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{err}"))),
+async fn css_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/css; charset=utf-8")
+        .body(Body::from(CSS))
+        .unwrap()
+}
+
+async fn js_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
+        .body(Body::from(JS))
+        .unwrap()
+}
+
+async fn models_proxy(State(cfg): State<Arc<AppCfg>>) -> Response {
+    match cfg
+        .client
+        .get(format!("{}/openai/v1/models", cfg.api_base))
+        .bearer_auth(&cfg.api_key)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status.as_u16())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
+        Err(err) => Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "error": err.to_string() }).to_string()))
+            .unwrap(),
     }
 }
+
+async fn chat_proxy(State(cfg): State<Arc<AppCfg>>, Json(body): Json<Value>) -> Response {
+    let mut payload = body.as_object().cloned().unwrap_or_default();
+    payload.insert("stream".to_string(), Value::Bool(true));
+    if !payload.get("model").and_then(|m| m.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+        payload.insert("model".to_string(), Value::String(cfg.default_model.clone()));
+    }
+    match cfg
+        .client
+        .post(format!("{}/openai/v1/chat/completions", cfg.api_base))
+        .bearer_auth(&cfg.api_key)
+        .json(&Value::Object(payload))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from_stream(resp.bytes_stream()))
+                    .unwrap()
+            } else {
+                let text = resp.text().await.unwrap_or_default();
+                Response::builder()
+                    .status(status.as_u16())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(text))
+                    .unwrap()
+            }
+        }
+        Err(err) => Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "error": err.to_string() }).to_string()))
+            .unwrap(),
+    }
+}
+
+const CSS: &str = include_str!("style.css");
+const JS: &str = include_str!("app.js");

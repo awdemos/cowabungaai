@@ -14,6 +14,14 @@ check:
 build:
     cd rust && cargo build --workspace --release
 
+# Build the API with Forge (native Rust backend, no LLVM)
+forge-build:
+    cd rust && forge build --release -p cowabunga-api
+
+# Test the API with Forge
+forge-test:
+    cd rust && forge test --release -p cowabunga-api
+
 # Run all tests
 test:
     cd rust && cargo nextest run --workspace

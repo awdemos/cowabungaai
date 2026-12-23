@@ -22,6 +22,19 @@ $(if $(filter true,$(MODEL_DATA)),$(1),.build/$(notdir $(1)))
 endef
 ######################################################################################
 
+.PHONY: build-forge build-ui-forge test-forge run-forge
+build-forge: ## Build the Rust API natively with Forge (https://forge.prismsdk.dev)
+	cd rust && forge build --release -p cowabunga-api
+
+build-ui-forge: ## Build the Rust WebUI natively with Forge
+	cd rust && forge build --release -p cowabunga-ui
+
+test-forge: ## Run Rust API tests compiled with Forge
+	cd rust && forge test --release -p cowabunga-api
+
+run-forge: build-forge ## Build with Forge and run the API locally (defaults to local Qwen4 on :8330)
+	cd rust && COWABUNGA_MODEL_BASE_URL=$${COWABUNGA_MODEL_BASE_URL:-http://127.0.0.1:8330/v1} ./target/release/cowabunga-api
+
 .PHONY: help
 help: ## Display this help information
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
