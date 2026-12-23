@@ -1168,19 +1168,17 @@ mod tests {
             1,
             "prior bootstrap key revoked while current key stays active"
         );
-        assert_eq!(
-            bootstrap_rows.iter().filter(|(_, a)| *a == 1).count(),
-            1
-        );
+        assert_eq!(bootstrap_rows.iter().filter(|(_, a)| *a == 1).count(), 1);
 
         let mut urows = conn
-            .query(
-                "SELECT is_admin FROM users WHERE id = 'user-operator'",
-                (),
-            )
+            .query("SELECT is_admin FROM users WHERE id = 'user-operator'", ())
             .await
             .unwrap();
-        let urow = urows.next().await.unwrap().expect("operator user row exists");
+        let urow = urows
+            .next()
+            .await
+            .unwrap()
+            .expect("operator user row exists");
         assert_eq!(urow.get::<i64>(0).unwrap(), 1);
         drop(rows);
         drop(urows);

@@ -12,8 +12,8 @@ use axum::{
 };
 use base64::Engine as _;
 use cowabunga_ui::server::{
-    AppCfg, OidcConfig, SESSION_COOKIE, audience_contains, build_router, sha256_hex, s256_challenge,
-    valid_oidc_issuer,
+    AppCfg, OidcConfig, SESSION_COOKIE, audience_contains, build_router, s256_challenge,
+    sha256_hex, valid_oidc_issuer,
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
@@ -35,7 +35,9 @@ fn hex_bytes(h: &str) -> Vec<u8> {
             _ => 0,
         }
     };
-    (0..b.len() / 2).map(|i| (val(b[2 * i]) << 4) | val(b[2 * i + 1])).collect()
+    (0..b.len() / 2)
+        .map(|i| (val(b[2 * i]) << 4) | val(b[2 * i + 1]))
+        .collect()
 }
 
 fn now_unix_secs() -> i64 {
@@ -75,7 +77,11 @@ async fn mock_api_models(State(st): State<MockApiHandles>, headers: HeaderMap) -
         }))
         .into_response()
     } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid key"}))).into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid key"})),
+        )
+            .into_response()
     }
 }
 
@@ -263,9 +269,7 @@ async fn mock_jwks() -> Response {
 }
 
 async fn mock_token(State(st): State<MockIdpHandles>, body: axum::body::Bytes) -> Response {
-    let pairs: HashMap<String, String> = url::form_urlencoded::parse(&body)
-        .into_owned()
-        .collect();
+    let pairs: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
     let cfg = lock(&st.token_cfg).clone();
     let verifier = pairs.get("code_verifier").map(String::as_str).unwrap_or("");
     let computed_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -306,7 +310,12 @@ async fn mock_token(State(st): State<MockIdpHandles>, body: axum::body::Bytes) -
     header.alg = cfg.alg;
     header.kid = Some(cfg.kid.clone());
     let mut jwt = if cfg.alg == Algorithm::HS256 {
-        encode(&header, &claims, &EncodingKey::from_secret(b"hs-only-secret")).unwrap()
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_secret(b"hs-only-secret"),
+        )
+        .unwrap()
     } else {
         encode(
             &header,
@@ -398,7 +407,11 @@ fn cookie_header(token: &str) -> String {
     format!("{SESSION_COOKIE}={token}")
 }
 
-async fn start_flow(router: &Router, idp: &MockIdpHandles, extra_https: bool) -> (String, HashMap<String, String>) {
+async fn start_flow(
+    router: &Router,
+    idp: &MockIdpHandles,
+    extra_https: bool,
+) -> (String, HashMap<String, String>) {
     let mut b = req("GET", "/login/oidc/start");
     if extra_https {
         b = b.header("x-forwarded-proto", "HTTPS");
@@ -408,7 +421,11 @@ async fn start_flow(router: &Router, idp: &MockIdpHandles, extra_https: bool) ->
         .oneshot(b.body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert!(resp.status().is_redirection(), "start status {}", resp.status());
+    assert!(
+        resp.status().is_redirection(),
+        "start status {}",
+        resp.status()
+    );
     let loc = resp
         .headers()
         .get(header::LOCATION)
@@ -418,7 +435,10 @@ async fn start_flow(router: &Router, idp: &MockIdpHandles, extra_https: bool) ->
         .to_string();
     let url = url::Url::parse(&loc).unwrap();
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    assert_eq!(params.get("response_type").map(String::as_str), Some("code"));
+    assert_eq!(
+        params.get("response_type").map(String::as_str),
+        Some("code")
+    );
     assert_eq!(
         params.get("code_challenge_method").map(String::as_str),
         Some("S256")
@@ -550,7 +570,10 @@ async fn oidc_happy_flow_persists_across_fresh_router_and_logout_revokes_minted_
     let minted_key = {
         let keys = lock(&api.active_keys);
         assert_eq!(keys.len(), 2);
-        keys.iter().find(|k| k.starts_with("cb-test-oidc-minted-")).cloned().unwrap()
+        keys.iter()
+            .find(|k| k.starts_with("cb-test-oidc-minted-"))
+            .cloned()
+            .unwrap()
     };
 
     // Fresh AppCfg with empty local session map simulates UI restart.
@@ -578,7 +601,11 @@ async fn oidc_happy_flow_persists_across_fresh_router_and_logout_revokes_minted_
         )
         .await
         .unwrap();
-    assert_eq!(models2.status(), StatusCode::OK, "restored api key calls models");
+    assert_eq!(
+        models2.status(),
+        StatusCode::OK,
+        "restored api key calls models"
+    );
 
     let logout = router2
         .clone()
@@ -638,7 +665,11 @@ async fn api_key_login_persists_and_logout_does_not_revoke_user_key() {
         .unwrap();
     assert_eq!(login.status(), StatusCode::OK);
     let token = extract_session_cookie(&login).unwrap();
-    assert!(lock(&api.sessions).values().any(|r| r["revokeOnLogout"] == json!(false)));
+    assert!(
+        lock(&api.sessions)
+            .values()
+            .any(|r| r["revokeOnLogout"] == json!(false))
+    );
 
     let cfg2 = make_ui_cfg(&api.base, None);
     let router2 = build_router(Arc::new(cfg2));
@@ -718,7 +749,12 @@ async fn secure_cookie_suffix_added_only_for_forwarded_https() {
         )
         .await
         .unwrap();
-    let sc = cb.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    let sc = cb
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(sc.ends_with("; Secure"), "https cookie has Secure: {sc}");
 
     let login_https = router_https
@@ -739,7 +775,10 @@ async fn secure_cookie_suffix_added_only_for_forwarded_https() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(sc2.ends_with("; Secure"), "https login cookie Secure: {sc2}");
+    assert!(
+        sc2.ends_with("; Secure"),
+        "https login cookie Secure: {sc2}"
+    );
 
     let login_plain = router_http
         .clone()
@@ -757,7 +796,10 @@ async fn secure_cookie_suffix_added_only_for_forwarded_https() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(!sc3.contains("Secure"), "plain http cookie no Secure: {sc3}");
+    assert!(
+        !sc3.contains("Secure"),
+        "plain http cookie no Secure: {sc3}"
+    );
 }
 
 #[tokio::test]
@@ -786,7 +828,10 @@ async fn assert_callback_rejected(router: &Router, idp: &MockIdpHandles, expecte
         loc.contains(&format!("oidc_error={expected_err}")),
         "expected oidc_error={expected_err}, got {loc}"
     );
-    assert!(resp.headers().get(header::SET_COOKIE).is_none(), "no session cookie");
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "no session cookie"
+    );
 }
 
 #[tokio::test]
@@ -961,12 +1006,9 @@ async fn login_page_oidc_error_messages_fixed_and_xss_safe() {
     let xss = router
         .clone()
         .oneshot(
-            req(
-                "GET",
-                "/login?oidc_error=%3Cscript%3Ealert(1)%3C/script%3E",
-            )
-            .body(Body::empty())
-            .unwrap(),
+            req("GET", "/login?oidc_error=%3Cscript%3Ealert(1)%3C/script%3E")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -1002,7 +1044,10 @@ fn audience_contains_string_array_and_negative() {
         &json!(["other", "test-client"]),
         "test-client"
     ));
-    assert!(!audience_contains(&json!(["other", "third"]), "test-client"));
+    assert!(!audience_contains(
+        &json!(["other", "third"]),
+        "test-client"
+    ));
     assert!(!audience_contains(&json!(123), "test-client"));
     assert!(!audience_contains(&Value::Null, "test-client"));
 }
@@ -1018,10 +1063,16 @@ fn pkce_s256_rfc7636_appendix_b_vector() {
 #[test]
 fn oidc_config_from_lookup_pure_parsing() {
     let mut vars = HashMap::new();
-    vars.insert("OIDC_ISSUER_URL".to_string(), "https://idp.example.com/".to_string());
+    vars.insert(
+        "OIDC_ISSUER_URL".to_string(),
+        "https://idp.example.com/".to_string(),
+    );
     vars.insert("OIDC_CLIENT_ID".to_string(), "my-client".to_string());
     vars.insert("OIDC_PROVIDER_NAME".to_string(), "  My IdP  ".to_string());
-    vars.insert("OIDC_ADMIN_EMAILS".to_string(), " A@Example.com, b@EXAMPLE.COM ".to_string());
+    vars.insert(
+        "OIDC_ADMIN_EMAILS".to_string(),
+        " A@Example.com, b@EXAMPLE.COM ".to_string(),
+    );
     vars.insert("OIDC_TOKEN_AUTH_METHOD".to_string(), "POST".to_string());
 
     assert!(OidcConfig::from_lookup(false, |k| vars.get(k).cloned()).is_none());
@@ -1042,10 +1093,12 @@ fn oidc_config_from_lookup_pure_parsing() {
     assert_eq!(defaults.token_auth_method, "basic");
     assert!(defaults.admin_emails.is_empty());
 
-    assert!(OidcConfig::from_lookup(true, |k| match k {
-        "OIDC_ISSUER_URL" => Some("http://evil.com".to_string()),
-        "OIDC_CLIENT_ID" => Some("c".to_string()),
-        _ => None,
-    })
-    .is_none());
+    assert!(
+        OidcConfig::from_lookup(true, |k| match k {
+            "OIDC_ISSUER_URL" => Some("http://evil.com".to_string()),
+            "OIDC_CLIENT_ID" => Some("c".to_string()),
+            _ => None,
+        })
+        .is_none()
+    );
 }

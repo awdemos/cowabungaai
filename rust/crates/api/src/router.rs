@@ -575,7 +575,10 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
         );
 
     let internal = Router::new()
-        .route("/internal/sessions/put", post(routes::internal_sessions::put_session))
+        .route(
+            "/internal/sessions/put",
+            post(routes::internal_sessions::put_session),
+        )
         .route(
             "/internal/sessions/lookup",
             post(routes::internal_sessions::lookup_session),
