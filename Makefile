@@ -216,9 +216,9 @@ build-repeater: local-registry docker-repeater ## Build the repeater container a
 	@echo "MODEL_DATA=false: preparing stripped package $(notdir $@)"
 	@rm -rf $@ && python3 scripts/strip_data_injections.py packages/$(notdir $@) $@
 
-docker-llm-stub: sdk-wheel-registry
+docker-llm-stub:
 	## Build the TensorZero-backed LLM stub and the tz-bridge proxy images
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile packages/llm-stub
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile .
 	docker tag ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION}
 	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile.tz-bridge packages/llm-stub
 	docker tag ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
