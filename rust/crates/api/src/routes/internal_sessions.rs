@@ -105,9 +105,7 @@ pub async fn put_session(
     let Some(api_key) = body.get("apiKey").and_then(Value::as_str) else {
         return invalid_request_error("apiKey must be a string of 1..512 characters");
     };
-    if api_key.is_empty()
-        || api_key.chars().count() > 512
-        || api_key.chars().any(char::is_control)
+    if api_key.is_empty() || api_key.chars().count() > 512 || api_key.chars().any(char::is_control)
     {
         return invalid_request_error("apiKey must be a string of 1..512 characters");
     }
@@ -294,11 +292,7 @@ pub async fn oidc_session(
         }
     }
 
-    let raw_key = format!(
-        "cb-{}{}",
-        Uuid::new_v4().simple(),
-        Uuid::new_v4().simple()
-    );
+    let raw_key = format!("cb-{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let key_id = format!("key-{}", &Uuid::new_v4().simple().to_string()[..24]);
     let key_hash = hex::encode(Sha256::digest(raw_key.as_bytes()));
 
@@ -308,11 +302,7 @@ pub async fn oidc_session(
         .await
     {
         Ok(()) => {
-            let is_admin = state
-                .storage
-                .is_admin_user(user_id)
-                .await
-                .unwrap_or(false);
+            let is_admin = state.storage.is_admin_user(user_id).await.unwrap_or(false);
             (
                 StatusCode::OK,
                 Json(json!({

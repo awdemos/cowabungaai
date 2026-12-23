@@ -1592,9 +1592,15 @@ async fn prewired_router_mounts_all_platform_routes() {
     let env = make_env(make_pack3("http://127.0.0.1:59995"), None).await;
     let real_app = cowabunga_api::router::router(env.state.clone());
     assert_eq!(
-        call_json(&real_app, Some("key-a"), "GET", "/api/v1/admin/overview", None)
-            .await
-            .0,
+        call_json(
+            &real_app,
+            Some("key-a"),
+            "GET",
+            "/api/v1/admin/overview",
+            None
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(

@@ -11,8 +11,8 @@ use crate::error::StorageError;
 use crate::storage::{
     ApiKeyRecord, ApiKeySummary, ApiUsageRow, KeyQuotaRow, MAX_ACTIVE_KEYS_PER_USER,
     MAX_WEBUI_CHATS_RETURNED, MAX_WEBUI_DOCUMENTS_PER_USER, MAX_WEBUI_SESSIONS_PER_USER, ShareRow,
-    Storage, WebuiChatRow, WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow, WebuiSessionRow,
-    clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
+    Storage, WebuiChatRow, WebuiChatWrite, WebuiCommentRow, WebuiDocRow, WebuiKvRow,
+    WebuiSessionRow, clean_email_or_synthetic, valid_webui_token_hash, valid_webui_user_id,
 };
 
 const MAX_KV_PAYLOAD_BYTES: usize = 4_000_000;
@@ -757,12 +757,15 @@ impl Storage for MemoryStorage {
             return Err(StorageError::Conflict("invalid token_hash".to_string()));
         }
         if row.expires_at <= now_ms {
-            return Err(StorageError::Conflict("session already expired".to_string()));
+            return Err(StorageError::Conflict(
+                "session already expired".to_string(),
+            ));
         }
 
         let mut data = self.webui.write().await;
         data.webui_sessions.retain(|_, r| r.expires_at > now_ms);
-        data.webui_sessions.insert(row.token_hash.clone(), row.clone());
+        data.webui_sessions
+            .insert(row.token_hash.clone(), row.clone());
 
         let mut user_sessions: Vec<(String, i64)> = data
             .webui_sessions

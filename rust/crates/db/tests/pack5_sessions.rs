@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cowabunga_db::migrations::{migrations, run_migrations};
-use cowabunga_db::storage::{
-    ApiKeyRecord, Storage, WebuiDocRow, WebuiSessionRow,
-};
+use cowabunga_db::storage::{ApiKeyRecord, Storage, WebuiDocRow, WebuiSessionRow};
 use cowabunga_db::{LibsqlConfig, LibsqlStorage, MemoryStorage, StorageError};
 use libsql::TransactionBehavior;
 
@@ -113,7 +111,11 @@ async fn v5_applies_on_fresh_db_and_creates_indexes() {
                 .get::<String>(0)
                 .unwrap();
             drop(r);
-            let expected_type = if name.starts_with("idx_") { "index" } else { "table" };
+            let expected_type = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "table"
+            };
             assert_eq!(obj_type, expected_type);
         }
 
@@ -240,7 +242,14 @@ async fn v5_applies_over_populated_v1_to_v4_data_and_preserves_it() {
             1
         );
         assert_eq!(store.list_shares("legacy-admin").await.unwrap().len(), 1);
-        assert_eq!(store.list_webui_documents("legacy-admin").await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_webui_documents("legacy-admin")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             store
                 .list_webui_kv("legacy-admin", "persona")
@@ -249,14 +258,7 @@ async fn v5_applies_over_populated_v1_to_v4_data_and_preserves_it() {
                 .len(),
             1
         );
-        assert_eq!(
-            store
-                .list_webui_comments("s1")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(store.list_webui_comments("s1").await.unwrap().len(), 1);
         assert_eq!(
             store
                 .get_api_key_quota("key-legacy")
@@ -334,7 +336,13 @@ async fn run_session_basic_contract(store: &dyn Storage) {
         .put_webui_session(session(&upper, "user-a", NOW, NOW + 50_000), NOW)
         .await
         .unwrap();
-    assert!(store.get_webui_session(&upper, NOW).await.unwrap().is_some());
+    assert!(
+        store
+            .get_webui_session(&upper, NOW)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // Expired-at-put sessions rejected.
     for exp in [NOW, NOW - 1] {
@@ -352,10 +360,28 @@ async fn run_session_basic_contract(store: &dyn Storage) {
         .put_webui_session(session(&exp_hash, "user-a", NOW, NOW + 500), NOW)
         .await
         .unwrap();
-    assert!(store.get_webui_session(&exp_hash, NOW + 499).await.unwrap().is_some());
-    assert!(store.get_webui_session(&exp_hash, NOW + 500).await.unwrap().is_none());
+    assert!(
+        store
+            .get_webui_session(&exp_hash, NOW + 499)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_webui_session(&exp_hash, NOW + 500)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Row was deleted, so querying at an earlier timestamp no longer finds it.
-    assert!(store.get_webui_session(&exp_hash, NOW).await.unwrap().is_none());
+    assert!(
+        store
+            .get_webui_session(&exp_hash, NOW)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // put_webui_session deletes other expired rows for all users in same transaction.
     let dead_a = hash_hex(201);
@@ -375,32 +401,53 @@ async fn run_session_basic_contract(store: &dyn Storage) {
         .await
         .unwrap();
     store
-        .put_webui_session(session(&fresh_d, "user-c", NOW + 300, NOW + 9000), NOW + 300)
+        .put_webui_session(
+            session(&fresh_d, "user-c", NOW + 300, NOW + 9000),
+            NOW + 300,
+        )
         .await
         .unwrap();
     assert!(store.get_webui_session(&dead_a, 1).await.unwrap().is_none());
     assert!(store.get_webui_session(&dead_b, 1).await.unwrap().is_none());
-    assert!(store.get_webui_session(&keep_c, NOW + 300).await.unwrap().is_some());
-    assert!(store.get_webui_session(&fresh_d, NOW + 300).await.unwrap().is_some());
+    assert!(
+        store
+            .get_webui_session(&keep_c, NOW + 300)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_webui_session(&fresh_d, NOW + 300)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // Cross-user isolation: lookup/delete only ever match the exact token_hash.
     let other = session(&hash_hex(301), "user-other", NOW, NOW + 9000);
     store.put_webui_session(other.clone(), NOW).await.unwrap();
     assert_eq!(
-        store
-            .get_webui_session(&hash_hex(302), NOW)
-            .await
-            .unwrap(),
+        store.get_webui_session(&hash_hex(302), NOW).await.unwrap(),
         None
     );
     assert_eq!(
         store.delete_webui_session(&hash_hex(302)).await.unwrap(),
         None
     );
-    assert_eq!(store.get_webui_session(&other.token_hash, NOW).await.unwrap(), Some(other));
+    assert_eq!(
+        store
+            .get_webui_session(&other.token_hash, NOW)
+            .await
+            .unwrap(),
+        Some(other)
+    );
 
     // Delete returns removed row once then None.
-    assert_eq!(store.delete_webui_session(&t1).await.unwrap(), Some(updated));
+    assert_eq!(
+        store.delete_webui_session(&t1).await.unwrap(),
+        Some(updated)
+    );
     assert_eq!(store.delete_webui_session(&t1).await.unwrap(), None);
     assert_eq!(store.get_webui_session(&t1, NOW).await.unwrap(), None);
 }
@@ -411,7 +458,12 @@ async fn run_cap_contract(store: &dyn Storage) {
     for i in 0..505u64 {
         store
             .put_webui_session(
-                session(&hash_hex(10_000 + i), cap_user, 1_000 + i as i64, NOW + 50_000),
+                session(
+                    &hash_hex(10_000 + i),
+                    cap_user,
+                    1_000 + i as i64,
+                    NOW + 50_000,
+                ),
                 NOW,
             )
             .await
@@ -420,7 +472,12 @@ async fn run_cap_contract(store: &dyn Storage) {
     for i in 0..505u64 {
         store
             .put_webui_session(
-                session(&hash_hex(50_000 + i), other_user, 2_000 + i as i64, NOW + 50_000),
+                session(
+                    &hash_hex(50_000 + i),
+                    other_user,
+                    2_000 + i as i64,
+                    NOW + 50_000,
+                ),
                 NOW,
             )
             .await
@@ -476,10 +533,34 @@ async fn run_cap_contract(store: &dyn Storage) {
         .put_webui_session(session(&hash_hex(999), tie_user, 9_000, NOW + 50_000), NOW)
         .await
         .unwrap();
-    assert!(store.get_webui_session(&hash_hex(1), NOW).await.unwrap().is_none());
-    assert!(store.get_webui_session(&hash_hex(2), NOW).await.unwrap().is_some());
-    assert!(store.get_webui_session(&hash_hex(999), NOW).await.unwrap().is_some());
-    assert!(store.get_webui_session(&hash_hex(500), NOW).await.unwrap().is_some());
+    assert!(
+        store
+            .get_webui_session(&hash_hex(1), NOW)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_webui_session(&hash_hex(2), NOW)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_webui_session(&hash_hex(999), NOW)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_webui_session(&hash_hex(500), NOW)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 async fn run_concurrent_atomic_delete_contract(store: Arc<dyn Storage>) {
@@ -491,7 +572,9 @@ async fn run_concurrent_atomic_delete_contract(store: Arc<dyn Storage>) {
     for _ in 0..8 {
         let st = store.clone();
         let tok = target.clone();
-        handles.push(tokio::spawn(async move { st.delete_webui_session(&tok).await }));
+        handles.push(tokio::spawn(
+            async move { st.delete_webui_session(&tok).await },
+        ));
     }
     let mut wins = Vec::new();
     for h in handles {
@@ -502,7 +585,13 @@ async fn run_concurrent_atomic_delete_contract(store: Arc<dyn Storage>) {
         }
     }
     assert_eq!(wins, vec![row], "exactly one concurrent delete must win");
-    assert!(store.get_webui_session(&target, NOW).await.unwrap().is_none());
+    assert!(
+        store
+            .get_webui_session(&target, NOW)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn run_user_admin_contract(store: &dyn Storage) {
@@ -574,7 +663,9 @@ async fn run_user_admin_contract(store: &dyn Storage) {
         "\u{fc}ser".to_string(),
     ] {
         assert!(matches!(
-            store.ensure_user(&bad_id, Some("ok@example.com"), true).await,
+            store
+                .ensure_user(&bad_id, Some("ok@example.com"), true)
+                .await,
             Err(StorageError::Conflict(_))
         ));
         assert!(!store.is_admin_user(&bad_id).await.unwrap());
@@ -628,7 +719,12 @@ async fn memory_session_and_user_contracts() {
         created_at: 1,
     };
     store.insert_webui_document(doc).await.unwrap();
-    assert!(store.delete_webui_document("user.one_2-x", "doc-unaffected").await.unwrap());
+    assert!(
+        store
+            .delete_webui_document("user.one_2-x", "doc-unaffected")
+            .await
+            .unwrap()
+    );
     assert!(store.is_admin_user("user.one_2-x").await.unwrap());
 }
 
@@ -674,7 +770,10 @@ async fn libsql_session_and_user_contracts_and_reopen_persistence() {
     );
     for bad_email in ["no-at-sign", "", "   ", "a\nb@example.com"] {
         let uid = format!("bademail-{}", bad_email.len());
-        store.ensure_user(&uid, Some(bad_email), false).await.unwrap();
+        store
+            .ensure_user(&uid, Some(bad_email), false)
+            .await
+            .unwrap();
         assert_eq!(
             libsql_user_email(&path, &uid).await.0,
             format!("{uid}@users.cowabunga.local")
@@ -693,10 +792,7 @@ async fn libsql_session_and_user_contracts_and_reopen_persistence() {
         drop(conn);
         drop(db);
     }
-    store
-        .ensure_user("email-clean", None, false)
-        .await
-        .unwrap();
+    store.ensure_user("email-clean", None, false).await.unwrap();
     assert_eq!(libsql_user_email(&path, "email-clean").await.1, 1);
     assert_eq!(libsql_user_email(&path, "email-clean").await.2, 1);
 
@@ -727,7 +823,10 @@ async fn libsql_session_and_user_contracts_and_reopen_persistence() {
         .await
         .unwrap();
         assert_eq!(
-            reopened.get_webui_session(&persist_row.token_hash, NOW).await.unwrap(),
+            reopened
+                .get_webui_session(&persist_row.token_hash, NOW)
+                .await
+                .unwrap(),
             Some(persist_row.clone())
         );
         assert!(reopened.is_admin_user("user.one_2-x").await.unwrap());
@@ -735,8 +834,20 @@ async fn libsql_session_and_user_contracts_and_reopen_persistence() {
         assert!(reopened.is_admin_user("collision-b").await.unwrap());
 
         // Expired persisted row is lazily deleted and stays gone after reopen.
-        assert!(reopened.get_webui_session(&persist_row.token_hash, persist_row.expires_at).await.unwrap().is_none());
-        assert!(reopened.get_webui_session(&persist_row.token_hash, NOW).await.unwrap().is_none());
+        assert!(
+            reopened
+                .get_webui_session(&persist_row.token_hash, persist_row.expires_at)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_webui_session(&persist_row.token_hash, NOW)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         drop(reopened);
     }
@@ -780,7 +891,10 @@ async fn default_trait_bodies_fail_closed_for_custom_storage_impls() {
         .put_webui_session(session(&hash_hex(5), "u", NOW, NOW + 1000), NOW)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("put_webui_session not supported by storage backend"));
+    assert!(
+        err.to_string()
+            .contains("put_webui_session not supported by storage backend")
+    );
 
     assert!(matches!(
         store.get_webui_session(&hash_hex(5), NOW).await,

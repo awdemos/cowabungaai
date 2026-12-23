@@ -992,10 +992,7 @@ fn find_valid_session(cfg: &AppCfg, headers: &HeaderMap) -> Option<(String, Sess
     Some((token, sess))
 }
 
-async fn find_valid_session_async(
-    cfg: &AppCfg,
-    headers: &HeaderMap,
-) -> Option<(String, Session)> {
+async fn find_valid_session_async(cfg: &AppCfg, headers: &HeaderMap) -> Option<(String, Session)> {
     if let Some(hit) = find_valid_session(cfg, headers) {
         return Some(hit);
     }
@@ -1030,8 +1027,7 @@ async fn find_valid_session_async(
                     let ttl_ms = (expires_at_ms - now_ms) as u64;
                     let session = Session {
                         api_key: api_key.to_string(),
-                        expires_at: tokio::time::Instant::now()
-                            + Duration::from_millis(ttl_ms),
+                        expires_at: tokio::time::Instant::now() + Duration::from_millis(ttl_ms),
                     };
                     {
                         let mut map = lock_map(&cfg.sessions);
@@ -1572,39 +1568,35 @@ async fn oidc_discovery(cfg: &AppCfg) -> Option<Value> {
         "{}/.well-known/openid-configuration",
         oc.issuer.trim_end_matches('/')
     );
-    let resp = match tokio::time::timeout(Duration::from_secs(5), cfg.oidc_client.get(url).send()).await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "OIDC discovery transport error");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("OIDC discovery timed out");
-            return None;
-        }
-    };
+    let resp =
+        match tokio::time::timeout(Duration::from_secs(5), cfg.oidc_client.get(url).send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "OIDC discovery transport error");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("OIDC discovery timed out");
+                return None;
+            }
+        };
     if !resp.status().is_success() {
         tracing::warn!(status = %resp.status(), "OIDC discovery non-success status");
         return None;
     }
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(5),
-        read_body_bounded(resp, 256 * 1024),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        _ => return None,
-    };
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(5), read_body_bounded(resp, 256 * 1024))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            _ => return None,
+        };
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     if !doc.is_object() {
         return None;
     }
     let disc_iss = doc.get("issuer").and_then(Value::as_str).unwrap_or("");
-    if disc_iss.is_empty()
-        || disc_iss.trim_end_matches('/') != oc.issuer.trim_end_matches('/')
-    {
+    if disc_iss.is_empty() || disc_iss.trim_end_matches('/') != oc.issuer.trim_end_matches('/') {
         tracing::warn!("OIDC discovery issuer does not match configured issuer");
         return None;
     }
@@ -1662,35 +1654,31 @@ async fn oidc_jwks(cfg: &AppCfg, jwks_uri: &str, force_refresh: bool) -> Option<
             }
         }
     }
-    let resp = match tokio::time::timeout(
-        Duration::from_secs(5),
-        cfg.oidc_client.get(jwks_uri).send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "OIDC JWKS fetch transport error");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("OIDC JWKS fetch timed out");
-            return None;
-        }
-    };
+    let resp =
+        match tokio::time::timeout(Duration::from_secs(5), cfg.oidc_client.get(jwks_uri).send())
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "OIDC JWKS fetch transport error");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("OIDC JWKS fetch timed out");
+                return None;
+            }
+        };
     if !resp.status().is_success() {
         tracing::warn!(status = %resp.status(), "OIDC JWKS fetch non-success status");
         return None;
     }
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(5),
-        read_body_bounded(resp, 256 * 1024),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        _ => return None,
-    };
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(5), read_body_bounded(resp, 256 * 1024))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            _ => return None,
+        };
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     if val.get("keys").and_then(Value::as_array).is_none() {
         return None;
@@ -2542,10 +2530,7 @@ async fn read_json_object_body(
     Ok((bytes.to_vec(), obj))
 }
 
-async fn require_caller(
-    cfg: &AppCfg,
-    headers: &HeaderMap,
-) -> Result<CallerIdentity, Response> {
+async fn require_caller(cfg: &AppCfg, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
     caller_identity(cfg, headers).await.ok_or_else(|| {
         error_response(
             StatusCode::UNAUTHORIZED,
@@ -5504,4 +5489,3 @@ mod unit_tests {
         assert!(html.contains("&lt;script&gt;c&lt;/script&gt;"));
     }
 }
-

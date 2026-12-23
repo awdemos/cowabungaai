@@ -1053,7 +1053,9 @@ impl Storage for LibsqlStorage {
             return Err(StorageError::Conflict("invalid token_hash".to_string()));
         }
         if row.expires_at <= now_ms {
-            return Err(StorageError::Conflict("session already expired".to_string()));
+            return Err(StorageError::Conflict(
+                "session already expired".to_string(),
+            ));
         }
 
         let conn = self.connect()?;
@@ -1210,7 +1212,8 @@ impl Storage for LibsqlStorage {
         match self.ensure_user_tx(user_id, &cleaned, is_admin).await {
             Ok(()) => Ok(()),
             Err(StorageError::Conflict(ref msg))
-                if msg.contains("users.email") || (msg.contains("UNIQUE") && msg.contains("email")) =>
+                if msg.contains("users.email")
+                    || (msg.contains("UNIQUE") && msg.contains("email")) =>
             {
                 let synthetic = format!("{user_id}@users.cowabunga.local");
                 self.ensure_user_tx(user_id, &synthetic, is_admin).await

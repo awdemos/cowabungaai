@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use axum::Router;
 use cowabunga_api::pack3_runtime::Pack3Runtime;
-use cowabunga_api::router::router_with_chat_config;
 use cowabunga_api::router::ChatGuardConfig;
+use cowabunga_api::router::router_with_chat_config;
 use cowabunga_api::state::AppState;
 use cowabunga_db::storage::Storage;
 use cowabunga_db::{LibsqlConfig, LibsqlStorage, MemoryStorage};
@@ -37,8 +37,8 @@ async fn build_app_with_storage(
 ) -> (Router, Arc<dyn Storage>) {
     let mut rt = Pack3Runtime::default();
     rt.internal_session_secret = secret.to_string();
-    let state = AppState::new(storage.clone(), Arc::new(ModelRegistry::new()))
-        .with_pack3(Arc::new(rt));
+    let state =
+        AppState::new(storage.clone(), Arc::new(ModelRegistry::new())).with_pack3(Arc::new(rt));
     let app = router_with_chat_config(Arc::new(state), ChatGuardConfig::default());
     (app, storage)
 }
@@ -101,9 +101,18 @@ async fn internal_endpoints_disabled_and_unauthorized() {
         let (app, _mem) = build_memory_app(disabled_secret).await;
         for (uri, body) in [
             ("/internal/sessions/put", valid_put_body("disabled")),
-            ("/internal/sessions/lookup", json!({"tokenHash": token_hash("disabled")})),
-            ("/internal/sessions/delete", json!({"tokenHash": token_hash("disabled")})),
-            ("/internal/oidc/session", json!({"userId": "user-oidc-disabled"})),
+            (
+                "/internal/sessions/lookup",
+                json!({"tokenHash": token_hash("disabled")}),
+            ),
+            (
+                "/internal/sessions/delete",
+                json!({"tokenHash": token_hash("disabled")}),
+            ),
+            (
+                "/internal/oidc/session",
+                json!({"userId": "user-oidc-disabled"}),
+            ),
         ] {
             let (st, _) = internal_post(&app, uri, body.clone()).await;
             assert_eq!(st, StatusCode::NOT_FOUND, "disabled {uri}");
@@ -134,8 +143,15 @@ async fn internal_endpoints_disabled_and_unauthorized() {
             Some(json!({"tokenHash": "bad"})),
         )
         .await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED, "wrong secret beats validation {uri}");
-        assert_eq!(body["error"]["message"], json!("Invalid internal session secret"));
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "wrong secret beats validation {uri}"
+        );
+        assert_eq!(
+            body["error"]["message"],
+            json!("Invalid internal session secret")
+        );
     }
 }
 
@@ -256,9 +272,16 @@ async fn delete_revoke_on_logout_controls_upstream_bearer_access() {
         .unwrap();
 
     assert_eq!(
-        call(&app, "GET", "/openai/v1/models", None, Some(revoke_raw), None)
-            .await
-            .0,
+        call(
+            &app,
+            "GET",
+            "/openai/v1/models",
+            None,
+            Some(revoke_raw),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 
@@ -282,9 +305,16 @@ async fn delete_revoke_on_logout_controls_upstream_bearer_access() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del["deleted"], json!(true));
     assert_eq!(
-        call(&app, "GET", "/openai/v1/models", None, Some(revoke_raw), None)
-            .await
-            .0,
+        call(
+            &app,
+            "GET",
+            "/openai/v1/models",
+            None,
+            Some(revoke_raw),
+            None
+        )
+        .await
+        .0,
         StatusCode::UNAUTHORIZED,
         "revokeOnLogout true must revoke upstream API key"
     );
@@ -379,7 +409,10 @@ async fn oidc_session_mints_working_key_and_prunes_old_session_keys() {
         .filter(|k| k.name == "webui-oidc-session" && k.is_active)
         .count();
     let total_active = keys.iter().filter(|k| k.is_active).count();
-    assert!(active_session_keys <= 8, "active session keys {active_session_keys}");
+    assert!(
+        active_session_keys <= 8,
+        "active session keys {active_session_keys}"
+    );
     assert!(active_session_keys <= 12);
     assert!(total_active < 50);
 
@@ -389,11 +422,21 @@ async fn oidc_session_mints_working_key_and_prunes_old_session_keys() {
             revoked_count += 1;
         }
     }
-    assert_eq!(revoked_count, 4, "4 oldest session keys pruned after 12 mints");
     assert_eq!(
-        call(&app, "GET", "/openai/v1/models", None, Some(&last_raw), None)
-            .await
-            .0,
+        revoked_count, 4,
+        "4 oldest session keys pruned after 12 mints"
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/openai/v1/models",
+            None,
+            Some(&last_raw),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 
@@ -512,9 +555,16 @@ async fn admin_gating_and_new_key_shares_caller_principal_and_admin_role() {
     assert_eq!(st, StatusCode::OK);
     let oidc_key = oidc_mint["apiKey"].as_str().unwrap();
     assert_eq!(
-        call(&app, "GET", "/api/v1/admin/overview", None, Some(oidc_key), None)
-            .await
-            .0,
+        call(
+            &app,
+            "GET",
+            "/api/v1/admin/overview",
+            None,
+            Some(oidc_key),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 }
@@ -577,9 +627,16 @@ async fn libsql_storage_end_to_end_sessions_and_oidc_mint() {
     }
     let last_key = raw_keys.last().unwrap().clone();
     assert_eq!(
-        call(&app, "GET", "/openai/v1/models", None, Some(&last_key), None)
-            .await
-            .0,
+        call(
+            &app,
+            "GET",
+            "/openai/v1/models",
+            None,
+            Some(&last_key),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
     let mut revoked_count = 0;
