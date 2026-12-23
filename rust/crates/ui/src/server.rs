@@ -1517,18 +1517,24 @@ const LOGIN_HTML: &str = r##"<!DOCTYPE html>
       <label for="api-key">API key</label>
       <input id="api-key" name="api_key" type="password" autocomplete="current-password" required minlength="1" maxlength="512" placeholder="cb-... or your API key"/>
       <button id="login-submit" type="submit">Sign in</button>
+      <p id="login-error" class="login-error" role="alert" hidden></p>
     </form>
-    <p id="login-error" class="login-error" role="alert" hidden></p>
     <p class="hint">Your key is verified with the CowabungaAI API and stored only in server memory for this session.</p>
   </main>
   <script>
     (function () {
       const form = document.getElementById('login-form');
       const input = document.getElementById('api-key');
+      const btn = document.getElementById('login-submit');
       const errEl = document.getElementById('login-error');
       form.addEventListener('submit', async function (e) {
         e.preventDefault();
+        if (btn.disabled) return;
+        let navigating = false;
         errEl.hidden = true;
+        btn.disabled = true;
+        btn.textContent = 'Signing in...';
+        form.setAttribute('aria-busy', 'true');
         try {
           const r = await fetch('/login', {
             method: 'POST',
@@ -1536,6 +1542,7 @@ const LOGIN_HTML: &str = r##"<!DOCTYPE html>
             body: JSON.stringify({ api_key: input.value.trim() })
           });
           if (r.ok) {
+            navigating = true;
             window.location.assign('/');
             return;
           }
@@ -1545,6 +1552,12 @@ const LOGIN_HTML: &str = r##"<!DOCTYPE html>
         } catch (err) {
           errEl.textContent = 'Could not reach the server. Try again.';
           errEl.hidden = false;
+        } finally {
+          if (!navigating) {
+            btn.disabled = false;
+            btn.textContent = 'Sign in';
+            form.setAttribute('aria-busy', 'false');
+          }
         }
       });
     })();

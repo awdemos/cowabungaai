@@ -1060,6 +1060,25 @@ test('markdown parser handles headings, lists, bold, italic, inline code, links,
   assert.equal(links[0].href, 'https://example.com/');
 });
 
+test('renderMarkdownInto renders semantic blockquote and wrapped table with clean markdown separation', () => {
+  const doc = makeDoc();
+  const container = doc.createElement('div');
+  renderMarkdownInto(container, '> Quoted `code` line one\n> and line two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |', doc);
+
+  const bq = findFirstTag(container, 'BLOCKQUOTE');
+  assert.ok(bq, 'blockquote element rendered');
+  assert.equal(bq.tagName, 'BLOCKQUOTE');
+  const bqP = findFirstTag(bq, 'P');
+  assert.ok(bqP, 'blockquote contains paragraph');
+  assert.equal(bqP.textContent, 'Quoted code line one\nand line two');
+
+  const wrap = container.childNodes.find((n) => n.className === 'table-wrap');
+  assert.ok(wrap, 'table-wrap container rendered');
+  assert.equal(wrap.childNodes[0].tagName, 'TABLE', 'table inside wrapper');
+  const blocks = parseMarkdown('para line\n> quote start');
+  assert.deepEqual(blocks.map((b) => b.type), ['p', 'blockquote'], 'paragraph breaks before blockquote');
+});
+
 test('renderMarkdownInto builds only safe semantic DOM nodes, preserves code body for Copy, and blocks XSS', () => {
   const doc = makeDoc();
   const container = doc.createElement('div');
@@ -1079,7 +1098,7 @@ test('renderMarkdownInto builds only safe semantic DOM nodes, preserves code bod
   renderMarkdownInto(container, md, doc, { onCopyCode: (code) => copied.push(code) });
 
   const { tags, attrs } = collectTagsAndAttrs(container);
-  const allow = new Set(['DIV', 'SPAN', 'BUTTON', 'PRE', 'CODE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'STRONG', 'EM', 'A', 'P', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD']);
+  const allow = new Set(['DIV', 'SPAN', 'BUTTON', 'PRE', 'CODE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'STRONG', 'EM', 'A', 'P', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'BLOCKQUOTE']);
   for (const t of tags) assert.ok(allow.has(t), `unexpected element tag ${t}`);
   for (const [, k] of attrs) {
     assert.ok(!k.toLowerCase().startsWith('on'), `event handler attribute emitted: ${k}`);

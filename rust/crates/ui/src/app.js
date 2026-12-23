@@ -337,6 +337,16 @@ export function parseMarkdown(text) {
       continue;
     }
 
+    if (/^\s*>\s?/.test(line)) {
+      const qlines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qlines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i += 1;
+      }
+      blocks.push({ type: 'blockquote', text: qlines.join('\n') });
+      continue;
+    }
+
     if (/^\s*[-*+]\s+/.test(line)) {
       const items = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -365,6 +375,7 @@ export function parseMarkdown(text) {
         || /^(#{1,6})\s+/.test(next)
         || /^\s*[-*+]\s+/.test(next)
         || /^\s*\d+\.\s+/.test(next)
+        || /^\s*>\s?/.test(next)
       )) {
         break;
       }
@@ -489,6 +500,10 @@ export function renderMarkdownInto(container, text, doc = globalThis.document, h
       const h = doc.createElement(`h${Math.min(6, Math.max(1, block.level))}`);
       appendInline(h, block.text);
       container.appendChild(h);
+    } else if (block.type === 'blockquote') {
+      const bq = doc.createElement('blockquote');
+      renderMarkdownInto(bq, block.text, doc, hooks);
+      container.appendChild(bq);
     } else if (block.type === 'ul' || block.type === 'ol') {
       const list = doc.createElement(block.type);
       for (const item of block.items) {
@@ -519,7 +534,10 @@ export function renderMarkdownInto(container, text, doc = globalThis.document, h
         tbody.appendChild(tr);
       }
       table.appendChild(tbody);
-      container.appendChild(table);
+      const tableWrap = doc.createElement('div');
+      tableWrap.className = 'table-wrap';
+      tableWrap.appendChild(table);
+      container.appendChild(tableWrap);
     } else {
       const p = doc.createElement('p');
       appendInline(p, block.text);
@@ -1814,6 +1832,7 @@ export function initBrowserApp(doc = document, win = window) {
   const threadListEl = byId('thread-list');
   const toggleSidebarBtn = byId('toggle-sidebar');
   const closeSidebarBtn = byId('close-sidebar');
+  const backdropEl = byId('sidebar-backdrop');
   const logoutBtn = byId('logout-btn');
   const statusLiveEl = byId('status-live');
   const runStatusEl = byId('run-status');
@@ -1892,11 +1911,10 @@ export function initBrowserApp(doc = document, win = window) {
     stopBtn.disabled = !busy;
     input.disabled = false;
     modelSelect.disabled = busy;
-    if (regenerateBtn) regenerateBtn.disabled = busy;
-    if (deleteLastBtn) deleteLastBtn.disabled = busy;
     form.setAttribute('aria-busy', String(busy));
     messagesEl.setAttribute('aria-live', busy ? 'off' : 'polite');
     if (!busy && runStatusEl) runStatusEl.textContent = '';
+    syncTurnActionsUI();
   };
 
   const createPlaceholder = () => {
@@ -2005,6 +2023,7 @@ export function initBrowserApp(doc = document, win = window) {
     }
     if (!thread.messages.length) {
       messagesEl.appendChild(createPlaceholder());
+      syncTurnActionsUI();
       return;
     }
     for (const m of thread.messages) {
@@ -2018,6 +2037,7 @@ export function initBrowserApp(doc = document, win = window) {
       }
       messagesEl.appendChild(div);
     }
+    syncTurnActionsUI();
     scrollToBottomNow();
   };
 
@@ -2030,6 +2050,7 @@ export function initBrowserApp(doc = document, win = window) {
       const openBtn = doc.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'thread-open';
+      openBtn.setAttribute('aria-current', t.id === activeThreadId ? 'page' : 'false');
       openBtn.textContent = t.title;
       openBtn.title = t.title;
       openBtn.addEventListener('click', () => switchThread(t.id));
@@ -2090,6 +2111,7 @@ export function initBrowserApp(doc = document, win = window) {
     }
     renderSidebar();
     if (win.innerWidth <= 640) sidebarEl?.classList.remove('open');
+    syncSidebarToggle();
   };
 
   const runController = new ChatRunController({
@@ -2154,11 +2176,11 @@ export function initBrowserApp(doc = document, win = window) {
           thread.title = titleFromPrompt(p.prompt);
           renderSidebar();
         }
+        let trimNote = null;
         if (p.omittedTurns > 0) {
-          const trimNote = doc.createElement('div');
+          trimNote = doc.createElement('div');
           trimNote.className = 'context-notice';
           trimNote.textContent = `Context budget: ${p.omittedTurns} earlier turn(s) omitted from this model request only. All turns stay saved in this chat.`;
-          messagesEl.appendChild(trimNote);
         }
         const entry = runDom.get(p.runId) || { startedAt: Date.now(), timerId: null, rafId: null };
         const outDiv = doc.createElement('div');
@@ -2191,6 +2213,9 @@ export function initBrowserApp(doc = document, win = window) {
         modelTag.className = 'model-tag';
         modelTag.textContent = p.model || '';
         meta.appendChild(modelTag);
+        const usageSpan = doc.createElement('span');
+        usageSpan.className = 'usage-tag';
+        meta.appendChild(usageSpan);
         const copyBtn = doc.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'msg-copy';
@@ -2200,11 +2225,13 @@ export function initBrowserApp(doc = document, win = window) {
         });
         meta.appendChild(copyBtn);
 
+        if (trimNote) outDiv.appendChild(trimNote);
         outDiv.appendChild(phaseEl);
         outDiv.appendChild(details);
         outDiv.appendChild(contentEl);
         outDiv.appendChild(meta);
         messagesEl.appendChild(outDiv);
+        syncTurnActionsUI();
 
         entry.outDiv = outDiv;
         entry.contentEl = contentEl;
@@ -2217,12 +2244,9 @@ export function initBrowserApp(doc = document, win = window) {
             const elapsed = (Date.now() - entry.startedAt) / 1000;
             const label = computePhaseLabel(p.run.state, elapsed);
             entry.phaseEl.textContent = label;
-            if (runStatusEl) runStatusEl.textContent = label;
           }
         }, 1000);
         runDom.set(p.runId, entry);
-        const initialLabel = computePhaseLabel(p.run.state, 0);
-        if (runStatusEl) runStatusEl.textContent = initialLabel;
         scrollToBottomNow();
         return;
       }
@@ -2297,9 +2321,29 @@ export function initBrowserApp(doc = document, win = window) {
           if (runStatusEl) runStatusEl.textContent = '';
           if (p.outcome.kind === 'stopped') input.focus();
         }
+        syncTurnActionsUI();
       }
     },
   });
+
+  function syncTurnActionsUI() {
+    const t = activeThread();
+    const hasUserTurn = Boolean(t && t.messages.some((m) => m.role === 'user'));
+    const busy = runController.isBusy();
+    if (regenerateBtn) regenerateBtn.disabled = busy || !hasUserTurn;
+    if (deleteLastBtn) deleteLastBtn.disabled = busy || !hasUserTurn;
+  }
+
+  function syncSidebarToggle() {
+    if (!toggleSidebarBtn) return;
+    const isMobile = win.innerWidth <= 640;
+    const expanded = isMobile
+      ? Boolean(sidebarEl?.classList.contains('open'))
+      : !layoutEl?.classList.contains('sidebar-collapsed');
+    toggleSidebarBtn.setAttribute('aria-expanded', String(expanded));
+    toggleSidebarBtn.setAttribute('aria-label', expanded ? 'Hide conversations' : 'Show conversations');
+    backdropEl?.classList.toggle('visible', isMobile && expanded);
+  }
 
   const readRawNumeric = () => ({
     maxTokensRaw: (maxTokensInput?.validity?.badInput ? 'NaN' : maxTokensInput?.value) ?? '',
@@ -2459,8 +2503,22 @@ export function initBrowserApp(doc = document, win = window) {
   toggleSidebarBtn?.addEventListener('click', () => {
     if (win.innerWidth <= 640) sidebarEl?.classList.toggle('open');
     else layoutEl?.classList.toggle('sidebar-collapsed');
+    syncSidebarToggle();
   });
-  closeSidebarBtn?.addEventListener('click', () => sidebarEl?.classList.remove('open'));
+  closeSidebarBtn?.addEventListener('click', () => {
+    sidebarEl?.classList.remove('open');
+    syncSidebarToggle();
+  });
+  backdropEl?.addEventListener('click', () => {
+    sidebarEl?.classList.remove('open');
+    syncSidebarToggle();
+  });
+  win.addEventListener?.('keydown', (e) => {
+    if (e.key === 'Escape' && win.innerWidth <= 640 && sidebarEl?.classList.contains('open')) {
+      sidebarEl.classList.remove('open');
+      syncSidebarToggle();
+    }
+  });
 
   logoutBtn?.addEventListener('click', async () => {
     try {
@@ -2528,6 +2586,7 @@ export function initBrowserApp(doc = document, win = window) {
   setBusyUI(false);
   renderSidebar();
   renderActiveThread();
+  syncSidebarToggle();
   loadModels();
   return { runController, threads, activeThreadId };
 }

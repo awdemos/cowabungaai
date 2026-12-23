@@ -18,14 +18,12 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     <button id="logout-btn" type="button" class="secondary-btn">"Sign out"</button>
                 </div>
             </aside>
+            <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
             <div class="shell">
                 <header class="topbar">
                     <div class="brand">
-                        <button id="toggle-sidebar" type="button" class="icon-btn" aria-label="Show conversations">"Chats"</button>
-                        <div>
-                            <h1>"CowabungaAI"</h1>
-                            <p class="sub">"Local conversation history"</p>
-                        </div>
+                        <button id="toggle-sidebar" type="button" class="icon-btn" aria-label="Show conversations" aria-controls="sidebar" aria-expanded="true">"☰"</button>
+                        <h1>"CowabungaAI"</h1>
                     </div>
                     <div class="controls">
                         <label r#for="model">"Model"</label>
@@ -40,7 +38,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     <main id="messages" class="messages" role="log" aria-live="polite" data-context-window=context_window.to_string()>
                         <div class="empty" id="empty-state">
                             <h2>"Chat with your local model"</h2>
-                            <p>"Streaming responses, reasoning view, and local conversation history."</p>
+                            <p>"Ask a question to start this conversation."</p>
                         </div>
                     </main>
                     <button id="jump-bottom" type="button" class="jump-bottom hidden">"Jump to latest"</button>
@@ -50,6 +48,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     <form id="composer" class="composer" aria-busy="false" novalidate>
                         <details class="params">
                             <summary>"System prompt and settings"</summary>
+                            <div id="params-error" class="params-error hidden" role="alert"></div>
                             <div class="params-grid">
                                 <label class="field-wide">
                                     <span>"System prompt"</span>
@@ -79,10 +78,9 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                 </label>
                             </div>
                         </details>
-                        <div id="params-error" class="params-error hidden" role="alert"></div>
                         <div class="composer-row">
                             <div class="composer-input">
-                                <label r#for="prompt" class="composer-label">"Message"</label>
+                                <label r#for="prompt" class="composer-label sr-only">"Message"</label>
                                 <textarea id="prompt" rows="2" placeholder="Send a message..." aria-label="Message to model" autocomplete="off"></textarea>
                             </div>
                             <div class="composer-actions">
@@ -92,7 +90,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                         </div>
                     </form>
                     <div class="composer-meta">
-                        <p class="hint">"Enter to send, Shift+Enter for a new line. Drafting stays enabled while generating."</p>
+                        <p class="hint">"Enter to send, Shift+Enter for newline"</p>
                         <div class="turn-actions-bar">
                             <button id="regenerate" type="button" class="secondary-btn">"Regenerate last turn"</button>
                             <button id="delete-last" type="button" class="secondary-btn">"Delete last turn"</button>
