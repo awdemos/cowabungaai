@@ -81,74 +81,166 @@ repos:
         exclude: "packages/turso"
 
   #############
-  # UDS v0.14.0
+  # UDS SCHEMAS
   #############
 
-  # ZARF PACKAGE CHECK
   - repo: local
     hooks:
-      - id: download-schema
+      - id: download-zarf-schema
         name: "Download Zarf Schema"
         entry: |
-          bash -c 'FILE="zarf-v0.14.0.schema.json"
-          if [ -f "$(git rev-parse --show-toplevel)/$FILE" ]; then
-            echo "$FILE already exists in the root of the git project, skipping download."
-          else
-            curl -o "$FILE" https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/zarf.schema.json
-          fi'
+          bash -c 'set -eu
+          cd "$(git rev-parse --show-toplevel)"
+          DIR=".pre-commit-cache"
+          mkdir -p "$DIR"
+          FILE="$DIR/zarf-v0.16.0.schema.json"
+          if [ -s "$FILE" ] && python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$FILE" 2>/dev/null; then
+            exit 0
+          fi
+          URL="https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/zarf.schema.json"
+          TMP="$FILE.tmp"
+          trap "rm -f $TMP" EXIT
+          curl -fsSL --retry 3 -o "$TMP" "$URL"
+          python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$TMP"
+          mv "$TMP" "$FILE"' _
         language: system
+        files: 'zarf\.yaml$'
+        pass_filenames: false
+
+      - id: download-uds-schema
+        name: "Download UDS Bundle Schema"
+        entry: |
+          bash -c 'set -eu
+          cd "$(git rev-parse --show-toplevel)"
+          DIR=".pre-commit-cache"
+          mkdir -p "$DIR"
+          FILE="$DIR/uds-v0.16.0.schema.json"
+          if [ -s "$FILE" ] && python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$FILE" 2>/dev/null; then
+            exit 0
+          fi
+          URL="https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/uds.schema.json"
+          TMP="$FILE.tmp"
+          trap "rm -f $TMP" EXIT
+          curl -fsSL --retry 3 -o "$TMP" "$URL"
+          python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$TMP"
+          mv "$TMP" "$FILE"' _
+        language: system
+        files: 'uds-bundle\.yaml$'
+        pass_filenames: false
+
+      - id: download-tasks-schema
+        name: "Download UDS Tasks Schema"
+        entry: |
+          bash -c 'set -eu
+          cd "$(git rev-parse --show-toplevel)"
+          DIR=".pre-commit-cache"
+          mkdir -p "$DIR"
+          FILE="$DIR/tasks-v0.16.0.schema.json"
+          if [ -s "$FILE" ] && python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$FILE" 2>/dev/null; then
+            exit 0
+          fi
+          URL="https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/tasks.schema.json"
+          TMP="$FILE.tmp"
+          trap "rm -f $TMP" EXIT
+          curl -fsSL --retry 3 -o "$TMP" "$URL"
+          python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$TMP"
+          mv "$TMP" "$FILE"' _
+        language: system
+        files: 'tasks\.yaml$'
+        pass_filenames: false
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
     rev: 0.14.0
     hooks:
       - id: check-jsonschema
         name: "Validate Zarf Configs Against Schema"
-        files: "zarf.yaml"
+        files: 'zarf\.yaml$'
         types: [yaml]
-        args: ["--schemafile", "zarf-v0.14.0.schema.json"]
-
-  # UDS BUNDLE CHECK
-  - repo: local
-    hooks:
-      - id: download-schema
-        name: "Download UDS Bundle Schema"
-        entry: |
-          bash -c 'FILE="uds-v0.14.0.schema.json"
-          if [ -f "$(git rev-parse --show-toplevel)/$FILE" ]; then
-            echo "$FILE already exists in the root of the git project, skipping download."
-          else
-            curl -o "$FILE" https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/uds.schema.json
-          fi'
-        language: system
+        args: ["--schemafile", ".pre-commit-cache/zarf-v0.16.0.schema.json"]
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
     rev: 0.14.0
     hooks:
       - id: check-jsonschema
         name: "Validate UDS Bundles Against Schema"
-        files: "uds-bundle.yaml"
+        files: 'uds-bundle\.yaml$'
         types: [yaml]
-        args: ["--schemafile", "uds-v0.14.0.schema.json"]
-
-  # UDS TASKS CHECK
-  - repo: local
-    hooks:
-      - id: download-schema
-        name: "Download UDS Tasks Schema"
-        entry: |
-          bash -c 'FILE="tasks-v0.14.0.schema.json"
-          if [ -f "$(git rev-parse --show-toplevel)/$FILE" ]; then
-            echo "$FILE already exists in the root of the git project, skipping download."
-          else
-            curl -o "$FILE" https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/tasks.schema.json
-          fi'
-        language: system
+        args: ["--schemafile", ".pre-commit-cache/uds-v0.16.0.schema.json"]
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
     rev: 0.14.0
     hooks:
       - id: check-jsonschema
-        name: "Validate UDS Bundles Against Schema"
-        files: "tasks.yaml"
+        name: "Validate UDS Tasks Against Schema"
+        files: 'tasks\.yaml$'
         types: [yaml]
-        args: ["--schemafile", "tasks-v0.14.0.schema.json"]
+        args: ["--schemafile", ".pre-commit-cache/tasks-v0.16.0.schema.json"]
+
+  ################
+  # LOCAL GATES
+  ################
+
+  - repo: local
+    hooks:
+      - id: js-syntax-check
+        name: JS Syntax Check
+        language: system
+        entry: bash -c 'for f in "$@"; do node --input-type=module --check < "$f" || exit 1; done' _
+        files: \.(js|mjs)$
+        pass_filenames: true
+
+      # Workspace-wide cargo fmt --all -- --check currently fails on pre-existing
+      # HEAD formatting diffs; scope to each changed .rs file passed by pre-commit
+      # without recursing into child modules.
+      - id: rust-fmt-check
+        name: Rust Format Check
+        language: system
+        entry: bash -c 'for f in "$@"; do rustfmt --check --edition 2024 --config skip_children=true "$f" || exit 1; done' _
+        files: ^rust/.*\.rs$
+        pass_filenames: true
+
+      - id: uds-config-vars
+        name: UDS Config Variable Override Check
+        language: system
+        files: 'uds-config\.yaml$'
+        pass_filenames: true
+        entry: |
+          python3 -c '
+          import glob, os, subprocess, sys, yaml
+          root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+          def zvars(path):
+              with open(path) as fh:
+                  d = yaml.safe_load(fh) or {}
+              vs = {str(v["name"]).lower() for v in (d.get("variables") or []) if isinstance(v, dict) and "name" in v}
+              mname = str((d.get("metadata") or {}).get("name") or "")
+              return vs, mname
+          pkgs = {}
+          for zp in glob.glob(os.path.join(root, "packages", "*", "zarf.yaml")):
+              vs, mname = zvars(zp)
+              pkgs[os.path.basename(os.path.dirname(zp))] = vs
+              if mname:
+                  pkgs[mname] = vs
+          errors = []
+          for f in sys.argv[1:]:
+              with open(f) as fh:
+                  doc = yaml.safe_load(fh) or {}
+              mapping = dict(pkgs)
+              for bp in glob.glob(os.path.join(os.path.dirname(os.path.abspath(f)), "uds-bundle*.yaml")):
+                  with open(bp) as fh:
+                      bdoc = yaml.safe_load(fh) or {}
+                  for item in bdoc.get("packages") or []:
+                      if isinstance(item, dict) and item.get("path") and item.get("name"):
+                          zp = os.path.normpath(os.path.join(os.path.dirname(bp), item["path"], "zarf.yaml"))
+                          if os.path.exists(zp):
+                              vs, _ = zvars(zp)
+                              mapping[item["name"]] = vs
+              variables = doc.get("variables") or {}
+              for pname, overrides in variables.items():
+                  if pname in mapping and isinstance(overrides, dict):
+                      bad = sorted(str(k) for k in overrides if str(k).lower() not in mapping[pname])
+                      if bad:
+                          errors.append(f"{f}: unknown variable override(s) for {pname}: {chr(44).join(bad)}")
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          '

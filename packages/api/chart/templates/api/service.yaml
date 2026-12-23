@@ -4,8 +4,8 @@ metadata:
   name: {{ include "chart.fullname" . }}
   namespace: {{ .Release.Namespace | default "cowabungaai" }}
   annotations:
-    zarf.dev/connect-description: "Load the OpenAPI specification for the CowabungaAI API"
-    zarf.dev/connect-url: "/docs"
+    zarf.dev/connect-description: "Check the health status of the CowabungaAI API"
+    zarf.dev/connect-url: "/healthz"
   labels:
     {{- include "chart.labels" . | nindent 4 }}
     zarf.dev/connect-name: {{ include "chart.fullname" . }}

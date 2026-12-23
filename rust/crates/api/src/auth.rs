@@ -7,8 +7,8 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
 
+use crate::error::error_response;
 use crate::state::AppState;
 
 /// Authenticated request principal.
@@ -17,11 +17,6 @@ pub struct AuthUser {
     pub user_id: String,
     pub api_key_id: String,
     pub api_key_name: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    error: String,
 }
 
 /// Extract an Authorization header of the form `Bearer <api-key>` and validate
@@ -70,19 +65,29 @@ pub enum AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AuthError::Missing => (StatusCode::UNAUTHORIZED, "Missing Authorization header"),
-            AuthError::Malformed => (StatusCode::UNAUTHORIZED, "Malformed Authorization header"),
-            AuthError::Invalid => (StatusCode::UNAUTHORIZED, "Invalid API key"),
-            AuthError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "Auth storage error"),
+        let (status, message, kind) = match self {
+            AuthError::Missing => (
+                StatusCode::UNAUTHORIZED,
+                "Missing Authorization header",
+                "authentication_error",
+            ),
+            AuthError::Malformed => (
+                StatusCode::UNAUTHORIZED,
+                "Malformed Authorization header",
+                "authentication_error",
+            ),
+            AuthError::Invalid => (
+                StatusCode::UNAUTHORIZED,
+                "Invalid API key",
+                "authentication_error",
+            ),
+            AuthError::Storage => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Auth storage error",
+                "server_error",
+            ),
         };
-
-        let body = serde_json::to_string(&ErrorBody {
-            error: message.to_string(),
-        })
-        .unwrap_or_else(|_| format!("{{\"error\":\"{}\"}}", message));
-
-        (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+        error_response(status, kind, message, None)
     }
 }
 

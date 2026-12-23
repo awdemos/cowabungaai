@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/uds-cli/uds-cli/v0.16.0/zarf.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/zarf.schema.json
 
 kind: ZarfPackageConfig
 metadata:
@@ -11,14 +11,19 @@ constants:
     value: "###ZARF_PKG_TMPL_IMAGE_VERSION###"
 
 variables:
-  - name: EXPOSE_API
-    default: "false"
-    description: "Flag to expose the OpenAPI schema for debugging."
   - name: DEFAULT_EMBEDDINGS_MODEL
     default: "text-embeddings"
   - name: DEV
     default: "false"
-    description: "Flag to enable development endpoints."
+    description: "Legacy dev flag (non-dev auth uses COWABUNGA_DEV_MODE=0)."
+  - name: MODEL
+    default: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M"
+    prompt: false
+    description: "Model ID registered by the API and requested from the OpenAI-compatible backend."
+  - name: MODEL_BASE_URL
+    default: "http://openai-model-gateway.cowabungaai.svc.cluster.local:8080/v1"
+    prompt: false
+    description: "OpenAI-compatible HTTP base URL (/chat/completions) for OpenAiCompatBackend. Override to a reachable in-cluster HTTP model endpoint; bundled gRPC model Services on port 50051 are not OpenAI HTTP endpoints."
 
 components:
   - name: cowabunga-api

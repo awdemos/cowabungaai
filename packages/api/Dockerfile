@@ -24,7 +24,16 @@ COPY rust/.cargo ./.cargo
 COPY rust/deny.toml ./
 RUN cargo build -p cowabunga-api --release
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
+FROM debian:bookworm-slim AS runtime
+
+# Bookworm builder links glibc 2.36 and OpenSSL 3; ship matching runtime libs.
+# Create /data owned by 65532 for local libSQL file storage on or off a PVC.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 nonroot \
+    && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin nonroot \
+    && install -d -o 65532 -g 65532 /data
 
 # Add CowabungaAI labels
 LABEL org.opencontainers.image.title="CowabungaAI API"
@@ -39,8 +48,10 @@ LABEL maintainer="CowabungaAI Team"
 
 COPY --from=builder /cowabungaai/target/release/cowabunga-api /usr/local/bin/cowabunga-api
 # Ship the lockfile so image SBOM scanners (syft) can attribute crate-level deps
-# to the statically stripped binary.
+# to the compiled release binary.
 COPY --from=builder /cowabungaai/Cargo.lock /usr/local/share/cowabunga/Cargo.lock
+
+USER 65532:65532
 
 EXPOSE 8080
 

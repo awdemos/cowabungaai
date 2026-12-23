@@ -1,126 +1,89 @@
 //! OpenAI-compatible chat completion endpoint.
 
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::response::sse::Event;
+use axum::extract::rejection::JsonRejection;
+use axum::response::sse::{Event, KeepAlive};
 use axum::{
+    Json,
     extract::{Extension, State},
-    response::{IntoResponse, Json, Response, Sse},
+    response::{IntoResponse, Response, Sse},
 };
 use futures::stream::StreamExt;
-use serde_json::Value;
-
-use cowabunga_sdk::generated::chat::{ChatRole, Usage as GrpcUsage};
+use serde_json::json;
 
 use crate::auth::AuthUser;
-use crate::backend::{Backend, StubBackend};
-use crate::error::ApiError;
+use crate::backend::{Backend, OpenAiChunkStream};
+use crate::error::{ApiError, error_envelope};
 use crate::state::AppState;
-use crate::types::chat::{
-    ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatDelta,
-    ChatMessage, ChatStreamChoice, Usage,
-};
+use crate::types::chat::ChatCompletionRequest;
 
 pub async fn create_chat_completion(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthUser>,
-    Json(body): Json<ChatCompletionRequest>,
+    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(body) = payload.map_err(|rejection| ApiError::json_rejection(&rejection))?;
+    body.validate()?;
+
     let model = body.model.clone();
     let model_cfg = state
         .model_registry
         .get(&model)
         .ok_or_else(|| ApiError::ModelNotAvailable(model.clone()))?;
 
-    let backend: Arc<dyn Backend> = if model_cfg.backend == "stub" {
-        Arc::new(StubBackend)
-    } else {
-        state.backend.clone()
-    };
+    let backend: Arc<dyn Backend> = state.backend_for_model(&model, &model_cfg.backend);
 
     if body.stream {
-        let stream = backend.complete_stream(&auth, body).await?;
-        let stream = stream.map(move |result| match result {
-            Ok(grpc_chunk) => {
-                let item = grpc_chunk
-                    .choices
-                    .first()
-                    .and_then(|c| c.chat_item.as_ref());
-                let delta = item
-                    .map(|i| ChatDelta {
-                        role: Some(role_from_proto(i.role)),
-                        content: Some(i.content.clone()),
-                    })
-                    .unwrap_or_default();
-                let chunk = ChatCompletionChunk {
-                    id: grpc_chunk.id,
-                    object: "chat.completion.chunk",
-                    created: grpc_chunk.created,
-                    model: model.clone(),
-                    choices: vec![ChatStreamChoice {
-                        index: 0,
-                        delta,
-                        finish_reason: None,
-                    }],
-                    usage: None,
-                };
-                Event::default()
-                    .json_data(chunk)
-                    .map_err(|e| ApiError::Internal(e.into()))
-            }
-            Err(err) => Err(err),
-        });
-
-        let done = tokio_stream::iter(vec![Ok(Event::default().data("[DONE]"))]);
-        Ok(Sse::new(stream.chain(done)).into_response())
+        let stream = backend.complete_stream_openai(&auth, body).await?;
+        Ok(Sse::new(openai_sse_stream(stream))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(15))
+                    .text("keep-alive"),
+            )
+            .into_response())
     } else {
-        let grpc_response = backend.complete(&auth, body).await?;
-        let choice = grpc_response
-            .choices
-            .first()
-            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("backend returned no choices")))?;
-        let item = choice
-            .chat_item
-            .as_ref()
-            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("backend returned no chat item")))?;
-
-        let usage = grpc_response.usage.unwrap_or(GrpcUsage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-        });
-
-        let response = ChatCompletionResponse {
-            id: grpc_response.id,
-            object: "chat.completion",
-            created: grpc_response.created,
-            model,
-            choices: vec![ChatChoice {
-                index: choice.index as usize,
-                message: ChatMessage {
-                    role: "assistant".to_string(),
-                    content: Some(Value::String(item.content.clone())),
-                    name: None,
-                },
-                finish_reason: Some("stop".to_string()),
-            }],
-            usage: Usage {
-                prompt_tokens: usage.prompt_tokens,
-                completion_tokens: usage.completion_tokens,
-                total_tokens: usage.total_tokens,
-            },
-        };
-
-        Ok(Json(response).into_response())
+        let val = backend.complete_openai(&auth, body).await?;
+        Ok(Json(val).into_response())
     }
 }
 
-fn role_from_proto(role: i32) -> String {
-    match ChatRole::try_from(role) {
-        Ok(ChatRole::System) => "system".to_string(),
-        Ok(ChatRole::User) => "user".to_string(),
-        Ok(ChatRole::Assistant) => "assistant".to_string(),
-        Ok(ChatRole::Function) => "function".to_string(),
-        _ => "assistant".to_string(),
-    }
+fn stream_error_event(message: String) -> Event {
+    let payload = error_envelope(message, "server_error", Some(json!("stream_interrupted")));
+    Event::default().data(payload.to_string())
+}
+
+fn openai_sse_stream(
+    inner: OpenAiChunkStream,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> + Send {
+    futures::stream::unfold((inner, false), |(mut stream, finished)| async move {
+        if finished {
+            return None;
+        }
+        match stream.next().await {
+            Some(Ok(Some(value))) => {
+                let event = match Event::default().json_data(&value) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to serialize SSE chunk");
+                        stream_error_event("Failed to encode stream chunk".to_string())
+                    }
+                };
+                Some((Ok(event), (stream, false)))
+            }
+            Some(Ok(None)) => Some((Ok(Event::default().data("[DONE]")), (stream, true))),
+            Some(Err(err)) => {
+                let message = match &err {
+                    ApiError::StreamInterrupted(m) => m.clone(),
+                    _ => "Upstream stream interrupted".to_string(),
+                };
+                tracing::warn!(error = %err, "upstream stream ended with error");
+                Some((Ok(stream_error_event(message)), (stream, true)))
+            }
+            None => Some((Ok(Event::default().data("[DONE]")), (stream, true))),
+        }
+    })
 }

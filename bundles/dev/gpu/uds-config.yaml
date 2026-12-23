@@ -37,6 +37,4 @@ variables:
 
 
   cowabunga-ui:
-    subdomain: ai
-    domain: uds.dev
-    model: vllm
+    model: ThinkingCap-Qwen4-35B-A3B-Q4_K_M

@@ -64,11 +64,15 @@ The CowabungaAI repository follows a monorepo structure based around an [API](#a
 
 ```bash
 cowabungaai/
-├── src/
-│   ├── leapfrogai_api/   # source code for the API
-│   ├── leapfrogai_evals/ # source code for the CowabungaAI evaluation framework
-│   ├── leapfrogai_sdk/   # source code for the SDK
-│   └── rust/crates/ui/   # Rust Leptos WebUI source code
+├── rust/
+│   └── crates/
+│       ├── api/          # Rust OpenAI-compatible API source (cowabunga-api)
+│       ├── sdk/          # Rust gRPC/protobuf SDK crate (cowabunga-sdk)
+│       └── ui/           # Rust Leptos WebUI source code (cowabunga-ui)
+├── legacy/
+│   ├── cowabunga_api/    # legacy Python API source
+│   ├── cowabunga_evals/  # source code for the CowabungaAI evaluation framework
+│   └── cowabunga_sdk/    # legacy Python SDK source
 ├── packages/
 │   ├── api/              # deployment infrastructure for the API
 │   ├── llama-cpp-python/ # source code & deployment infrastructure for the llama-cpp-python backend
@@ -97,15 +101,15 @@ Please refer to the [Quick Start](https://docs.leapfrog.ai/docs/local-deploy-gui
 
 ### API
 
-CowabungaAI provides an [API](src/leapfrogai_api/) that closely matches that of OpenAI's. This feature allows tools that have been built with OpenAI/ChatGPT to function seamlessly with a CowabungaAI backend.
+CowabungaAI provides an [API](rust/crates/api/) that closely matches that of OpenAI's. This feature allows tools that have been built with OpenAI/ChatGPT to function seamlessly with a CowabungaAI backend. Deployment packaging lives in [packages/api](packages/api/).
 
 ### SDK
 
-The CowabungaAI [SDK](src/leapfrogai_sdk/) provides a standard set of protobufs and Python utilities for implementing backends with gRPC.
+The CowabungaAI [SDK](rust/crates/sdk/) provides a standard set of protobufs and gRPC utilities for implementing backends; the legacy Python SDK is in [legacy/cowabunga_sdk](legacy/cowabunga_sdk/).
 
 ### UI
 
-CowabungaAI provides a Rust WebUI ([UI](rust/crates/ui/)) with support for general chat against the CowabungaAI API.
+CowabungaAI provides a Rust WebUI ([UI](rust/crates/ui/)) with support for general chat against the CowabungaAI API, browser-local conversation persistence, and server-side auth (without Keycloak login in the WebUI).
 
 ### Backends
 
@@ -126,7 +130,7 @@ The [repeater](packages/repeater/) "model" is a basic "backend" that parrots all
 
 ### Evaluations
 
-CowabungaAI comes with an evaluation framework that is integrated with [DeepEval](https://docs.confident-ai.com/). For more information on running and utilizing evaluations in CowabungaAI, please see the [Evals README](/src/leapfrogai_evals/README.md).
+CowabungaAI comes with an evaluation framework that is integrated with [DeepEval](https://docs.confident-ai.com/). For more information on running and utilizing evaluations in CowabungaAI, please see the [Evals README](legacy/cowabunga_evals/README.md).
 
 ### Flavors
 
@@ -167,9 +171,9 @@ Each of the CowabungaAI components can also be run individually outside of a Kub
 
 **_Then_** refer to the linked READMEs for each individual sub-directory's local development instructions.
 
-- [SDK](src/leapfrogai_sdk/README.md)[^2]
-- [API](packages/api/README.md)[^3]
-- [UI](packages/ui/README.md)[^3]
+- [SDK](legacy/cowabunga_sdk/README.md) (Rust crate: `rust/crates/sdk/`)[^2]
+- [API](packages/api/README.md) (Rust source: `rust/crates/api/`)[^3]
+- [UI](packages/ui/README.md) (Rust source: `rust/crates/ui/`)[^3]
 - [LLaMA C++ Python](packages/llama-cpp-python/README.md)
 - [vLLM](packages/vllm/README.md)
 - [Turso](packages/turso/README.md)
@@ -180,7 +184,7 @@ Each of the CowabungaAI components can also be run individually outside of a Kub
 
 [^2]: The SDK is not a functionally independent unit, and only becomes a functional unit when combined and packaged with the API and Backends as a dependency.
 
-[^3]: Please be aware that the API and UI have artifacts under 2 sub-directories. The sub-directories related to `packages/` are focused on the Zarf packaging and Helm charts, whereas the sub-directories related to `src/` contains the actual source code and development instructions.
+[^3]: Please be aware that the API and UI have artifacts under 2 sub-directories. The sub-directories under `packages/` are focused on the Zarf packaging and Helm charts, whereas `rust/crates/api/` and `rust/crates/ui/` contain the actual Rust source code.
 
 ## Contributing
 
@@ -193,6 +197,7 @@ When submitting an issue or opening a PR, please first ensure that you have sear
 **Want to support CowabungaAI?** [Become a sponsor](https://github.com/sponsors/awdemos)
 
 CowabungaAI is free forever, but your sponsorship helps us:
+
 - Fix bugs faster
 - Add new features
 - Maintain compatibility with new models
