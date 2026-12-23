@@ -1,0 +1,57 @@
+# Public prebuilt images from ghcr.io (no login required).
+#
+# Quickstart (starts API, WebUI, and a zero-GPU echo model backend):
+#   docker compose -f compose.ghcr.yaml up -d
+# Open http://localhost:3000 and sign in with COWABUNGA_API_KEY from your .env file,
+# or the local default cb-local-compose-operator-key-4f9d2c7e (loopback-only port).
+#
+# To use a real OpenAI-compatible model server instead of the echo backend (e.g. Ollama on host):
+# create a .env file next to this file with:
+#   COWABUNGA_API_KEY=<strong random key>
+#   COWABUNGA_GRPC_MODELS=
+#   COWABUNGA_MODEL=qwen2.5
+#   COWABUNGA_MODEL_BASE_URL=http://host.docker.internal:11434/v1
+# On Linux also add host.docker.internal mapping or use the host LAN/bridge IP.
+
+services:
+  repeater:
+    image: ghcr.io/awdemos/cowabungaai/repeater:latest
+    environment:
+      REPEATER_BIND: "0.0.0.0:50051"
+    restart: unless-stopped
+
+  api:
+    image: ghcr.io/awdemos/cowabungaai/cowabunga-api:latest
+    depends_on:
+      - repeater
+    environment:
+      COWABUNGA_BIND: "0.0.0.0:8080"
+      COWABUNGA_DEV_MODE: "0"
+      TURSO_URL: "/data/cowabunga.db"
+      COWABUNGA_API_KEY: "${COWABUNGA_API_KEY:-cb-local-compose-operator-key-4f9d2c7e}"
+      COWABUNGA_MODEL: "${COWABUNGA_MODEL:-echo-backend}"
+      # Plain ${VAR-...} keeps an intentionally empty override empty so HTTP mode can take over.
+      COWABUNGA_GRPC_MODELS: "${COWABUNGA_GRPC_MODELS-echo-backend=http://repeater:50051}"
+      COWABUNGA_MODEL_BASE_URL: "${COWABUNGA_MODEL_BASE_URL:-}"
+      COWABUNGA_MODEL_API_KEY: "${COWABUNGA_MODEL_API_KEY:-qwen4}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - cowabunga-data:/data
+    restart: unless-stopped
+
+  ui:
+    image: ghcr.io/awdemos/cowabungaai/cowabunga-ui:latest
+    depends_on:
+      - api
+    environment:
+      COWABUNGA_UI_BIND: "0.0.0.0:3000"
+      COWABUNGA_API_BASE_URL: "http://api:8080"
+      DEFAULT_MODEL: "${COWABUNGA_MODEL:-echo-backend}"
+      COWABUNGA_UI_ALLOWED_HOSTS: "localhost,127.0.0.1"
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+
+volumes:
+  cowabunga-data: {}

@@ -22,6 +22,7 @@ Optional deployment paths include OCI containers on Chainguard base images, Helm
 - [HTTP API](#http-api)
 - [WebUI](#webui)
 - [macOS Sidecars (Vision, Embeddings, Voice, Sandbox)](#macos-sidecars-vision-embeddings-voice-sandbox)
+- [Prebuilt Docker Images (GHCR)](#prebuilt-docker-images-ghcr)
 - [Containers and Chainguard Images](#containers-and-chainguard-images)
 - [Helm and Zarf Deployment (Optional)](#helm-and-zarf-deployment-optional)
 - [Repository Layout](#repository-layout)
@@ -380,6 +381,89 @@ For Mac Studio (Apple Silicon) deployments running native `llama-server` instanc
 | `3443` | HTTPS proxy | `https_proxy.py` TLS reverse proxy to `127.0.0.1:3000` for secure-context browser mic and PWA. |
 
 See `scripts/macos-sidecars/README.md` for setup, model downloads, and safe `bootout`/`bootstrap` reload procedures (`reload_agents.py`). On LAN networks, allow the Mac's subnet in `pf` or use loopback only.
+
+## Prebuilt Docker Images (GHCR)
+
+Official container images are built automatically from `main` and version tags and published to the GitHub Container Registry (GHCR). Packages are public, anonymous pulls work without `docker login`, and images are multi-arch native builds (`linux/amd64` on `ubuntu-latest` and `linux/arm64` on `ubuntu-24.04-arm`).
+
+Published public images:
+
+- `ghcr.io/awdemos/cowabungaai/cowabunga-api`: Rust OpenAI-compatible API (runs libSQL migrations automatically on startup).
+- `ghcr.io/awdemos/cowabungaai/cowabunga-ui`: Rust WebUI (`/login` API-key login, chat, settings, and Passkeys on HTTPS or localhost).
+- `ghcr.io/awdemos/cowabungaai/api-migrations`: standalone migration runner binary for containerized/Kubernetes deployments.
+- `ghcr.io/awdemos/cowabungaai/repeater`: tiny native Rust gRPC echo model backend (~14 MB, zero GPU) useful for smoke-testing a deployment end to end.
+
+Available tags: `latest` (rolling multi-arch `main`), full commit SHA tags (immutable per-commit reference), single-arch `amd64` and `arm64` convenience tags, and version tags matching `v*` Git tags such as `v2026.12.23`. Every push/tag build runs native container smoke tests on each architecture before publishing, signs image digests with keyless Sigstore cosign (GitHub OIDC), generates SPDX SBOMs, and attaches SBOM attestations. Version-tag builds also create a GitHub Release with pull instructions, SBOM files, and SHA-256 checksums.
+
+### Quickstart with prebuilt images (zero GPU, echo model included)
+
+`compose.ghcr.yaml` in this repository starts API, WebUI, and the echo gRPC backend from public GHCR images. Ports bind to loopback `127.0.0.1` only.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/awdemos/cowabungaai/main/compose.ghcr.yaml
+docker compose -f compose.ghcr.yaml up -d
+# Podman users: podman-compose -f compose.ghcr.yaml up -d
+```
+
+Open `http://localhost:3000` and sign in with `cb-local-compose-operator-key-4f9d2c7e` (the local demo default key in `compose.ghcr.yaml`). Set `COWABUNGA_API_KEY` in a `.env` file next to `compose.ghcr.yaml` to override it, or for any shared deployment. Send any chat message: the `repeater` backend echoes your prompt back so you can verify the whole stack end to end without a GPU.
+
+To use a real model server (Ollama on your host, llama.cpp, vLLM, or any OpenAI-compatible HTTP endpoint), create a `.env` file next to `compose.ghcr.yaml`:
+
+```bash
+COWABUNGA_API_KEY=<strong random key>
+COWABUNGA_GRPC_MODELS=
+COWABUNGA_MODEL=qwen2.5
+COWABUNGA_MODEL_BASE_URL=http://host.docker.internal:11434/v1
+```
+
+Then run `docker compose -f compose.ghcr.yaml up -d` again. Setting `COWABUNGA_GRPC_MODELS` to an empty value switches the API from the bundled echo backend to the OpenAI-compatible HTTP endpoint in `COWABUNGA_MODEL_BASE_URL`.
+
+### Direct `docker run` (without compose)
+
+```bash
+docker pull ghcr.io/awdemos/cowabungaai/cowabunga-api:latest
+docker pull ghcr.io/awdemos/cowabungaai/cowabunga-ui:latest
+docker network create cowabunga-net
+docker volume create cowabunga-data
+
+docker run -d --name cowabunga-api --network cowabunga-net \
+  -p 127.0.0.1:8080:8080 \
+  -e COWABUNGA_BIND=0.0.0.0:8080 \
+  -e COWABUNGA_DEV_MODE=0 \
+  -e TURSO_URL=/data/cowabunga.db \
+  -e COWABUNGA_API_KEY=<strong random key> \
+  -e COWABUNGA_MODEL_BASE_URL=http://host.docker.internal:11434/v1 \
+  -e COWABUNGA_MODEL=qwen2.5 \
+  -v cowabunga-data:/data \
+  ghcr.io/awdemos/cowabungaai/cowabunga-api:latest
+
+docker run -d --name cowabunga-ui --network cowabunga-net \
+  -p 127.0.0.1:3000:3000 \
+  -e COWABUNGA_UI_BIND=0.0.0.0:3000 \
+  -e COWABUNGA_API_BASE_URL=http://cowabunga-api:8080 \
+  ghcr.io/awdemos/cowabungaai/cowabunga-ui:latest
+```
+
+On Linux hosts without Docker Desktop `host.docker.internal` magic, pass `--add-host=host.docker.internal:host-gateway` (or use the host's LAN/bridge IP) for `docker run` commands.
+
+### Verifying image signatures and SBOMs
+
+Install [cosign](https://github.com/sigstore/cosign) and verify any tag or digest from the public repo (no secret key needed):
+
+```bash
+IMG=ghcr.io/awdemos/cowabungaai/cowabunga-api:latest
+cosign verify \
+  --certificate-identity-regexp "https://github.com/awdemos/cowabungaai/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  "$IMG"
+cosign verify-attestation \
+  --type spdxjson \
+  --certificate-identity-regexp "https://github.com/awdemos/cowabungaai/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  "$IMG" > /dev/null
+```
+
+Releases publish the matching SPDX SBOM JSON files and `sha256sums.txt` as release assets. Rebuilding locally with `packages/api/Dockerfile`, `packages/ui/Dockerfile`, and `Dockerfile.migrations` (or Zarf/Helm charts) remains available when you want custom base pins or GPU model packages; see [Containers and Chainguard Images](#containers-and-chainguard-images).
 
 ## Containers and Chainguard Images
 
