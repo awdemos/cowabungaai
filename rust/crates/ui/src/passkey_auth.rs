@@ -907,6 +907,7 @@ pub async fn register_start(State(cfg): State<Arc<AppCfg>>, req: Request) -> Res
     {
         pk.insert("rpId".to_string(), json!(rp_id));
     }
+    enforce_discoverable_registration_options(&mut options);
 
     let flow_id = new_flow_id();
     insert_pending_reg(
@@ -1118,5 +1119,46 @@ pub async fn delete_passkey(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Could not delete passkey"}),
         ),
+    }
+}
+
+pub(crate) fn enforce_discoverable_registration_options(options: &mut Value) {
+    if let Some(pk) = options.get_mut("publicKey").and_then(Value::as_object_mut) {
+        let sel = pk
+            .entry("authenticatorSelection".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(obj) = sel.as_object_mut() {
+            obj.insert("requireResidentKey".to_string(), Value::Bool(true));
+            obj.insert(
+                "residentKey".to_string(),
+                Value::String("required".to_string()),
+            );
+            obj.insert(
+                "userVerification".to_string(),
+                Value::String("required".to_string()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod passkey_resident_option_tests {
+    use super::*;
+
+    #[test]
+    fn registration_options_require_resident_and_uv() {
+        let mut opts = json!({"publicKey": {"rpId": "localhost", "authenticatorSelection": {"requireResidentKey": false, "userVerification": "preferred"}}});
+        enforce_discoverable_registration_options(&mut opts);
+        let sel = &opts["publicKey"]["authenticatorSelection"];
+        assert_eq!(sel["requireResidentKey"], json!(true));
+        assert_eq!(sel["residentKey"], json!("required"));
+        assert_eq!(sel["userVerification"], json!("required"));
+
+        let mut bare = json!({"publicKey": {}});
+        enforce_discoverable_registration_options(&mut bare);
+        assert_eq!(
+            bare["publicKey"]["authenticatorSelection"]["requireResidentKey"],
+            json!(true)
+        );
     }
 }

@@ -1312,12 +1312,13 @@ pub async fn create_chat_completion(
             .as_ref()
             .map(schema_for_response_format)
             .unwrap_or_else(|| json!({"type": "object"}));
-        let val = match run_unary_routed(&state, &auth, &body, &trace_ctx).await {
+        let mut val = match run_unary_routed(&state, &auth, &body, &trace_ctx).await {
             Ok(v) => v,
             Err(UnaryRunErr::QueueTimeout) => return Ok(queue_timeout_response()),
             Err(UnaryRunErr::Api(e)) => return Err(e),
         };
         if check_strict_response(&val, &schema).is_ok() {
+            val["schema_validated"] = json!(true);
             return Ok(Json(val).into_response());
         }
 
