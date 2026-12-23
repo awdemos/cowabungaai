@@ -103,7 +103,9 @@ impl ChatCompletionRequest {
                 "too many messages (maximum {MAX_MESSAGES})"
             )));
         }
+        self.validate_tools_and_tool_choice()?;
         let mut total_chars = 0usize;
+        let mut total_image_url_chars = 0usize;
         for message in &self.messages {
             match message.role.as_str() {
                 "system" | "developer" | "user" | "assistant" | "tool" => {}
@@ -115,6 +117,114 @@ impl ChatCompletionRequest {
                 }
             }
             total_chars = total_chars.saturating_add(message.content_as_string().chars().count());
+            if message.role == "tool" {
+                if let Some(content) = &message.content {
+                    if !content.is_string() {
+                        return Err(ApiError::InvalidRequest(
+                            "tool message content must be a string".to_string(),
+                        ));
+                    }
+                }
+            }
+            if let Some(Value::Array(parts)) = &message.content {
+                if parts.len() > MAX_CONTENT_PARTS {
+                    return Err(ApiError::InvalidRequest(format!(
+                        "message content array may contain at most {MAX_CONTENT_PARTS} parts"
+                    )));
+                }
+                for part in parts {
+                    let Some(obj) = part.as_object() else {
+                        return Err(ApiError::InvalidRequest(
+                            "content parts must be objects".to_string(),
+                        ));
+                    };
+                    match obj.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if obj.get("text").and_then(Value::as_str).is_none() {
+                                return Err(ApiError::InvalidRequest(
+                                    "text content part requires a string 'text' field".to_string(),
+                                ));
+                            }
+                        }
+                        Some("image_url") => {
+                            let url = obj
+                                .get("image_url")
+                                .and_then(|v| v.get("url"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    ApiError::InvalidRequest(
+                                        "image_url content part requires image_url.url string"
+                                            .to_string(),
+                                    )
+                                })?;
+                            if !is_valid_image_url(url) {
+                                return Err(ApiError::InvalidRequest(
+                                    "image_url must be a data:image/png;base64, data:image/jpeg;base64, or data:image/webp;base64, URL up to 8000000 chars, or an http(s) URL up to 2048 chars"
+                                        .to_string(),
+                                ));
+                            }
+                            total_image_url_chars =
+                                total_image_url_chars.saturating_add(url.chars().count());
+                            if total_image_url_chars > MAX_TOTAL_IMAGE_URL_CHARS {
+                                return Err(ApiError::InvalidRequest(
+                                    "total image URL characters exceed maximum budget".to_string(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(ApiError::InvalidRequest(
+                                "unsupported content part type; expected 'text' or 'image_url'"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(v) = message.extra.get("tool_calls").filter(|v| !v.is_null()) {
+                let Some(arr) = v.as_array() else {
+                    return Err(ApiError::InvalidRequest(
+                        "message tool_calls must be an array".to_string(),
+                    ));
+                };
+                if arr.len() > MAX_TOOL_CALLS {
+                    return Err(ApiError::InvalidRequest(format!(
+                        "message tool_calls may contain at most {MAX_TOOL_CALLS} items"
+                    )));
+                }
+                for tc in arr {
+                    let valid = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty() && id.chars().count() <= 128)
+                        && tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .is_some_and(is_safe_function_name)
+                        && tc
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.chars().count() <= 16000);
+                    if !valid {
+                        return Err(ApiError::InvalidRequest(
+                            "each tool_call requires id (1..128 chars) and function with safe name and arguments string (<=16000 chars)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = message.extra.get("tool_call_id").filter(|v| !v.is_null()) {
+                if !v
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128)
+                {
+                    return Err(ApiError::InvalidRequest(
+                        "tool_call_id must be a non-empty string of at most 128 characters"
+                            .to_string(),
+                    ));
+                }
+            }
         }
         if total_chars > MAX_PROMPT_CHARS {
             return Err(ApiError::InvalidRequest(
@@ -185,6 +295,92 @@ impl ChatCompletionRequest {
         }
         Ok(())
     }
+
+    fn validate_tools_and_tool_choice(&self) -> Result<(), ApiError> {
+        if let Some(v) = self.extra.get("tools").filter(|v| !v.is_null()) {
+            let Some(arr) = v.as_array() else {
+                return Err(ApiError::InvalidRequest(
+                    "tools must be an array".to_string(),
+                ));
+            };
+            if arr.len() > MAX_TOOLS {
+                return Err(ApiError::InvalidRequest(format!(
+                    "tools may contain at most {MAX_TOOLS} items"
+                )));
+            }
+            for item in arr {
+                let valid = item
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(is_safe_function_name);
+                if !valid {
+                    return Err(ApiError::InvalidRequest(
+                        "each tool must be an object with function.name matching [A-Za-z0-9_-]{1,64}"
+                            .to_string(),
+                    ));
+                }
+            }
+            let size = serde_json::to_string(v)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX);
+            if size > MAX_TOOLS_BYTES {
+                return Err(ApiError::InvalidRequest(format!(
+                    "tools serialized size must not exceed {MAX_TOOLS_BYTES} bytes"
+                )));
+            }
+        }
+        if let Some(v) = self.extra.get("tool_choice").filter(|v| !v.is_null()) {
+            let ok = match v {
+                Value::String(s) => matches!(s.as_str(), "auto" | "none" | "required"),
+                Value::Object(_) => {
+                    v.get("type").and_then(Value::as_str) == Some("function")
+                        && v.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .is_some_and(is_safe_function_name)
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(ApiError::InvalidRequest(
+                    "tool_choice must be \"auto\", \"none\", \"required\", or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_TOOLS: usize = 16;
+pub const MAX_TOOLS_BYTES: usize = 65_536;
+pub const MAX_TOOL_CALLS: usize = 16;
+pub const MAX_CONTENT_PARTS: usize = 16;
+pub const MAX_TOTAL_IMAGE_URL_CHARS: usize = 24_000_000;
+
+fn is_safe_function_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_image_url(url: &str) -> bool {
+    for prefix in [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+    ] {
+        if url.starts_with(prefix) {
+            return url.chars().count() <= 8_000_000;
+        }
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return url.chars().count() <= 2048;
+    }
+    false
 }
 
 fn is_valid_function_call(value: &Value) -> bool {
@@ -376,5 +572,100 @@ mod extra_sampling_tests {
         assert!(validate_with(json!({"seed": 4294967295u64})).is_ok());
         assert!(validate_with(json!({"seed": -1})).is_err());
         assert!(validate_with(json!({"seed": 4294967296u64})).is_err());
+    }
+
+    fn validate_body(body: Value) -> Result<(), ApiError> {
+        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.validate()
+    }
+
+    #[test]
+    fn tools_and_tool_choice_validation_rules() {
+        let good_tool = json!({"type": "function", "function": {"name": "calc_1-x", "parameters": {"type": "object"}}});
+        assert!(validate_with(json!({"tools": [good_tool]})).is_ok());
+        assert!(validate_with(json!({"tools": [], "tool_choice": "auto"})).is_ok());
+        assert!(validate_with(json!({"tool_choice": "required"})).is_ok());
+        assert!(
+            validate_with(json!({"tool_choice": {"type": "function", "function": {"name": "f"}}}))
+                .is_ok()
+        );
+        assert!(validate_with(json!({"tool_choice": Value::Null})).is_ok());
+
+        assert!(validate_with(json!({"tools": "nope"})).is_err());
+        let too_many = (0..17)
+            .map(|_| json!({"type": "function", "function": {"name": "f"}}))
+            .collect::<Vec<_>>();
+        assert!(validate_with(json!({"tools": too_many})).is_err());
+        for bad_tool in [
+            json!({"function": {"name": ""}}),
+            json!({"function": {"name": "has space"}}),
+            json!({"function": {"name": "a".repeat(65)}}),
+            json!({"function": {}}),
+            json!("not-object"),
+        ] {
+            assert!(validate_with(json!({"tools": [bad_tool]})).is_err());
+        }
+        for bad_choice in [
+            json!("sometimes"),
+            json!(1),
+            json!({"type": "function", "function": {"name": "bad name"}}),
+            json!({"type": "other", "function": {"name": "ok"}}),
+        ] {
+            assert!(validate_with(json!({"tool_choice": bad_choice})).is_err());
+        }
+        let oversized = "x".repeat(70_000);
+        assert!(
+            validate_with(json!({"tools": [{"type": "function", "function": {"name": "f", "description": oversized}}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tool_messages_tool_calls_and_multimodal_validation() {
+        let ok = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}
+            ]
+        });
+        assert!(validate_body(ok).is_ok());
+
+        let http_img = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
+        });
+        assert!(validate_body(http_img).is_ok());
+
+        for bad_messages in [
+            json!([{"role": "tool", "tool_call_id": "c1", "content": {"x": 1}}]),
+            json!([{"role": "tool", "tool_call_id": 123, "content": "ok"}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [{"id": "", "function": {"name": "f", "arguments": ""}}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "function": {"name": "bad name", "arguments": ""}}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "x".repeat(16001)}}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": "bad"}]),
+            json!([{"role": "user", "content": [{"type": "text"}]}]),
+            json!([{"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "x"}}]}]),
+            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/gif;base64,AAAA"}}]}]),
+            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "javascript:alert(1)"}}]}]),
+            json!([{"role": "user", "content": (0..17).map(|_| json!({"type": "text", "text": "a"})).collect::<Vec<_>>()}]),
+        ] {
+            assert!(
+                validate_body(json!({"model": "m", "messages": bad_messages})).is_err(),
+                "expected rejection"
+            );
+        }
+
+        let big_http = format!("https://example.com/{}", "a".repeat(3000));
+        assert!(
+            validate_body(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": big_http.clone()}}]}
+                ]
+            }))
+            .is_err()
+        );
     }
 }

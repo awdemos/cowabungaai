@@ -26,6 +26,11 @@ pub fn migrations() -> Vec<Migration> {
             sql: include_str!("../../../migrations/refinery/V2__reconcile_assistant_table.sql")
                 .to_string(),
         },
+        Migration {
+            version: "3".to_string(),
+            name: "webui_pack2".to_string(),
+            sql: include_str!("../../../migrations/refinery/V3__webui_pack2.sql").to_string(),
+        },
     ]
 }
 

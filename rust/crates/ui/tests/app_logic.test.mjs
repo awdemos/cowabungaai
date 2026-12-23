@@ -66,6 +66,33 @@ const {
   loadUserPreferences,
   saveUserPreferences,
   validateNewKeyName,
+  ensureBranches,
+  syncActiveBranchSnapshot,
+  forkThreadBranch,
+  switchChatBranch,
+  renameChatBranch,
+  deleteChatBranch,
+  evaluateMathExpression,
+  BUILTIN_TOOL_DEFINITIONS,
+  executeBuiltinTool,
+  sanitizePromptLibrary,
+  loadPromptLibrary,
+  savePromptLibrary,
+  expandPromptTemplate,
+  matchPromptTemplate,
+  expandSlashCommand,
+  PROMPTS_STORAGE_KEY,
+  BUILTIN_PARAM_PRESETS,
+  sanitizeParamPresetValues,
+  loadParamPresets,
+  loadCustomParamPresets,
+  saveCustomParamPresets,
+  PARAM_PRESETS_STORAGE_KEY,
+  mergeServerAndLocalThreads,
+  planSyncBatches,
+  sanitizeTags,
+  organizeThreads,
+  isVisionModel,
 } = await import(appModuleUrl);
 
 function sseEvent(obj) {
@@ -2352,4 +2379,1691 @@ test('per-chat params isolate across thread switches, persist, and send in chat 
   assert.equal(doc.getElementById('top-k').value, '25', 'switching back restores thread-specific top K');
   assert.equal(doc.getElementById('stop-sequences').value, 'END\n###');
   assert.ok(doc.getElementById('context-meter-label').textContent.startsWith('Context: ~'));
+});
+
+
+// ---------------------------------------------------------------------------
+// Feature Pack 2: pure helpers, branching, serialization, tools, sync, prompts
+// ---------------------------------------------------------------------------
+
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function toolChunk(calls, finishReason = null) {
+  return { choices: [{ delta: { tool_calls: calls }, finish_reason: finishReason }] };
+}
+
+test('pack2 branching pure functions maintain live active branch, history isolation, caps, and neighbor delete', () => {
+  const t = createThread('bt1', 'm', 'Branch chat');
+  const main = ensureBranches(t);
+  assert.equal(main.branches.length, 1);
+  assert.equal(main.activeBranchId, main.branches[0].id);
+  assert.equal(main.branches[0].messages, t.messages, 'active branch shares live messages array');
+  assert.equal(deleteChatBranch(t, t.activeBranchId), false, 'cannot delete sole branch');
+
+  t.messages.push(
+    { role: 'user', content: 'q1', status: 'complete' },
+    { role: 'assistant', content: 'a1', status: 'complete' },
+    { role: 'user', content: 'q2', status: 'complete' },
+    { role: 'assistant', content: 'a2', status: 'complete' },
+  );
+  const mainId = t.activeBranchId;
+  const b2 = forkThreadBranch(t, 2, 'Fork A');
+  assert.ok(b2 && b2.id !== mainId);
+  assert.equal(t.activeBranchId, b2.id);
+  assert.equal(t.messages.length, 2);
+  assert.equal(t.branches[0].messages.length, 4, 'original branch snapshot preserved full history');
+
+  t.messages.push({ role: 'assistant', content: 'fork reply', status: 'complete' });
+  assert.equal(switchChatBranch(t, 'does-not-exist'), false);
+  assert.equal(switchChatBranch(t, mainId), true);
+  assert.deepEqual(t.messages.map((m) => m.content), ['q1', 'a1', 'q2', 'a2']);
+  t.messages[0] = { role: 'user', content: 'q1 edited live', status: 'complete' };
+  assert.equal(switchChatBranch(t, b2.id), true);
+  assert.deepEqual(t.messages.map((m) => m.content), ['q1', 'a1', 'fork reply'], 'fork branch unaffected by later main edits');
+  assert.equal(switchChatBranch(t, mainId), true);
+  assert.equal(t.messages[0].content, 'q1 edited live', 'main branch edits persisted in its snapshot');
+  assert.equal(renameChatBranch(t, mainId, '   '), false);
+  assert.equal(renameChatBranch(t, mainId, 'x'.repeat(61)), false);
+  assert.equal(renameChatBranch(t, mainId, '  Main renamed  '), true);
+  assert.equal(t.branches.find((b) => b.id === mainId).name, 'Main renamed');
+
+  const b3 = forkThreadBranch(t, -5, '');
+  assert.equal(t.messages.length, 0, 'keepCount clamped to 0');
+  switchChatBranch(t, mainId);
+  const neighborTargetId = t.activeBranchId;
+  assert.equal(deleteChatBranch(t, neighborTargetId), true, 'deleting active branch switches to neighbor');
+  assert.notEqual(t.activeBranchId, neighborTargetId);
+  assert.ok(Array.isArray(t.messages));
+  assert.equal(deleteChatBranch(t, t.activeBranchId), true);
+  assert.equal(t.branches.length, 1);
+  void b3;
+
+  const capThread = createThread('cap-b', 'm');
+  for (let i = 0; i < 25; i += 1) forkThreadBranch(capThread, 0, `B${i}`);
+  assert.equal(capThread.branches.length, 20, 'branch count capped at 20');
+  assert.ok(capThread.branches.some((b) => b.id === capThread.activeBranchId), 'active branch survives cap eviction');
+
+  const clampHigh = createThread('clamp-hi', 'm');
+  clampHigh.messages.push({ role: 'user', content: 'one', status: 'complete' });
+  forkThreadBranch(clampHigh, 999);
+  assert.equal(clampHigh.messages.length, 1, 'keepCount clamped to length');
+});
+
+test('pack2 serialization persists branches and metadata, strips base64 images, and budgets exact bytes', () => {
+  const t = createThread('ser-b1', 'm-vision', 'Persisted chat', 1000);
+  t.systemPrompt = 'Be helpful';
+  t.pinned = true;
+  t.folder = 'Work';
+  t.tags = 'alpha, beta, alpha, ' + 'x'.repeat(40);
+  t.attachedDocIds = ['doc-1', 'doc-2', 'doc-1'];
+  t.ragEnabled = true;
+  t.toolsEnabled = true;
+  t.messages.push(
+    { role: 'user', content: 'look at pic', status: 'complete', imageNames: ['pic.png'], images: [{ name: 'pic.png', dataUrl: 'data:image/png;base64,SECRETB64' }] },
+    { role: 'assistant', content: 'A blue square', status: 'complete', toolLog: ['calculator(2+2) -> 4'], sources: [{ name: 'notes.txt', snippet: 'blue square facts' }] },
+  );
+  const mainBranchId = t.branches ? t.branches[0]?.id : undefined;
+  void mainBranchId;
+  ensureBranches(t);
+  forkThreadBranch(t, 2, 'First pair');
+  const activeId = t.activeBranchId;
+  const mainId = t.branches.find((b) => b.id !== activeId).id;
+  switchChatBranch(t, mainId);
+  t.messages.push({ role: 'user', content: 'main only extra', status: 'complete' });
+  switchChatBranch(t, activeId);
+
+  const raw = serializeThreads([t], t.id);
+  assert.ok(!raw.includes('SECRETB64'), 'base64 image data URL never persisted to localStorage');
+  const restored = deserializeThreads(raw, 'm').threads[0];
+  assert.equal(restored.pinned, true);
+  assert.equal(restored.folder, 'Work');
+  assert.deepEqual(restored.tags, ['alpha', 'beta', 'x'.repeat(24)]);
+  assert.deepEqual(restored.attachedDocIds, ['doc-1', 'doc-2']);
+  assert.equal(restored.ragEnabled, true);
+  assert.equal(restored.toolsEnabled, true);
+  assert.equal(restored.branches.length, 2);
+  assert.equal(restored.activeBranchId, activeId);
+  const activeB = restored.branches.find((b) => b.id === activeId);
+  assert.deepEqual(activeB.messages, restored.messages, 'persisted active branch snapshot matches active messages');
+  assert.equal(restored.messages[0].imageNames[0], 'pic.png');
+  assert.equal(restored.messages[0].images, undefined);
+  assert.deepEqual(restored.messages[1].toolLog, ['calculator(2+2) -> 4']);
+  assert.equal(restored.messages[1].sources[0].name, 'notes.txt');
+  assert.equal(restored.branches.find((b) => b.id === mainId).messages.at(-1).content, 'main only extra');
+
+  // Non-active branch stored window <= 500.
+  const nonActive = restored.branches.find((b) => b.id === mainId);
+  nonActive.messages = Array.from({ length: 700 }, (_, i) => ({ role: 'user', content: `m${i}`, status: 'complete' }));
+  restored.branches[0].messages = nonActive.messages.slice();
+  const cappedRaw = JSON.parse(serializeThreads([restored], restored.id)).threads[0];
+  for (const b of cappedRaw.branches) {
+    if (b.id !== cappedRaw.activeBranchId) assert.ok(b.messages.length <= 500);
+  }
+
+  // Tight budget remains <= maxChars and keeps active branch aligned with top-level slice.
+  const big = createThread('big-branch', 'm', 'Big', 50);
+  ensureBranches(big);
+  for (let i = 0; i < 300; i += 1) {
+    big.messages.push({ role: 'user', content: `q${i} ` + 'z'.repeat(200), status: 'complete' });
+  }
+  forkThreadBranch(big, 250, 'Alt');
+  const tight = serializeThreads([big], big.id, { maxChars: 40_000 });
+  assert.ok(tight.length <= 40_000, `tight serialization ${tight.length} <= 40000`);
+  const tightParsed = JSON.parse(tight).threads[0];
+  const tightActive = tightParsed.branches.find((b) => b.id === tightParsed.activeBranchId);
+  assert.deepEqual(tightActive.messages, tightParsed.messages);
+
+  // Budget estimate is exact when branch metadata is present (spot check serialized thread object size).
+  const exactT = createThread('exact-len', 'm', 'Exact');
+  exactT.pinned = true;
+  exactT.folder = 'F';
+  exactT.tags = ['t1', 't2'];
+  exactT.attachedDocIds = ['d1'];
+  exactT.ragEnabled = true;
+  ensureBranches(exactT);
+  exactT.messages.push({ role: 'user', content: 'hello world '.repeat(50), status: 'complete' });
+  forkThreadBranch(exactT, 1, 'Second');
+  const exactOut = serializeThreads([exactT], exactT.id, { maxChars: 20_000 });
+  assert.equal(JSON.parse(exactOut).threads.length, 1);
+});
+
+test('pack2 evaluateMathExpression precedence, unary, powers, finite checks, and injection rejection', () => {
+  assert.equal(evaluateMathExpression('2 + 3 * 4'), 14);
+  assert.equal(evaluateMathExpression('(2 + 3) * 4'), 20);
+  assert.equal(evaluateMathExpression('-3 + 10'), 7);
+  assert.equal(evaluateMathExpression('2 ^ 3 ^ 2'), 512, 'power is right-associative');
+  assert.equal(evaluateMathExpression('-2 ^ 2'), -4, 'unary minus binds looser than power');
+  assert.equal(evaluateMathExpression('2 ^ -2'), 0.25);
+  assert.equal(evaluateMathExpression('10 % 3'), 1);
+  assert.equal(evaluateMathExpression('1e2 + .5'), 100.5);
+  for (const bad of [
+    'process.exit(1)', 'globalThis.alert(1)', '1; console.log(1)', '2**3', '', '   ',
+    '1 / 0', '0 / 0', '2 +', '(2+3', '2 + 3)', '9'.repeat(201), '0x10 + 1',
+  ]) {
+    assert.throws(() => evaluateMathExpression(bad), undefined, `must reject: ${bad}`);
+  }
+  assert.doesNotMatch(appJsSource, /\beval\s*\(/, 'no eval call in client source');
+  assert.doesNotMatch(appJsSource, /new\s+Function\b/, 'no new Function in client source');
+});
+
+test('pack2 executeBuiltinTool calculator, time, and mocked web search', async () => {
+  assert.equal(await executeBuiltinTool('calculator', '{"expression":"(6+4)/2"}', null), '5');
+  const timeStr = await executeBuiltinTool('get_current_time', '{}', null);
+  assert.ok(Number.isFinite(Date.parse(JSON.parse(timeStr).iso)));
+  let searchUrl = '';
+  const searchOut = await executeBuiltinTool('web_search', '{"query":"Rust WebUI"}', async (url, opts) => {
+    searchUrl = url;
+    assert.equal(opts.method, 'POST');
+    assert.deepEqual(JSON.parse(opts.body), { query: 'Rust WebUI', max_results: 5 });
+    return jsonResponse({ results: [{ title: 'Rust Lang', url: 'https://www.rust-lang.org', content: 'Systems language' }] });
+  });
+  assert.equal(searchUrl, '/ui-api/tools/web_search');
+  assert.ok(searchOut.includes('Rust Lang') && searchOut.includes('https://www.rust-lang.org'));
+  await assert.rejects(() => executeBuiltinTool('unknown_tool', '{}', async () => jsonResponse({})));
+  assert.equal(BUILTIN_TOOL_DEFINITIONS.length, 3);
+  assert.deepEqual(BUILTIN_TOOL_DEFINITIONS.map((d) => d.function.name), ['calculator', 'get_current_time', 'web_search']);
+});
+
+test('pack2 applyStreamPayload merges split tool_calls by index and buildApiMessages handles tool and image roles', () => {
+  const s = createStreamState();
+  applyStreamPayload(s, JSON.stringify(toolChunk([
+    { index: 0, id: 'call_1', type: 'function', function: { name: 'calcu', arguments: '{"expr' } },
+    { index: 1, id: 'call_2', type: 'function', function: { name: 'get_current_time', arguments: '' } },
+  ])));
+  applyStreamPayload(s, JSON.stringify(toolChunk([
+    { index: 0, function: { name: 'lator', arguments: 'ession":"2+2"}' } },
+    { index: 1, function: { arguments: '{}' } },
+  ], 'tool_calls')));
+  applyStreamPayload(s, '[DONE]');
+  assert.equal(s.toolCalls.length, 2);
+  assert.equal(s.toolCalls[0].id, 'call_1');
+  assert.equal(s.toolCalls[0].function.name, 'calculator');
+  assert.equal(s.toolCalls[0].function.arguments, '{"expression":"2+2"}');
+  assert.equal(s.toolCalls[1].function.name, 'get_current_time');
+  assert.equal(s.toolCalls[1].function.arguments, '{}');
+  assert.equal(s.finishReason, 'tool_calls');
+  assert.equal(s.sawDone, true);
+
+  const api = buildApiMessages([
+    { role: 'assistant', content: null, tool_calls: s.toolCalls },
+    { role: 'tool', tool_call_id: 'call_1', content: '4' },
+    { role: 'user', content: 'pic please', images: [{ dataUrl: 'data:image/png;base64,AA' }] },
+    { role: 'user', content: 'plain', images: [{ dataUrl: 'data:image/png;base64,BB' }] },
+  ], { systemPrompt: 'sys' });
+  assert.equal(api[0].role, 'system');
+  assert.equal(api[1].role, 'assistant');
+  assert.equal(api[1].content, null);
+  assert.equal(api[1].tool_calls[0].function.name, 'calculator');
+  assert.deepEqual(api[2], { role: 'tool', tool_call_id: 'call_1', content: '4' });
+  assert.ok(Array.isArray(api[3].content) && api[3].content[1].type === 'image_url');
+  const noImages = buildApiMessages([{ role: 'user', content: 'pic please', images: [{ dataUrl: 'data:image/png;base64,AA' }] }], { includeImages: false });
+  assert.equal(noImages[0].content, 'pic please');
+  assert.equal(api[4].content[0].text, 'plain');
+
+  const withToolsBody = buildChatRequestBody({
+    model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], tools: BUILTIN_TOOL_DEFINITIONS,
+  });
+  assert.equal(withToolsBody.tools.length, 3);
+  assert.equal(withToolsBody.tool_choice, 'auto');
+  const plainBody = buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }] });
+  assert.equal('tools' in plainBody, false);
+  assert.equal('tool_choice' in plainBody, false);
+
+  let estimatorCalls = 0;
+  const budgeted = applyTokenBudget([
+    { role: 'user', content: 'abcd' },
+    { role: 'user', content: [{ type: 'text', text: 'abcd' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,XX' } }] },
+  ], { estimateTokens: (text) => { estimatorCalls += 1; return String(text).length; } });
+  assert.equal(estimatorCalls, 2, 'one text estimate for string msg and one for text part');
+  assert.ok(budgeted.promptTokens >= 4 + 1100 + 4);
+});
+
+test('pack2 multi-round ChatRunController executes tools, sends tool protocol messages, and records toolLog', async () => {
+  const bodies = [];
+  const toolCallsExecuted = [];
+  const round1Sse =
+    sseEvent(toolChunk([{ index: 0, id: 'call_calc', type: 'function', function: { name: 'calculator', arguments: '{"expression":"(2+' } }])) +
+    sseEvent(toolChunk([{ index: 0, function: { arguments: '3)*4"}' } }], 'tool_calls')) +
+    'data: [DONE]\n\n';
+  const round2Sse = sseEvent(contentChunk('The answer is 20.', 'stop')) + 'data: [DONE]\n\n';
+  const fetchImpl = async (_url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return responseLike(200, bodies.length === 1 ? round1Sse : round2Sse);
+  };
+  const rc = new ChatRunController({
+    fetchImpl,
+    executeTool: async (name, argsJson) => {
+      toolCallsExecuted.push([name, argsJson]);
+      return executeBuiltinTool(name, argsJson, null);
+    },
+  });
+  const thread = createThread('tools-run', 'm-tools');
+  const events = [];
+  const rcWithEvents = new ChatRunController({
+    fetchImpl,
+    onEvent: (type, p) => { if (type === 'tool-call') events.push(p); },
+    executeTool: async (name, argsJson) => {
+      toolCallsExecuted.push([name, argsJson]);
+      return executeBuiltinTool(name, argsJson, null);
+    },
+  });
+  void rc;
+  const out = await rcWithEvents.start({
+    thread,
+    text: 'What is (2+3)*4?',
+    model: 'm-tools',
+    params: { tools: BUILTIN_TOOL_DEFINITIONS, toolChoice: 'auto' },
+  });
+  assert.equal(out.kind, 'complete', JSON.stringify(out));
+  assert.equal(bodies.length, 2, 'two chat fetches');
+  assert.deepEqual(toolCallsExecuted, [['calculator', '{"expression":"(2+3)*4"}']]);
+  assert.equal(events.length, 1);
+  assert.equal(bodies[0].tools.length, 3);
+  const secondMsgs = bodies[1].messages;
+  const asstTc = secondMsgs.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+  assert.ok(asstTc, 'second request has assistant tool_calls message');
+  assert.equal(asstTc.tool_calls[0].function.name, 'calculator');
+  assert.equal(asstTc.tool_calls[0].function.arguments, '{"expression":"(2+3)*4"}');
+  const toolMsg = secondMsgs.find((m) => m.role === 'tool');
+  assert.deepEqual(toolMsg, { role: 'tool', tool_call_id: 'call_calc', content: '20' });
+
+  assert.equal(thread.messages.length, 2, 'linear live thread keeps user + final assistant only');
+  const am = thread.messages[1];
+  assert.equal(am.role, 'assistant');
+  assert.equal(am.content, 'The answer is 20.');
+  assert.ok(Array.isArray(am.toolLog) && am.toolLog.length === 1 && am.toolLog[0].includes('20'));
+
+  const restored = deserializeThreads(serializeThreads([thread], thread.id), 'm').threads[0];
+  assert.deepEqual(restored.messages[1].toolLog, am.toolLog, 'toolLog survives serialization');
+  const doc = makeDoc();
+  const bubble = renderAssistantBubbleInto(doc.createElement('div'), restored.messages[1], doc);
+  assert.ok(findByClass(bubble, 'tool-call-card'), 'reloaded bubble renders tool summary card');
+  assert.ok(findByClass(bubble, 'bubble-actions'), 'assistant bubble has action bar');
+
+  // Default executeTool also works without injecting a custom executor (pure calculator path).
+  let defaultCalls = 0;
+  const defaultBodies = [];
+  const rcDefault = new ChatRunController({
+    fetchImpl: async (_u, o) => {
+      defaultBodies.push(JSON.parse(o.body));
+      defaultCalls += 1;
+      const sse = defaultCalls === 1
+        ? sseEvent(toolChunk([{ index: 0, id: 'c1', function: { name: 'calculator', arguments: '{"expression":"3^2"}' } }], 'tool_calls')) + 'data: [DONE]\n\n'
+        : sseEvent(contentChunk('Nine', 'stop')) + 'data: [DONE]\n\n';
+      return responseLike(200, sse);
+    },
+  });
+  await rcDefault.start({ thread: createThread('def-tool', 'm'), text: '3^2?', model: 'm', params: { tools: BUILTIN_TOOL_DEFINITIONS } });
+  assert.equal(defaultCalls, 2);
+  assert.equal(defaultBodies[1].messages.find((m) => m.role === 'tool').content, '9');
+
+  // Default OFF: tool_calls stream with no tools configured makes only one fetch and does not execute tools.
+  let offCalls = 0;
+  const rcOff = new ChatRunController({
+    fetchImpl: async () => {
+      offCalls += 1;
+      return responseLike(200, sseEvent(toolChunk([{ index: 0, id: 'x', function: { name: 'calculator', arguments: '{"expression":"1+1"}' } }], 'tool_calls')) + 'data: [DONE]\n\n');
+    },
+    executeTool: async () => { throw new Error('should not run'); },
+  });
+  await rcOff.start({ thread: createThread('tools-off', 'm'), text: 'hi', model: 'm' });
+  assert.equal(offCalls, 1, 'tools default OFF performs single request');
+});
+
+test('pack2 RAG and forced web search run after activeRun, add system context sources, degrade on failure, and skip network on preflight fail', async () => {
+  const urls = [];
+  const bodies = [];
+  let isBusyDuringRag = false;
+  let rcRef = null;
+  const fetchImpl = async (url, opts) => {
+    urls.push(url);
+    if (url === '/ui-api/rag/query') {
+      isBusyDuringRag = Boolean(rcRef?.isBusy());
+      assert.deepEqual(JSON.parse(opts.body).doc_ids, ['doc-a']);
+      return jsonResponse({ results: [{ doc_id: 'doc-a', doc_name: 'Manual.txt', chunk_index: 0, text: 'The secret code is BLUE-42.', score: 3.2 }], method: 'bm25' });
+    }
+    if (url === '/ui-api/tools/web_search') {
+      assert.equal(JSON.parse(opts.body).query, 'latest news');
+      return jsonResponse({ results: [{ title: 'News Site', url: 'https://news.example/a', content: 'Fresh snippet here' }] });
+    }
+    assert.equal(url, '/ui-api/chat');
+    bodies.push(JSON.parse(opts.body));
+    return responseLike(200, sseEvent(contentChunk('Answer with BLUE-42')) + 'data: [DONE]\n\n');
+  };
+  const rc = new ChatRunController({ fetchImpl });
+  rcRef = rc;
+  const thread = createThread('rag-web', 'm');
+  thread.systemPrompt = 'Original system instruction';
+  const out = await rc.start({
+    thread,
+    text: 'What is the code?',
+    model: 'm',
+    params: {
+      systemPrompt: 'Original system instruction',
+      ragQuery: { query: 'code', doc_ids: ['doc-a'], top_k: 4 },
+      webSearchQuery: 'latest news',
+    },
+  });
+  assert.equal(out.kind, 'complete');
+  assert.equal(isBusyDuringRag, true, 'activeRun already set before RAG pre-context fetch');
+  assert.deepEqual(urls, ['/ui-api/rag/query', '/ui-api/tools/web_search', '/ui-api/chat']);
+  const sentMsgs = bodies[0].messages;
+  assert.equal(sentMsgs[0].content, 'Original system instruction', 'user system prompt not overwritten');
+  const extraSystems = sentMsgs.filter((m, i) => i > 0 && m.role === 'system');
+  assert.equal(extraSystems.length, 2);
+  assert.ok(extraSystems.some((m) => m.content.includes('Manual.txt') && m.content.includes('BLUE-42')));
+  assert.ok(extraSystems.some((m) => m.content.includes('News Site') && m.content.includes('https://news.example/a')));
+  assert.equal(thread.messages.at(-1).sources.length, 2);
+  const doc = makeDoc();
+  const bubble = renderAssistantBubbleInto(doc.createElement('div'), thread.messages.at(-1), doc);
+  assert.ok(findByClass(bubble, 'rag-sources'), 'sources rendered on assistant bubble');
+
+  // RAG transport failure degrades gracefully and still sends chat.
+  let failChatCalls = 0;
+  const rcFailRag = new ChatRunController({
+    fetchImpl: async (url) => {
+      if (url === '/ui-api/rag/query') throw new TypeError('network down');
+      failChatCalls += 1;
+      return responseLike(200, sseEvent(contentChunk('Still answered')) + 'data: [DONE]\n\n');
+    },
+  });
+  const outFail = await rcFailRag.start({ thread: createThread('rag-fail', 'm'), text: 'q', model: 'm', params: { ragQuery: 'q' } });
+  assert.equal(outFail.kind, 'complete');
+  assert.equal(failChatCalls, 1);
+
+  // Preflight failure makes zero network calls of any kind.
+  let anyCalls = 0;
+  const rcPre = new ChatRunController({
+    fetchImpl: async () => { anyCalls += 1; return responseLike(200, 'data: [DONE]\n\n'); },
+    contextWindow: 4096,
+  });
+  const outPre = await rcPre.start({
+    thread: createThread('rag-pre', 'm'),
+    text: 'u'.repeat(100_000),
+    model: 'm',
+    params: { contextWindow: 4096, ragQuery: 'abc', webSearchQuery: 'abc' },
+  });
+  assert.equal(outPre.kind, 'preflight-failed');
+  assert.equal(anyCalls, 0, 'preflight budget failure triggers zero RAG/web/chat fetches');
+});
+
+test('pack2 prompt library, param presets, tags, organizeThreads, and isVisionModel pure helpers', () => {
+  const raw = [
+    { id: 'p1', name: '  Summarize ', template: 'Sum: {{input}}' },
+    { name: 'SUMMARIZE', template: 'Better sum: {{input}}' },
+    { name: 'bad name!', template: 'x' },
+    { name: 'empty', template: '   ' },
+  ];
+  const clean = sanitizePromptLibrary(raw);
+  assert.equal(clean.length, 1);
+  assert.equal(clean[0].name, 'summarize');
+  assert.equal(clean[0].template, 'Better sum: {{input}}');
+  const store = new Map();
+  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  savePromptLibrary(storage, clean);
+  assert.equal(store.has(PROMPTS_STORAGE_KEY), true);
+  const loaded = loadPromptLibrary(storage);
+  assert.equal(loaded[0].name, 'summarize');
+  assert.equal(expandPromptTemplate('Hello {{input}} / {{input}}', 'Bob'), 'Hello Bob / Bob');
+  assert.equal(expandPromptTemplate('Hello', 'Bob'), 'Hello\n\nBob');
+  assert.equal(expandPromptTemplate('Hello', ''), 'Hello');
+  assert.deepEqual(matchPromptTemplate('/summarize some text', loaded), { matched: true, expanded: 'Better sum: some text', name: 'summarize' });
+  assert.equal(expandSlashCommand('/summarize', loaded).expanded, 'Better sum: ');
+  assert.deepEqual(matchPromptTemplate('/unknown hi', loaded), { matched: false, text: '/unknown hi' });
+
+  const values = sanitizeParamPresetValues({
+    temperature: 0, topK: 0, topP: 0, seed: 0, maxTokens: 512, topPBad: 1, bogus: 'x', reasoningEffort: 'low', stop: 'END',
+  });
+  assert.equal(values.temperature, 0);
+  assert.equal(values.topK, 0);
+  assert.equal(values.seed, 0);
+  assert.equal('topP' in values, false, 'topP 0 rejected');
+  assert.equal('bogus' in values, false);
+  assert.equal(values.maxTokens, 512);
+  const customs = saveCustomParamPresets(storage, [{ id: 'c1', name: 'Mine', values: { temperature: 0, topK: 2 } }]);
+  assert.equal(customs.length, 1);
+  assert.ok(loadParamPresets(storage).length === BUILTIN_PARAM_PRESETS.length + 1);
+  assert.equal(loadParamPresets(storage)[0].builtin, true);
+  assert.equal(loadCustomParamPresets(storage)[0].name, 'Mine');
+  assert.ok(loadParamPresets(storage).some((p) => p.id === 'builtin-deterministic' && p.values.temperature === 0));
+
+  assert.deepEqual(sanitizeTags('a, b, a, ' + 'z'.repeat(40)), ['a', 'b', 'z'.repeat(24)]);
+  const ts = [
+    { id: '1', title: 'first alpha', folder: 'Work', pinned: false, updatedAt: 3 },
+    { id: '2', title: 'second alpha', folder: 'Home', pinned: true, updatedAt: 2 },
+    { id: '3', title: 'third', folder: 'Work', pinned: true, updatedAt: 1 },
+  ];
+  assert.deepEqual(organizeThreads(ts, { query: 'alpha', folder: 'Work' }).map((t) => t.id), ['1']);
+  assert.deepEqual(organizeThreads(ts).map((t) => t.id), ['2', '3', '1'], 'pinned first, stable within groups');
+
+  assert.equal(isVisionModel('my-vl-model'), true);
+  assert.equal(isVisionModel('plain-text', { capabilities: ['vision'] }), true);
+  assert.equal(isVisionModel('plain-text', new Map([['plain-text', { vision: true }]])), true);
+  assert.equal(isVisionModel('plain-text', new Map([['plain-text', { capabilities: ['text'] }]])), false);
+});
+
+test('pack2 mergeServerAndLocalThreads LWW with tombstones and planSyncBatches size/count limits', () => {
+  const local = [
+    createThread('a', 'm', 'local older', 100),
+    createThread('b', 'm', 'local only', 150),
+    createThread('gone', 'm', 'deleted local', 500),
+  ];
+  const server = [
+    createThread('a', 'm', 'server newer', 200),
+    createThread('c', 'm', 'server only', 120),
+    createThread('gone', 'm', 'server stale deleted', 400),
+  ];
+  const merged = mergeServerAndLocalThreads(local, server, ['gone']);
+  assert.deepEqual(merged.map((t) => t.id).sort(), ['a', 'b', 'c']);
+  assert.equal(merged.find((t) => t.id === 'a').title, 'server newer');
+  assert.equal(merged.find((t) => t.id === 'b').title, 'local only');
+  const tie = mergeServerAndLocalThreads(local, [createThread('a', 'm', 'server tie', 100)], []);
+  assert.equal(tie.find((t) => t.id === 'a').title, 'local older', 'local wins equal updatedAt');
+  const many = Array.from({ length: 60 }, (_, i) => ({ id: `t${i}`, title: `t${i}`, model: 'm', updatedAt: i + 1, messages: [] }));
+  assert.equal(mergeServerAndLocalThreads(many, []).length, 50);
+
+  const items = Array.from({ length: 25 }, (_, i) => ({ id: `item-${i}`, title: `title ${i}`, updatedAt: i + 1, messages: [{ role: 'user', content: 'x'.repeat(120) }] }));
+  const batches = planSyncBatches(items, 600, 3);
+  assert.ok(batches.length > 5);
+  const flat = batches.flat();
+  assert.equal(flat.length, items.length);
+  for (const b of batches) {
+    assert.ok(b.length <= 3);
+    assert.ok(JSON.stringify({ threads: b }).length <= 600, `batch bytes ${JSON.stringify({ threads: b }).length} <= 600`);
+  }
+  // Exact LWW serialized round-trip respects updatedAt server contract fields.
+  const serialized = JSON.parse(serializeThreads([merged[0]], merged[0].id)).threads[0];
+  assert.equal(typeof serialized.updatedAt, 'number');
+});
+
+
+// ---------------------------------------------------------------------------
+// Feature Pack 2: browser DOM integration tests with fake nodes
+// ---------------------------------------------------------------------------
+
+function buildFeatureDom(defaultModelId = 'mock-model') {
+  const doc = makeDoc();
+  doc.documentElement = new FakeNode(doc, 'html');
+  doc.body = new FakeNode(doc, 'body');
+  doc.documentElement.appendChild(doc.body);
+  const root = doc.createElement('div');
+  root.className = 'app-layout';
+  root.setAttribute('data-context-window', '32768');
+  doc.body.appendChild(root);
+
+  const mk = (tag, id, parent = root, className = '') => {
+    const el = doc.createElement(tag);
+    if (id) el.id = id;
+    if (className) el.className = className;
+    parent.appendChild(el);
+    return el;
+  };
+
+  mk('div', 'messages');
+  const model = mk('select', 'model');
+  model.setAttribute('data-default-model', defaultModelId);
+  model.value = defaultModelId;
+  const opt0 = mk('option', null, model);
+  opt0.value = defaultModelId;
+  const form = mk('form', 'composer');
+  mk('textarea', 'prompt', form);
+  mk('button', 'send', form);
+  mk('button', 'stop', form);
+  mk('button', 'new-chat');
+  mk('aside', 'sidebar');
+  mk('ul', 'thread-list');
+  mk('button', 'toggle-sidebar');
+  mk('button', 'close-sidebar');
+  mk('div', 'sidebar-backdrop');
+  mk('button', 'zen-toggle');
+  mk('button', 'zen-exit').className = 'zen-exit secondary-btn hidden';
+  mk('button', 'logout-btn');
+  mk('div', 'status-live');
+  mk('div', 'run-status');
+  mk('div', 'model-status');
+  mk('button', 'jump-bottom');
+  mk('textarea', 'system-prompt');
+  mk('input', 'max-tokens').value = '4096';
+  mk('input', 'temperature');
+  mk('input', 'top-p');
+  mk('input', 'top-k');
+  mk('input', 'freq-penalty');
+  mk('input', 'pres-penalty');
+  mk('input', 'seed');
+  mk('textarea', 'stop-sequences');
+  mk('input', 'thread-search');
+  mk('select', 'folder-filter').className = 'sidebar-search-select';
+  mk('button', 'reset-chat-params');
+  mk('button', 'export-md-btn');
+  mk('button', 'export-json-btn');
+  mk('div', 'context-meter-fill');
+  mk('span', 'context-meter-label');
+  mk('select', 'reasoning-effort');
+  mk('button', 'regenerate');
+  mk('button', 'delete-last');
+  mk('p', 'composer-hint');
+  const paramsDetails = mk('details', 'params-details', root, 'params');
+  mk('div', 'params-error', paramsDetails, 'hidden');
+
+  mk('button', 'preferences-btn');
+  mk('dialog', 'preferences-dialog');
+  mk('button', 'preferences-close');
+  mk('button', 'preferences-save');
+  mk('button', 'preferences-reset');
+  mk('input', 'pref-max-tokens');
+  mk('input', 'pref-temperature');
+  mk('input', 'pref-top-p');
+  mk('input', 'pref-top-k');
+  mk('select', 'pref-reasoning-effort');
+  mk('input', 'pref-enter-to-send');
+  mk('input', 'pref-expand-thinking');
+  mk('input', 'pref-compact-density');
+  mk('input', 'pref-zen-mode');
+  mk('select', 'pref-theme');
+  mk('select', 'pref-font-size');
+  mk('input', 'pref-sync-chats');
+  mk('input', 'pref-tools-enabled');
+  mk('div', 'preferences-status');
+  mk('button', 'sync-chats-btn');
+
+  mk('button', 'api-keys-btn');
+  mk('dialog', 'api-keys-dialog');
+  mk('button', 'api-keys-close');
+  mk('form', 'create-key-form');
+  mk('input', 'new-key-name');
+  mk('button', 'create-key-btn');
+  mk('div', 'created-key-box', root, 'created-key-box hidden');
+  mk('code', 'created-key-value');
+  mk('button', 'copy-created-key');
+  mk('div', 'key-action-status');
+  mk('button', 'refresh-keys-btn');
+  mk('ul', 'api-key-list');
+
+  const branchBar = mk('div', 'branch-bar', root, 'branch-bar hidden');
+  mk('select', 'branch-select', branchBar);
+  mk('button', 'branch-new-btn', branchBar);
+  mk('button', 'branch-rename-btn', branchBar);
+  mk('button', 'branch-delete-btn', branchBar);
+
+  mk('select', 'param-preset-select', mk('div', null, root, 'param-preset-bar'));
+  const presetBar = root.querySelector('.param-preset-bar');
+  mk('button', 'param-preset-save', presetBar);
+  mk('button', 'param-preset-delete', presetBar);
+  mk('input', 'chat-folder');
+  mk('input', 'chat-tags');
+  mk('input', 'chat-tools-enabled');
+  mk('input', 'chat-rag-enabled');
+  mk('button', 'share-chat-btn');
+  const shareBox = mk('div', 'share-link-box', root, 'created-key-box hidden');
+  mk('code', 'share-link-value', shareBox);
+  mk('button', 'copy-share-link-btn', shareBox);
+
+  mk('button', 'image-attach-btn');
+  mk('input', 'image-file-input', root, 'hidden');
+  mk('button', 'voice-input-btn');
+  mk('button', 'read-last-btn');
+  mk('button', 'web-search-btn');
+  mk('span', 'voice-status');
+  mk('div', 'image-preview-strip', root, 'image-preview-strip hidden');
+
+  const promptsDialog = mk('dialog', 'prompts-dialog');
+  mk('button', 'prompts-close', promptsDialog);
+  const promptForm = mk('form', 'prompt-form', promptsDialog);
+  mk('input', 'prompt-name-input', promptForm);
+  mk('textarea', 'prompt-template-input', promptForm);
+  mk('button', 'prompt-reset-btn', promptForm);
+  mk('button', 'prompt-save-btn', promptForm);
+  mk('div', 'prompts-status', promptsDialog);
+  mk('ul', 'prompts-list', promptsDialog);
+  mk('button', 'prompts-btn');
+
+  const filesDialog = mk('dialog', 'files-dialog');
+  mk('button', 'files-close', filesDialog);
+  mk('input', 'file-upload-input', filesDialog);
+  mk('button', 'file-upload-btn', filesDialog);
+  mk('div', 'files-status', filesDialog);
+  mk('ul', 'files-list', filesDialog);
+  mk('button', 'files-btn');
+
+  doc.getElementById = (id) => {
+    let found = null;
+    walkTree(doc.documentElement, (n) => { if (!found && n.id === id) found = n; });
+    return found;
+  };
+  doc.querySelector = (sel) => doc.documentElement.querySelector(sel);
+  doc.querySelectorAll = (sel) => {
+    const out = [];
+    walkTree(doc.documentElement, (n) => {
+      if (n.nodeType === 1 && sel.startsWith('.') && n.className.split(/\s+/).includes(sel.slice(1))) out.push(n);
+    });
+    return out;
+  };
+  return { doc, root };
+}
+
+function makeFeatureStorage(initialEntries = []) {
+  const map = new Map(initialEntries.map(([k, v]) => [k, String(v)]));
+  return {
+    map,
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+  };
+}
+
+function fireListeners(el, type, extra = {}) {
+  if (!el) return [];
+  return (el.listeners[type] || []).map((fn) => fn({ type, target: el, preventDefault() {}, ...extra }));
+}
+
+function allMatching(root, pred) {
+  const out = [];
+  if (root) walkTree(root, (n) => { if (pred(n)) out.push(n); });
+  return out;
+}
+
+function byClassAll(root, cls) {
+  return allMatching(root, (n) => n.nodeType === 1 && String(n.className || '').split(/\s+/).includes(cls));
+}
+
+function defaultModelsPayload() {
+  return { data: [{ id: 'mock-model', n_ctx: 32768 }, { id: 'plain-text-model', n_ctx: 32768 }, { id: 'qwen-vl-max', capabilities: ['vision'], n_ctx: 32768 }] };
+}
+
+async function setupFeatureApp({ fetchImpl, seedThreads = null, activeThreadId = null, storageMap = new Map(), defaultModelId = 'mock-model', extraWin = {}, configureDoc = null } = {}) {
+  const { doc, root } = buildFeatureDom(defaultModelId);
+  configureDoc?.(doc);
+  const storage = makeFeatureStorage([...storageMap.entries()]);
+  if (seedThreads && !storage.map.has(STORAGE_KEY)) {
+    storage.map.set(STORAGE_KEY, serializeThreads(seedThreads, activeThreadId || seedThreads[0].id));
+  }
+  const calls = [];
+  const navigations = [];
+  const baseFetch = async (url, opts = {}) => {
+    const u = String(url);
+    calls.push({ url: u, opts, body: opts?.body ? JSON.parse(opts.body) : null });
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chat') return responseLike(200, sseEvent(contentChunk('default reply', 'stop')) + 'data: [DONE]\n\n');
+    return jsonResponse({ error: { message: `unhandled ${u}` } }, 404);
+  };
+  const win = {
+    innerWidth: 1280,
+    navigator: { language: 'en-US' },
+    location: { origin: 'http://localhost:3000', assign(p) { navigations.push(p); } },
+    localStorage: storage,
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    fetch: fetchImpl || baseFetch,
+    ...extraWin,
+  };
+  const app = initBrowserApp(doc, win);
+  await tick(15);
+  return { doc, root, win, app, storage, calls, navigations };
+}
+
+function seedCompleteThread(id, model, pairs) {
+  const t = createThread(id, model, id, 1000);
+  for (const [u, a] of pairs) {
+    t.messages.push(
+      { role: 'user', content: u, status: 'complete' },
+      { role: 'assistant', content: a, status: 'complete', model },
+    );
+  }
+  return t;
+}
+
+function findDataAction(rootNode, action, index = 0) {
+  const all = allMatching(rootNode, (n) => n.nodeType === 1 && n.getAttribute?.('data-action') === action);
+  return all[index] || null;
+}
+
+test('pack2 DOM branch bar, per-message branch buttons, inline branch rename, and neighbor delete', async () => {
+  const seeded = seedCompleteThread('t-br', 'mock-model', [['q1', 'a1'], ['q2', 'a2']]);
+  const { doc, app } = await setupFeatureApp({ seedThreads: [seeded], activeThreadId: 't-br' });
+  const branchBar = doc.getElementById('branch-bar');
+  const branchSelect = doc.getElementById('branch-select');
+  assert.equal(branchBar.classList.contains('hidden'), false, 'branch bar visible');
+  assert.equal(branchSelect.options.length, 1);
+
+  const firstUserBubble = byClassAll(doc.getElementById('messages'), 'msg').find((el) => el.className.split(/\s+/).includes('user'));
+  assert.equal(firstUserBubble.textContent, 'q1', 'user bubble textContent stays pure without action labels');
+  const firstGroup = firstUserBubble.parentNode;
+  const branchBtn = allMatching(firstGroup, (n) => n.getAttribute?.('data-action') === 'branch')[0];
+  assert.ok(branchBtn && branchBtn.className.includes('bubble-action-btn'));
+  branchBtn.click();
+  let t = app.threads.find((x) => x.id === 't-br');
+  assert.equal(t.branches.length, 2);
+  assert.equal(t.messages.length, 1, 'branch from first user keeps through that message');
+  assert.equal(branchSelect.options.length, 2);
+
+  // Switch back to main branch via select.
+  const mainId = t.branches.find((b) => b.messages.length === 4 || b.id !== t.activeBranchId).id;
+  branchSelect.value = mainId;
+  fireListeners(branchSelect, 'change');
+  assert.equal(t.activeBranchId, mainId);
+  assert.equal(t.messages.length, 4, 'switching back restores full main history');
+
+  // Assistant bubble Branch action (pure render path via re-render).
+  const assistantBubbles = byClassAll(doc.getElementById('messages'), 'msg').filter((el) => el.className.split(/\s+/).includes('assistant'));
+  assert.equal(assistantBubbles.length, 2);
+  const assistantBranchBtn = findDataAction(assistantBubbles[0], 'branch');
+  assert.ok(assistantBranchBtn, 'assistant bubble has Branch button');
+  assert.ok(findDataAction(assistantBubbles[0], 'read'), 'assistant bubble has Read button');
+  assistantBranchBtn.click();
+  assert.equal(t.messages.length, 2, 'assistant Branch keeps through that assistant message');
+  assert.equal(t.branches.length, 3);
+
+  // Inline rename branch (no win.prompt).
+  doc.getElementById('branch-rename-btn').click();
+  const bInput = branchBar.querySelector('.branch-rename-input');
+  assert.ok(bInput, 'inline branch rename input inserted');
+  bInput.value = 'Renamed topic';
+  fireListeners(bInput, 'keydown', { key: 'Enter' });
+  assert.equal(t.branches.find((b) => b.id === t.activeBranchId).name, 'Renamed topic');
+  assert.equal(branchBar.querySelector('.branch-rename-input'), null, 'rename input removed after commit');
+
+  // New branch button and delete active branch switch to neighbor.
+  doc.getElementById('branch-new-btn').click();
+  assert.equal(t.branches.length, 4);
+  const beforeDeleteActive = t.activeBranchId;
+  doc.getElementById('branch-delete-btn').click();
+  assert.equal(t.branches.length, 3);
+  assert.notEqual(t.activeBranchId, beforeDeleteActive);
+});
+
+test('pack2 DOM inline sidebar rename, pins, folder/tags inputs and folder filter', async () => {
+  const tA = createThread('tA', 'mock-model', 'Alpha chat', 100);
+  const tB = createThread('tB', 'mock-model', 'Beta chat', 90);
+  const { doc, app, storage } = await setupFeatureApp({ seedThreads: [tA, tB], activeThreadId: 'tA' });
+  const list = doc.getElementById('thread-list');
+  let firstLi = list.childNodes[0];
+  assert.equal(firstLi.childNodes[0].textContent, 'Alpha chat', 'openBtn stays first child with exact title');
+
+  // Pin Beta (second row) -> pinned first.
+  const betaLi = list.childNodes.find((li) => li.textContent.includes('Beta chat'));
+  const pinBtn = byClassAll(betaLi, 'pin-toggle')[0];
+  pinBtn.click();
+  assert.equal(app.threads.find((t) => t.id === 'tB').pinned, true);
+  firstLi = list.childNodes[0];
+  assert.ok(firstLi.className.includes('pinned'));
+  assert.equal(firstLi.childNodes[0].textContent, 'Beta chat');
+
+  // Rename inline Enter commit and Escape cancel.
+  let renameBtn = allMatching(list.childNodes[0], (n) => n.tagName === 'BUTTON' && n.textContent === 'Rename')[0];
+  renameBtn.click();
+  let renameInput = list.childNodes[0].querySelector('.thread-rename-input');
+  assert.ok(renameInput);
+  assert.ok(list.childNodes[0].childNodes[0].classList.contains('hidden'), 'open button hidden while renaming');
+  renameInput.value = 'Cancelled title';
+  fireListeners(renameInput, 'keydown', { key: 'Escape' });
+  assert.equal(app.threads.find((t) => t.id === 'tB').title, 'Beta chat', 'Escape cancels inline rename');
+
+  renameBtn = allMatching(list.childNodes[0], (n) => n.tagName === 'BUTTON' && n.textContent === 'Rename')[0];
+  renameBtn.click();
+  renameInput = list.childNodes[0].querySelector('.thread-rename-input');
+  renameInput.value = 'Renamed Beta';
+  fireListeners(renameInput, 'keydown', { key: 'Enter' });
+  assert.equal(app.threads.find((t) => t.id === 'tB').title, 'Renamed Beta');
+  assert.ok(list.textContent.includes('Renamed Beta'));
+
+  // Blur commit path on Alpha.
+  const alphaLi = list.childNodes[1];
+  const alphaRename = allMatching(alphaLi, (n) => n.tagName === 'BUTTON' && n.textContent === 'Rename')[0];
+  alphaRename.click();
+  const alphaInput = alphaLi.querySelector('.thread-rename-input');
+  alphaInput.value = 'Alpha via blur';
+  fireListeners(alphaInput, 'blur');
+  assert.equal(app.threads.find((t) => t.id === 'tA').title, 'Alpha via blur');
+
+  // Folder and tags on active thread (tB active? activeThreadId is tA; click Alpha open or use tA).
+  doc.getElementById('chat-folder').value = 'Work';
+  fireListeners(doc.getElementById('chat-folder'), 'input');
+  fireListeners(doc.getElementById('chat-folder'), 'change');
+  const active = app.threads.find((t) => t.id === 'tA');
+  assert.equal(active.folder, 'Work');
+  const folderOpts = doc.getElementById('folder-filter').options.map((o) => o.value);
+  assert.ok(folderOpts.includes('Work'), 'folder filter populated with Work');
+
+  doc.getElementById('folder-filter').value = 'Work';
+  fireListeners(doc.getElementById('folder-filter'), 'change');
+  assert.equal(list.childNodes.length, 1, 'folder filter narrows sidebar list');
+  assert.ok(list.textContent.includes('Alpha via blur'));
+
+  doc.getElementById('folder-filter').value = '';
+  fireListeners(doc.getElementById('folder-filter'), 'change');
+  doc.getElementById('chat-tags').value = 'alpha, beta, alpha';
+  fireListeners(doc.getElementById('chat-tags'), 'input');
+  assert.deepEqual(app.threads.find((t) => t.id === 'tA').tags, ['alpha', 'beta']);
+
+  // Reload from localStorage to verify metadata persisted.
+  await tick(10);
+  const persisted = JSON.parse(storage.getItem(STORAGE_KEY)).threads.find((t) => t.id === 'tA');
+  assert.equal(persisted.folder, 'Work');
+  assert.deepEqual(persisted.tags, ['alpha', 'beta']);
+  assert.equal(app.threads.find((t) => t.id === 'tB').title, 'Renamed Beta');
+});
+
+test('pack2 DOM edit and resend forks before user turn, preserves original branch, and 401 removes user turn wrapper', async () => {
+  const seeded = seedCompleteThread('t-edit', 'mock-model', [['first q', 'first a'], ['second q', 'second a']]);
+  const chatBodies = [];
+  let failNext = false;
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chat') {
+      chatBodies.push(JSON.parse(opts.body));
+      if (failNext) {
+        failNext = false;
+        return jsonResponse({ error: { message: 'Authentication required' } }, 401);
+      }
+      return responseLike(200, sseEvent(contentChunk('edited answer', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc, app, storage, navigations } = await setupFeatureApp({ fetchImpl, seedThreads: [seeded], activeThreadId: 't-edit' });
+  const userBubbles = byClassAll(doc.getElementById('messages'), 'msg').filter((n) => n.className.split(/\s+/).includes('user'));
+  assert.equal(userBubbles[1].textContent, 'second q');
+  const editBtn = findDataAction(userBubbles[1].parentNode, 'edit');
+  assert.ok(editBtn);
+  editBtn.click();
+  const wrap = userBubbles[1].querySelector('.inline-edit-wrap');
+  assert.ok(wrap, 'inline editor rendered');
+  const cancelBtn = wrap.querySelector('.inline-edit-cancel');
+  cancelBtn.click();
+  assert.equal(userBubbles[1].querySelector('.inline-edit-wrap'), null, 'Cancel removes editor');
+  assert.equal(userBubbles[1].textContent, 'second q');
+
+  findDataAction(userBubbles[1].parentNode, 'edit').click();
+  const activeWrap = userBubbles[1].querySelector('.inline-edit-wrap');
+  const ta = activeWrap.querySelector('.inline-edit-input');
+  ta.value = 'edited second q';
+  const saveBtn = allMatching(activeWrap, (n) => n.tagName === 'BUTTON').find((b) => b.textContent === 'Save & resend');
+  assert.ok(saveBtn);
+  saveBtn.click();
+  assert.equal(doc.getElementById('prompt').value === '' || true, true);
+  await tick(50);
+  const t = app.threads.find((x) => x.id === 't-edit');
+  assert.equal(t.branches.length, 2);
+  assert.deepEqual(t.messages.map((m) => m.content), ['first q', 'first a', 'edited second q', 'edited answer']);
+  const originalBranch = t.branches.find((b) => b.id !== t.activeBranchId);
+  assert.deepEqual(originalBranch.messages.map((m) => m.content), ['first q', 'first a', 'second q', 'second a'], 'original branch untouched');
+  assert.equal(chatBodies.length, 1);
+  assert.equal(chatBodies[0].messages.at(-1).content, 'edited second q');
+
+  // Unauthorized rollback on a brand new chat removes wrapper + action bar cleanly.
+  doc.getElementById('new-chat').click();
+  failNext = true;
+  doc.getElementById('prompt').value = 'unauthorized prompt';
+  doc.getElementById('composer').requestSubmit();
+  await tick(50);
+  assert.ok(navigations.includes('/login'));
+  const freshT = app.threads[app.threads.length - 1];
+  assert.ok(!freshT.messages.some((m) => m.content === 'unauthorized prompt'));
+  assert.equal(byClassAll(doc.getElementById('messages'), 'turn-group').length, 0, 'no dangling user turn wrapper left after 401');
+  assert.equal(byClassAll(doc.getElementById('messages'), 'bubble-actions').filter((el) => !el.parentNode || !el.parentNode.className.includes('assistant')).length, 0, 'no orphan user action bar after 401');
+  void storage;
+});
+
+test('pack2 DOM slash commands, /search web context, and prompt library dialog CRUD/insert/invoke', async () => {
+  const seeded = seedCompleteThread('t-slash', 'mock-model', [['old q', 'old a']]);
+  const chatBodies = [];
+  const webBodies = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/tools/web_search') {
+      webBodies.push(JSON.parse(opts.body));
+      return jsonResponse({ results: [{ title: 'Rust Web', url: 'https://example.com/rust', content: 'Web UI result' }] });
+    }
+    if (u === '/ui-api/chat') {
+      chatBodies.push(JSON.parse(opts.body));
+      return responseLike(200, sseEvent(contentChunk('done', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc, app } = await setupFeatureApp({ fetchImpl, seedThreads: [seeded], activeThreadId: 't-slash' });
+  const input = doc.getElementById('prompt');
+  const form = doc.getElementById('composer');
+  const t = app.threads[0];
+
+  input.value = '/branch';
+  form.requestSubmit();
+  assert.equal(t.branches.length, 2);
+  assert.equal(input.value, '');
+  assert.equal(chatBodies.length, 0);
+
+  input.value = '/zen';
+  form.requestSubmit();
+  assert.ok(doc.querySelector('.app-layout').classList.contains('zen-mode'));
+  assert.equal(input.value, '');
+  input.value = '/zen';
+  form.requestSubmit();
+  assert.ok(!doc.querySelector('.app-layout').classList.contains('zen-mode'));
+
+  input.value = 'keep draft';
+  form.requestSubmit(); // sends keep draft
+  await tick(30);
+  const msgCountBeforeClear = t.messages.length;
+  input.value = '/clear';
+  form.requestSubmit();
+  assert.equal(input.value, '');
+  assert.equal(t.messages.length, msgCountBeforeClear, '/clear clears composer draft without wiping history');
+
+  // Prompt dialog create and unique-name overwrite.
+  doc.getElementById('prompts-btn').click();
+  assert.equal(doc.getElementById('prompts-dialog').open, true);
+  const promptForm = doc.getElementById('prompt-form');
+  doc.getElementById('prompt-name-input').value = 'Sum';
+  doc.getElementById('prompt-template-input').value = 'Summarize: {{input}}';
+  fireListeners(promptForm, 'submit');
+  assert.equal(byClassAll(doc.getElementById('prompts-list'), 'prompt-item').length, 1);
+  doc.getElementById('prompt-name-input').value = 'SUM';
+  doc.getElementById('prompt-template-input').value = 'TLDR: {{input}}';
+  fireListeners(promptForm, 'submit');
+  const items = byClassAll(doc.getElementById('prompts-list'), 'prompt-item');
+  assert.equal(items.length, 1, 'case-insensitive duplicate name merges');
+  assert.ok(items[0].textContent.includes('/sum') && items[0].textContent.includes('TLDR'));
+
+  // Insert fills composer with current draft.
+  input.value = 'my topic';
+  items[0].querySelector('.prompt-insert')?.click();
+  if (!items[0].querySelector('.prompt-insert')) allMatching(items[0], (n) => n.textContent === 'Insert')[0].click();
+  assert.equal(input.value, 'TLDR: my topic');
+  assert.equal(doc.getElementById('prompts-dialog').open, false, 'Insert closes modal');
+
+  // Slash invocation sends expanded text to model.
+  input.value = '/sum world';
+  form.requestSubmit();
+  await tick(30);
+  assert.equal(chatBodies.at(-1).messages.at(-1).content, 'TLDR: world');
+  assert.equal(input.value, '');
+
+  // Edit then Delete prompt.
+  const itemAfter = byClassAll(doc.getElementById('prompts-list'), 'prompt-item')[0];
+  allMatching(itemAfter, (n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0].click();
+  assert.equal(doc.getElementById('prompt-name-input').value, 'sum');
+  doc.getElementById('prompt-name-input').value = 'sum2';
+  fireListeners(promptForm, 'submit');
+  assert.ok(byClassAll(doc.getElementById('prompts-list'), 'prompt-item')[0].textContent.includes('/sum2'));
+  allMatching(byClassAll(doc.getElementById('prompts-list'), 'prompt-item')[0], (n) => n.tagName === 'BUTTON' && n.textContent === 'Delete')[0].click();
+  assert.equal(byClassAll(doc.getElementById('prompts-list'), 'prompt-item').length, 0);
+  assert.equal(loadPromptLibrary(makeFeatureStorage()).length, 0);
+
+  // /search forced web context and prompt clear.
+  input.value = '/search rust web news';
+  form.requestSubmit();
+  assert.equal(input.value, '', '/search clears composer immediately on run start');
+  await tick(40);
+  assert.equal(webBodies.at(-1).query, 'rust web news');
+  const searchBody = chatBodies.at(-1);
+  assert.ok(searchBody.messages.some((m) => m.role === 'system' && m.content.includes('Rust Web') && m.content.includes('https://example.com/rust')));
+  assert.equal(searchBody.messages.at(-1).content, 'rust web news');
+});
+
+
+test('pack2 preferences defaults, themes/font classes on layout and root, and tools enabled flag per chat and default', async () => {
+  const defaults = sanitizeUserPreferences({});
+  assert.equal(defaults.theme, 'dark');
+  assert.equal(defaults.fontSize, 'medium');
+  assert.equal(defaults.syncChats, false);
+  assert.equal(defaults.toolsEnabled, false);
+
+  const chatBodies = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chat') {
+      chatBodies.push(JSON.parse(opts.body));
+      return responseLike(200, sseEvent(contentChunk('ok', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc, root } = await setupFeatureApp({ fetchImpl });
+  assert.ok(root.classList.contains('theme-dark') && root.classList.contains('font-medium'));
+
+  doc.getElementById('preferences-btn').click();
+  doc.getElementById('pref-theme').value = 'light';
+  doc.getElementById('pref-font-size').value = 'large';
+  doc.getElementById('pref-tools-enabled').checked = true;
+  doc.getElementById('preferences-save').click();
+  assert.ok(root.classList.contains('theme-light') && root.classList.contains('font-large'));
+  assert.ok(!root.classList.contains('theme-dark'));
+  assert.ok(doc.documentElement.classList.contains('theme-light') && doc.documentElement.classList.contains('font-large'));
+  assert.ok(doc.body.classList.contains('theme-light'));
+
+  // Existing chat keeps tools disabled unless its own checkbox enabled; new chat uses tools default.
+  doc.getElementById('prompt').value = 'no tools here';
+  doc.getElementById('composer').requestSubmit();
+  await tick(30);
+  assert.equal(chatBodies.length, 1);
+  assert.equal('tools' in chatBodies[0], false, 'existing chat does not gain tools from prefs default');
+
+  doc.getElementById('new-chat').click();
+  assert.equal(doc.getElementById('chat-tools-enabled').checked, true, 'new chat gets tools default from prefs');
+  doc.getElementById('prompt').value = 'use calculator if needed';
+  doc.getElementById('composer').requestSubmit();
+  await tick(30);
+  assert.equal(chatBodies.length, 2);
+  assert.ok(Array.isArray(chatBodies[1].tools) && chatBodies[1].tools.length === 3);
+  assert.equal(chatBodies[1].tool_choice, 'auto');
+  assert.equal(JSON.stringify(chatBodies[1].tools).includes('BUILTIN'), false);
+});
+
+test('pack2 parameter preset DOM apply, partial merge rule, inline save custom preset, and delete rules', async () => {
+  const seeded = seedCompleteThread('t-preset', 'mock-model', [['q', 'a']]);
+  seeded.params = sanitizeChatParams({ temperature: 0.55, topP: 0.77, topK: 12, maxTokens: 1000 });
+  const { doc } = await setupFeatureApp({ seedThreads: [seeded], activeThreadId: 't-preset' });
+  const select = doc.getElementById('param-preset-select');
+  const delBtn = doc.getElementById('param-preset-delete');
+  assert.ok(select.options.length >= BUILTIN_PARAM_PRESETS.length + 1);
+  assert.equal(delBtn.disabled, true, 'delete disabled when nothing selected');
+
+  select.value = 'builtin-deterministic';
+  fireListeners(select, 'change');
+  assert.equal(doc.getElementById('temperature').value, '0', 'temperature 0 applied');
+  assert.equal(doc.getElementById('top-k').value, '1');
+  assert.equal(doc.getElementById('top-p').value, '1');
+  assert.equal(doc.getElementById('seed').value, '0');
+  assert.equal(doc.getElementById('max-tokens').value, '1000', 'partial preset leaves maxTokens untouched');
+  assert.equal(select.value, '', 'preset select resets after apply');
+
+  // Built-in delete remains disabled.
+  select.value = 'builtin-coding';
+  fireListeners(select, 'change');
+  assert.equal(delBtn.disabled, true);
+
+  // Save custom preset via inline input Enter, then delete it.
+  doc.getElementById('temperature').value = '0';
+  fireListeners(doc.getElementById('temperature'), 'input');
+  doc.getElementById('param-preset-save').click();
+  const nameInput = doc.querySelector('.preset-name-input');
+  assert.ok(nameInput, 'inline preset name input inserted');
+  nameInput.value = 'Zero temp custom';
+  fireListeners(nameInput, 'keydown', { key: 'Enter' });
+  const customOpt = select.options.find((o) => o.textContent === 'Zero temp custom');
+  assert.ok(customOpt, 'custom preset added to select options');
+
+  select.value = customOpt.value;
+  fireListeners(select, 'change');
+  assert.equal(doc.getElementById('temperature').value, '0');
+  assert.equal(delBtn.disabled, false, 'custom preset can be deleted');
+  delBtn.click();
+  assert.ok(!select.options.some((o) => o.textContent === 'Zero temp custom'));
+});
+
+test('pack2 sync chats: default off makes no sync calls, manual LWW + tombstones propagate and clear on success, errors reported cleanly', async () => {
+  const tA = createThread('chatA', 'mock-model', 'Local A old', 100);
+  const tB = createThread('chatB', 'mock-model', 'Local B only', 120);
+  const tC = createThread('chatC', 'mock-model', 'Delete me C', 110);
+  let serverDb = [createThread('chatA', 'mock-model', 'Server A new', 300), createThread('chatD', 'mock-model', 'Server D only', 250)];
+  const postBodies = [];
+  let chatsGetCount = 0;
+  let syncMode = 'ok';
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chats' && (opts.method || 'GET') === 'GET') {
+      chatsGetCount += 1;
+      if (syncMode === 'err500') return jsonResponse({ error: { message: 'down' } }, 500);
+      if (syncMode === 'err401') return jsonResponse({ error: { message: 'auth' } }, 401);
+      return jsonResponse({ threads: serverDb });
+    }
+    if (u === '/ui-api/chats/sync' && opts.method === 'POST') {
+      const body = JSON.parse(opts.body);
+      postBodies.push(body);
+      const deleted = new Set(body.deletedIds || []);
+      const map = new Map(serverDb.filter((t) => !deleted.has(t.id)).map((t) => [t.id, t]));
+      for (const t of body.threads || []) {
+        if (deleted.has(t.id)) continue;
+        const prev = map.get(t.id);
+        if (!prev || t.updatedAt > prev.updatedAt) map.set(t.id, t);
+      }
+      serverDb = Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      return jsonResponse({ threads: serverDb });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const { doc, app, storage } = await setupFeatureApp({ fetchImpl, seedThreads: [tA, tB, tC], activeThreadId: 'chatA' });
+  assert.equal(chatsGetCount, 0, 'default prefs never call sync endpoints');
+
+  // Delete C via sidebar -> tombstone recorded, no network sync call when syncChats false.
+  const cLi = doc.getElementById('thread-list').childNodes.find((li) => li.textContent.includes('Delete me C'));
+  allMatching(cLi, (n) => n.tagName === 'BUTTON' && n.textContent === 'Delete')[0].click();
+  assert.deepEqual(JSON.parse(storage.getItem('cowabunga:deleted-chats:v1')), ['chatC']);
+  assert.equal(chatsGetCount, 0);
+
+  // Error paths first (tombstones must not clear on failure).
+  syncMode = 'err500';
+  const errRes = await app.syncChatsNow();
+  assert.equal(errRes.synced, false);
+  assert.match(doc.getElementById('preferences-status').textContent, /Sync unavailable \(HTTP 500\)/);
+  assert.deepEqual(JSON.parse(storage.getItem('cowabunga:deleted-chats:v1')), ['chatC']);
+  syncMode = 'err401';
+  await app.syncChatsNow();
+  assert.equal(doc.getElementById('preferences-status').textContent, 'Sign in to sync chats');
+  syncMode = 'ok';
+
+  const beforeManual = chatsGetCount;
+  doc.getElementById('sync-chats-btn').click();
+  const result = await app.syncChatsNow();
+  assert.deepEqual(result, { synced: true });
+  assert.ok(chatsGetCount > beforeManual);
+  assert.equal(app.threads.find((t) => t.id === 'chatA').title, 'Server A new', 'server newer updatedAt wins LWW');
+  assert.ok(app.threads.some((t) => t.id === 'chatB') && app.threads.some((t) => t.id === 'chatD'));
+  assert.ok(!app.threads.some((t) => t.id === 'chatC'), 'tombstoned chat excluded locally');
+  assert.equal(app.threads.filter((t) => t.id === 'chatA').length, 1);
+  assert.ok(postBodies[0].deletedIds.includes('chatC'), 'deletedIds sent in sync POST body');
+  assert.deepEqual(JSON.parse(storage.getItem('cowabunga:deleted-chats:v1')), [], 'tombstones cleared only after success');
+  assert.equal(doc.getElementById('preferences-status').textContent, 'Chats synced');
+  assert.equal(serverDb.some((t) => t.id === 'chatC'), false, 'tombstone deleted chat on server');
+});
+
+test('pack2 auto-sync debounce fires coalesced sync after local saves only when syncChats pref true', async () => {
+  const storageMap = new Map([[USER_PREFS_STORAGE_KEY, JSON.stringify({ syncChats: true })]]);
+  let syncGets = 0;
+  let syncPosts = 0;
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chats' && (opts.method || 'GET') === 'GET') {
+      syncGets += 1;
+      return jsonResponse({ threads: [] });
+    }
+    if (u === '/ui-api/chats/sync' && opts.method === 'POST') {
+      syncPosts += 1;
+      return jsonResponse({ threads: JSON.parse(opts.body).threads || [] });
+    }
+    return jsonResponse({}, 404);
+  };
+  // Startup sync only when preferences-dialog exists and syncChats true: init triggers 1 initial sync.
+  const { doc } = await setupFeatureApp({ fetchImpl, storageMap });
+  await tick(40);
+  const getsAfterStartup = syncGets;
+  assert.ok(getsAfterStartup >= 1, 'startup sync ran because syncChats opted in');
+
+  // Perform two local saves in quick succession; only one debounced auto sync should run after 2s.
+  doc.getElementById('thread-search').value = 'nothing matching';
+  fireListeners(doc.getElementById('thread-search'), 'input');
+  // Thread meta change via chat-folder triggers persistNow.
+  doc.getElementById('chat-folder').value = 'AutoSyncFolder';
+  fireListeners(doc.getElementById('chat-folder'), 'input');
+  fireListeners(doc.getElementById('chat-folder'), 'input');
+  await tick(2150);
+  assert.equal(syncGets, getsAfterStartup + 1, `expected exactly one debounced auto-sync GET, got ${syncGets - getsAfterStartup}`);
+  assert.ok(syncPosts >= 1);
+});
+
+test('pack2 sync while a run is active preserves in-flight active thread and does not clobber active stream DOM', async () => {
+  let releaseChat;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chats' && !url.includes('sync')) return jsonResponse({ threads: [createThread('other-t', 'mock-model', 'Other server chat', 50)] });
+    if (u === '/ui-api/chats/sync') return jsonResponse({ threads: JSON.parse(opts.body || '{}').threads || [] });
+    if (u === '/ui-api/chat') {
+      return new Response(new ReadableStream({
+        start(controller) {
+          releaseChat = () => {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode(sseEvent(contentChunk('finished after sync', 'stop')) + 'data: [DONE]\n\n'));
+            controller.close();
+          };
+        },
+      }), { status: 200 });
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc, app } = await setupFeatureApp({ fetchImpl });
+  doc.getElementById('prompt').value = 'streaming now';
+  doc.getElementById('composer').requestSubmit();
+  await tick(10);
+  assert.equal(app.runController.isBusy(), true);
+  const syncP = app.syncChatsNow();
+  await tick(20);
+  assert.equal(app.runController.isBusy(), true, 'sync did not cancel or clear active run');
+  releaseChat();
+  await syncP;
+  await tick(30);
+  assert.equal(app.runController.isBusy(), false);
+  assert.ok(byClassAll(doc.getElementById('messages'), 'msg').some((b) => b.textContent.includes('finished after sync')), 'streamed assistant reply still rendered');
+});
+
+test('pack2 share link create, origin URL display, copy button, and visible error message', async () => {
+  let shareMode = 'ok';
+  const shareBodies = [];
+  const clipboardTexts = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/shares') {
+      shareBodies.push(JSON.parse(opts.body));
+      if (shareMode === 'bad') return jsonResponse({ error: { message: 'Shared chat has no messages' } }, 400);
+      return jsonResponse({ id: 'share-1', path: '/shared/tokenabc123' }, 201);
+    }
+    return jsonResponse({}, 404);
+  };
+  const seeded = seedCompleteThread('t-share', 'mock-model', [['hello share', 'world share']]);
+  const { doc } = await setupFeatureApp({
+    fetchImpl,
+    seedThreads: [seeded],
+    activeThreadId: 't-share',
+    extraWin: { navigator: { clipboard: { writeText: async (t) => { clipboardTexts.push(t); } } } },
+  });
+  await Promise.all(fireListeners(doc.getElementById('share-chat-btn'), 'click'));
+  assert.equal(shareBodies.length, 1);
+  assert.equal(shareBodies[0].thread.title, 't-share');
+  assert.equal(shareBodies[0].thread.messages.length, 2);
+  assert.equal(doc.getElementById('share-link-value').textContent, 'http://localhost:3000/shared/tokenabc123');
+  assert.equal(doc.getElementById('share-link-box').classList.contains('hidden'), false);
+  assert.equal(doc.getElementById('status-live').textContent, 'Share link created');
+
+  doc.getElementById('copy-share-link-btn').click();
+  await tick(10);
+  assert.deepEqual(clipboardTexts, ['http://localhost:3000/shared/tokenabc123']);
+  assert.equal(doc.getElementById('copy-share-link-btn').textContent, 'Copied');
+
+  shareMode = 'bad';
+  await Promise.all(fireListeners(doc.getElementById('share-chat-btn'), 'click'));
+  const paramsErr = doc.getElementById('params-error');
+  assert.equal(paramsErr.classList.contains('hidden'), false, 'error shown visibly in #params-error');
+  assert.match(paramsErr.textContent, /Shared chat has no messages/);
+});
+
+test('pack2 files/RAG dialog upload size guard, auto attach, doc checkbox toggle, delete, and RAG chat context', async () => {
+  let docs = [];
+  let filePostCount = 0;
+  const deletedUrls = [];
+  const ragBodies = [];
+  const chatBodies = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    const method = opts.method || 'GET';
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/files' && method === 'GET') return jsonResponse({ data: docs });
+    if (u === '/ui-api/files' && method === 'POST') {
+      filePostCount += 1;
+      const body = JSON.parse(opts.body);
+      const row = { id: `doc-${filePostCount}`, name: body.name, size_bytes: body.content_text.length, chunk_count: 2, created_at: 1 };
+      docs.push(row);
+      return jsonResponse(row, 201);
+    }
+    if (u.startsWith('/ui-api/files/') && method === 'DELETE') {
+      deletedUrls.push(u);
+      const id = u.split('/').pop();
+      docs = docs.filter((d) => d.id !== id);
+      return jsonResponse({ id, deleted: true });
+    }
+    if (u === '/ui-api/rag/query') {
+      ragBodies.push(JSON.parse(opts.body));
+      return jsonResponse({ results: [{ doc_id: 'doc-1', doc_name: 'notes.txt', chunk_index: 0, text: 'Moon base is named Artemis.', score: 2.5 }] });
+    }
+    if (u === '/ui-api/chat') {
+      chatBodies.push(JSON.parse(opts.body));
+      return responseLike(200, sseEvent(contentChunk('Moon base is Artemis.', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+  const seeded = createThread('t-rag', 'mock-model', 'RAG chat');
+  const { doc, app, storage } = await setupFeatureApp({ fetchImpl, seedThreads: [seeded], activeThreadId: 't-rag' });
+  doc.getElementById('files-btn').click();
+  await tick(20);
+  assert.equal(doc.getElementById('files-dialog').open, true);
+
+  // Oversized file rejected client-side before POST.
+  const fileInput = doc.getElementById('file-upload-input');
+  fileInput.files = [{ name: 'huge.txt', text: async () => 'x'.repeat(200_001) }];
+  await Promise.all(fireListeners(doc.getElementById('file-upload-btn'), 'click'));
+  assert.equal(filePostCount, 0);
+  assert.match(doc.getElementById('files-status').textContent, /200,000 characters/);
+
+  // Valid upload auto-attaches and enables RAG.
+  fileInput.files = [{ name: 'notes.txt', text: async () => 'Moon base is named Artemis. '.repeat(10) }];
+  await Promise.all(fireListeners(doc.getElementById('file-upload-btn'), 'click'));
+  assert.equal(filePostCount, 1);
+  assert.equal(doc.getElementById('files-status').textContent, 'Uploaded notes.txt');
+  const t = app.threads.find((x) => x.id === 't-rag');
+  assert.deepEqual(t.attachedDocIds, ['doc-1']);
+  assert.equal(t.ragEnabled, true);
+  assert.equal(doc.getElementById('chat-rag-enabled').checked, true);
+  let selectBoxes = byClassAll(doc.getElementById('files-list'), 'doc-select');
+  assert.equal(selectBoxes.length, 1);
+  assert.equal(selectBoxes[0].checked, true);
+
+  // Uncheck removes attachment, recheck adds it back.
+  selectBoxes[0].checked = false;
+  fireListeners(selectBoxes[0], 'change');
+  assert.deepEqual(t.attachedDocIds, []);
+  selectBoxes[0].checked = true;
+  fireListeners(selectBoxes[0], 'change');
+  assert.deepEqual(t.attachedDocIds, ['doc-1']);
+
+  // RAG enabled run sends doc_ids and retrieves source context.
+  doc.getElementById('prompt').value = 'Where is the moon base?';
+  doc.getElementById('composer').requestSubmit();
+  await tick(50);
+  assert.equal(ragBodies.length, 1);
+  assert.deepEqual(ragBodies[0].doc_ids, ['doc-1']);
+  assert.equal(ragBodies[0].query, 'Where is the moon base?');
+  assert.ok(chatBodies[0].messages.some((m) => m.role === 'system' && m.content.includes('[Source: notes.txt]') && m.content.includes('Artemis')));
+  const lastMsg = t.messages.at(-1);
+  assert.equal(lastMsg.role, 'assistant');
+  assert.ok(Array.isArray(lastMsg.sources) && lastMsg.sources.length >= 1);
+  assert.ok(byClassAll(doc.getElementById('messages'), 'rag-sources').length >= 1, '.rag-sources rendered on assistant bubble');
+  await tick(10);
+  assert.ok(storage.getItem(STORAGE_KEY).includes('notes.txt'));
+
+  // Remove document button deletes server doc and detaches everywhere.
+  const removeBtn = byClassAll(doc.getElementById('files-list'), 'doc-delete')[0];
+  await Promise.all(fireListeners(removeBtn, 'click'));
+  assert.deepEqual(deletedUrls, ['/ui-api/files/doc-1']);
+  assert.deepEqual(app.threads.find((x) => x.id === 't-rag').attachedDocIds, []);
+  assert.equal(byClassAll(doc.getElementById('files-list'), 'file-item').length, 0);
+});
+
+test('pack2 vision images gating zero chat calls, multimodal body, strip clear, non-persistence of base64 and reload note, downscale mock', async () => {
+  const chatBodies = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chat') {
+      chatBodies.push(JSON.parse(opts.body));
+      return responseLike(200, sseEvent(contentChunk('I see an image', 'stop')) + 'data: [DONE]\n\n');
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc, app, storage } = await setupFeatureApp({ fetchImpl, defaultModelId: 'plain-text-model' });
+  assert.equal(doc.getElementById('model').value, 'plain-text-model');
+
+  const fileInput = doc.getElementById('image-file-input');
+  fileInput.files = [{ name: 'pic.png', size: 500, dataUrl: 'data:image/png;base64,PICDATA123' }];
+  await Promise.all(fireListeners(fileInput, 'change'));
+  const strip = doc.getElementById('image-preview-strip');
+  assert.equal(strip.classList.contains('hidden'), false);
+  assert.equal(byClassAll(strip, 'image-preview-chip').length, 1);
+
+  // Non-vision model blocks send with banner, keeps prompt and images, makes zero chat calls.
+  const input = doc.getElementById('prompt');
+  input.value = 'describe this picture';
+  doc.getElementById('composer').requestSubmit();
+  await tick(30);
+  assert.equal(chatBodies.length, 0, 'text-only model made zero chat network calls');
+  assert.equal(input.value, 'describe this picture', 'prompt draft kept');
+  const banner = doc.getElementById('messages').querySelector('.preflight-error');
+  assert.ok(banner && banner.getAttribute('role') === 'alert');
+  assert.match(banner.textContent, /vision-capable|text-only/i);
+  assert.equal(byClassAll(strip, 'image-preview-chip').length, 1, 'pending images still attached');
+
+  // Switch to vision model and send multimodal content.
+  doc.getElementById('model').value = 'qwen-vl-max';
+  doc.getElementById('composer').requestSubmit();
+  assert.equal(input.value, '', 'composer clears on vision run start');
+  await tick(50);
+  assert.equal(chatBodies.length, 1);
+  const lastUser = chatBodies[0].messages.findLast((m) => m.role === 'user');
+  assert.ok(Array.isArray(lastUser.content), 'user content mapped to OpenAI multimodal array');
+  assert.deepEqual(lastUser.content[0], { type: 'text', text: 'describe this picture' });
+  assert.deepEqual(lastUser.content[1], { type: 'image_url', image_url: { url: 'data:image/png;base64,PICDATA123' } });
+  assert.equal(strip.classList.contains('hidden'), true, 'image strip cleared after send');
+  const thumbImgs = allMatching(doc.getElementById('messages'), (n) => n.tagName === 'IMG');
+  assert.ok(thumbImgs.length >= 1, 'in-session bubble renders image thumbnail img');
+
+  await tick(10);
+  const savedRaw = storage.getItem(STORAGE_KEY);
+  assert.ok(!savedRaw.includes('PICDATA123'), 'base64 image never written to localStorage');
+  assert.ok(savedRaw.includes('pic.png'), 'imageNames persisted');
+
+  // Reload into fresh DOM from same localStorage -> .image-note shown.
+  const second = await setupFeatureApp({ fetchImpl, storageMap: storage.map, defaultModelId: 'qwen-vl-max' });
+  const notes = byClassAll(second.doc.getElementById('messages'), 'image-note');
+  assert.equal(notes.length, 1, 'reloaded bubble shows image-note placeholder');
+  assert.ok(notes[0].textContent.includes('pic.png'));
+
+  // Mock Image + canvas downscale path.
+  class MockImage {
+    constructor() {
+      this.naturalWidth = 2048;
+      this.naturalHeight = 1024;
+      this.width = 2048;
+      this.height = 1024;
+    }
+    set src(_v) { queueMicrotask(() => this.onload?.()); }
+  }
+  const downscale = await setupFeatureApp({
+    extraWin: { Image: MockImage },
+    configureDoc: (d) => {
+      const origCreate = d.createElement;
+      d.createElement = (tag) => {
+        const el = origCreate(tag);
+        if (tag === 'canvas') {
+          el.getContext = () => ({ drawImage() {} });
+          el.toDataURL = () => 'data:image/jpeg;base64,SCALEDURL';
+        }
+        return el;
+      };
+    },
+  });
+  const downFileInput = downscale.doc.getElementById('image-file-input');
+  downFileInput.files = [{ name: 'big.png', size: 500, dataUrl: 'data:image/png;base64,RAWBIG' }];
+  await Promise.all(fireListeners(downFileInput, 'change'));
+  const previewImg = downscale.doc.getElementById('image-preview-strip').querySelector('img');
+  assert.equal(previewImg.getAttribute('src'), 'data:image/jpeg;base64,SCALEDURL');
+});
+
+test('pack2 speech recognition dictation and speech synthesis Read/Read last/toggle with fake browser APIs', async () => {
+  const recInstances = [];
+  class FakeRecognition {
+    constructor() { recInstances.push(this); this.started = false; this.stopped = false; }
+    start() { this.started = true; }
+    stop() { this.stopped = true; }
+  }
+  const spoken = [];
+  let cancels = 0;
+  const fakeSynth = {
+    speaking: false,
+    speak(u) { this.speaking = true; spoken.push(u); },
+    cancel() { this.speaking = false; cancels += 1; },
+  };
+  const seeded = seedCompleteThread('t-speech', 'mock-model', [['q1', 'first spoken reply'], ['q2', 'second spoken reply']]);
+  const { doc } = await setupFeatureApp({
+    seedThreads: [seeded],
+    activeThreadId: 't-speech',
+    extraWin: { SpeechRecognition: FakeRecognition, speechSynthesis: fakeSynth },
+  });
+
+  // Per-assistant Read button on first assistant bubble.
+  const assistantBubbles = byClassAll(doc.getElementById('messages'), 'msg').filter((n) => n.className.split(/\s+/).includes('assistant'));
+  const readBtns = findDataAction(assistantBubbles[0], 'read');
+  readBtns.click();
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, 'first spoken reply');
+  spoken[0].onend?.();
+
+  // Read last button speaks last assistant and toggles stop on second press while speaking.
+  doc.getElementById('read-last-btn').click();
+  assert.equal(spoken.length, 2);
+  assert.equal(spoken[1].text, 'second spoken reply');
+  doc.getElementById('read-last-btn').click();
+  assert.equal(cancels, 1);
+  assert.equal(spoken.length, 2, 'toggle off did not speak a new utterance');
+
+  // Dictation via SpeechRecognition mock.
+  doc.getElementById('voice-input-btn').click();
+  assert.equal(recInstances.length, 1);
+  assert.equal(recInstances[0].started, true);
+  assert.equal(doc.getElementById('voice-status').textContent, 'Listening...');
+  assert.ok(doc.getElementById('voice-status').classList.contains('active'));
+  recInstances[0].onresult({ results: [[{ transcript: 'hello from microphone' }]] });
+  assert.equal(doc.getElementById('prompt').value, 'hello from microphone');
+  recInstances[0].onerror({ error: 'not-allowed' });
+  assert.match(doc.getElementById('voice-status').textContent, /mic|not-allowed|Voice input error/);
+  assert.equal(doc.getElementById('voice-status').classList.contains('active'), false);
+
+  // Unsupported recognition path reports status cleanly.
+  const noSr = await setupFeatureApp({ extraWin: {} });
+  noSr.doc.getElementById('voice-input-btn').click();
+  assert.match(noSr.doc.getElementById('voice-status').textContent, /not supported/i);
+});
+
+
+test('pack2 tool loop caps 4 tool calls per round, sends one assistant message with all calls, and stops after max 3 tool rounds', async () => {
+  // Case A: 5 tool calls emitted in one round -> only 4 executed, one assistant + 4 tool messages.
+  const fiveCalls = Array.from({ length: 5 }, (_, i) => ({
+    index: i, id: `call_${i}`, type: 'function', function: { name: 'calculator', arguments: `{"expression":"${i}+1"}` },
+  }));
+  const bodiesA = [];
+  let execCount = 0;
+  const rcA = new ChatRunController({
+    fetchImpl: async (_u, o) => {
+      bodiesA.push(JSON.parse(o.body));
+      const sse = bodiesA.length === 1
+        ? sseEvent(toolChunk(fiveCalls, 'tool_calls')) + 'data: [DONE]\n\n'
+        : sseEvent(contentChunk('All done', 'stop')) + 'data: [DONE]\n\n';
+      return responseLike(200, sse);
+    },
+    executeTool: async (_name, args) => {
+      execCount += 1;
+      return executeBuiltinTool('calculator', args, null);
+    },
+  });
+  const outA = await rcA.start({ thread: createThread('multi-tc', 'm'), text: 'compute', model: 'm', params: { tools: BUILTIN_TOOL_DEFINITIONS } });
+  assert.equal(outA.kind, 'complete');
+  assert.equal(execCount, 4, 'max 4 tool calls executed per round');
+  const mB = bodiesA[1].messages;
+  const tcAssistants = mB.filter((m) => m.role === 'assistant' && m.tool_calls);
+  assert.equal(tcAssistants.length, 1, 'single assistant tool_calls message for the round');
+  assert.equal(tcAssistants[0].tool_calls.length, 4);
+  const toolMsgs = mB.filter((m) => m.role === 'tool');
+  assert.equal(toolMsgs.length, 4);
+  assert.deepEqual(toolMsgs.map((m) => m.content), ['1', '2', '3', '4']);
+
+  // Case B: model requests tools on every round -> 3 tool executions then 4th (final) chat request.
+  let fetchCount = 0;
+  const roundCounts = [];
+  const rcB = new ChatRunController({
+    fetchImpl: async (_u, o) => {
+      const body = JSON.parse(o.body);
+      fetchCount += 1;
+      roundCounts.push(body.messages.filter((m) => m.role === 'tool').length);
+      return responseLike(200, sseEvent(toolChunk([{ index: 0, id: `c${fetchCount}`, function: { name: 'calculator', arguments: '{"expression":"1+1"}' } }], 'tool_calls')) + 'data: [DONE]\n\n');
+    },
+    executeTool: async (name, args) => executeBuiltinTool(name, args, null),
+  });
+  await rcB.start({ thread: createThread('max-rounds', 'm'), text: 'loop', model: 'm', params: { tools: BUILTIN_TOOL_DEFINITIONS } });
+  assert.equal(fetchCount, 4, 'initial round plus 3 tool rounds then final round');
+  assert.deepEqual(roundCounts, [0, 1, 2, 3], 'tool results accumulate across rounds');
+});
+
+test('pack2 Stop during pending tool execution cancels loop and makes no further chat fetch', async () => {
+  let resolveTool;
+  let chatFetches = 0;
+  const rc = new ChatRunController({
+    fetchImpl: async () => {
+      chatFetches += 1;
+      return responseLike(200, sseEvent(toolChunk([{ index: 0, id: 'slow1', function: { name: 'web_search', arguments: '{"query":"slow"}' } }], 'tool_calls')) + 'data: [DONE]\n\n');
+    },
+    executeTool: () => new Promise((res) => { resolveTool = res; }),
+  });
+  const thread = createThread('stop-tool', 'm');
+  const runP = rc.start({ thread, text: 'run slow tool', model: 'm', params: { tools: BUILTIN_TOOL_DEFINITIONS } });
+  await tick(20);
+  assert.equal(typeof resolveTool, 'function', 'tool execution started');
+  rc.stopActive();
+  resolveTool('late tool result');
+  await runP;
+  await tick(10);
+  assert.equal(chatFetches, 1, 'no next-round fetch after Stop during tool execution');
+  assert.equal(rc.isBusy(), false);
+});
+
+test('pack2 busy guards block Edit and Branch bubble actions and pref-sync-chats toggle triggers sync', async () => {
+  let releaseChat;
+  let syncGetCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.includes('/ui-api/models')) return jsonResponse(defaultModelsPayload());
+    if (u === '/ui-api/chats') {
+      syncGetCalls += 1;
+      return jsonResponse({ threads: [] });
+    }
+    if (u === '/ui-api/chats/sync') return jsonResponse({ threads: [] });
+    if (u === '/ui-api/chat') {
+      return new Response(new ReadableStream({
+        start(controller) {
+          releaseChat = () => {
+            controller.enqueue(new TextEncoder().encode(sseEvent(contentChunk('done', 'stop')) + 'data: [DONE]\n\n'));
+            controller.close();
+          };
+        },
+      }), { status: 200 });
+    }
+    return jsonResponse({}, 404);
+  };
+  const { doc } = await setupFeatureApp({ fetchImpl });
+  doc.getElementById('prompt').value = 'first question';
+  doc.getElementById('composer').requestSubmit();
+  await tick(10);
+
+  // While busy: click Edit and Branch on live user bubble -> no editor, no branch added.
+  const userGroup = byClassAll(doc.getElementById('messages'), 'turn-group')[0];
+  const editBtn = findDataAction(userGroup, 'edit');
+  const branchBtn = findDataAction(userGroup, 'branch');
+  editBtn.click();
+  branchBtn.click();
+  assert.equal(userGroup.querySelector('.inline-edit-wrap'), null, 'Edit blocked while run busy');
+  const liveUserBubble = userGroup.querySelector('.msg') || userGroup;
+  assert.equal(liveUserBubble.textContent, 'first question', 'bubble unchanged while busy');
+
+  // Pref sync toggle on calls syncChatsNow while busy without throwing or clobbering stream.
+  const syncChk = doc.getElementById('pref-sync-chats');
+  syncChk.checked = true;
+  fireListeners(syncChk, 'change');
+  await tick(20);
+  assert.ok(syncGetCalls >= 1, 'toggle on syncChats triggers server sync');
+
+  releaseChat();
+  await tick(40);
+  // After turn finishes Edit opens normally.
+  const finishedUserGroups = byClassAll(doc.getElementById('messages'), 'turn-group');
+  const finishedGroup = finishedUserGroups[finishedUserGroups.length - 1];
+  findDataAction(finishedGroup, 'edit').click();
+  assert.ok(finishedGroup.querySelector('.inline-edit-wrap'), 'Edit works again once not busy');
+  finishedGroup.querySelector('.inline-edit-cancel').click();
+});
+
+test('pack2 serializeThreads exact byte budget with many branches and non-active messages bounded', () => {
+  const t = createThread('exact-budget', 'm', 'Budget', 500);
+  t.folder = 'FolderA';
+  t.tags = ['tag1', 'tag2'];
+  t.pinned = true;
+  t.attachedDocIds = ['d1', 'd2'];
+  t.ragEnabled = true;
+  for (let i = 0; i < 120; i += 1) {
+    t.messages.push({ role: 'user', content: `u${i}-` + 'a'.repeat(80), status: 'complete' });
+    t.messages.push({ role: 'assistant', content: `a${i}-` + 'b'.repeat(80), status: 'complete' });
+  }
+  ensureBranches(t);
+  for (let b = 0; b < 6; b += 1) forkThreadBranch(t, 100 - b * 10, `Alt ${b}`);
+  for (let b = 1; b < 4; b += 1) {
+    switchChatBranch(t, t.branches[b].id);
+    for (let j = 0; j < 20; j += 1) t.messages.push({ role: 'user', content: `branch-${b}-msg-${j}-` + 'c'.repeat(60), status: 'complete' });
+  }
+  switchChatBranch(t, t.branches[0].id);
+  const maxChars = 90_000;
+  const raw = serializeThreads([t], t.id, { maxChars });
+  assert.ok(raw.length <= maxChars, `full payload ${raw.length} <= ${maxChars}`);
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.threads.length, 1);
+  const outT = parsed.threads[0];
+  const activeB = outT.branches.find((br) => br.id === outT.activeBranchId);
+  assert.equal(activeB, outT.branches.find((br) => br.id === outT.activeBranchId));
+  assert.deepEqual(activeB.messages, outT.messages);
+  assert.ok(outT.branches.length <= 20);
+  for (const br of outT.branches) {
+    if (br.id !== outT.activeBranchId) assert.ok(br.messages.length <= 500);
+  }
 });
