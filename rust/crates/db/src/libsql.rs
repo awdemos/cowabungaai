@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use libsql::Builder;
+use libsql::{Builder, TransactionBehavior};
 use sha2::Digest;
 
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
-use crate::storage::{ApiKeyRecord, Storage};
+use crate::storage::{ApiKeyRecord, ApiKeySummary, MAX_ACTIVE_KEYS_PER_USER, Storage};
 
 /// Busy timeout applied to every local libSQL connection so concurrent
 /// writers/migrators wait for locks instead of failing with `database is locked`.
@@ -121,6 +121,117 @@ impl Storage for LibsqlStorage {
             [key_id],
         )
         .await?;
+        Ok(())
+    }
+
+    async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeySummary>, StorageError> {
+        let conn = self.connect()?;
+        let mut rows = conn
+            .query(
+                "SELECT id, name, CAST(created_at AS TEXT), CAST(last_used_at AS TEXT), is_active \
+                 FROM api_keys WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 200",
+                [user_id],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let created_at = row.get::<Option<String>>(2)?.unwrap_or_default();
+            out.push(ApiKeySummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at,
+                last_used_at: row.get(3)?,
+                is_active: row.get::<i64>(4)? != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn insert_api_key(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        key_hash: &str,
+        name: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let active_count: i64 = {
+            let mut count_rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM api_keys WHERE user_id = ?1 AND is_active = TRUE",
+                    libsql::params![user_id.to_string()],
+                )
+                .await?;
+            match count_rows.next().await? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        if active_count >= MAX_ACTIVE_KEYS_PER_USER as i64 {
+            tx.rollback().await?;
+            return Err(StorageError::Conflict(
+                "Active API key limit reached (50). Revoke unused keys first.".to_string(),
+            ));
+        }
+
+        let email = format!("{user_id}@api-keys.cowabungaai.local");
+        let step: Result<(), libsql::Error> = async {
+            tx.execute(
+                "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE) ON CONFLICT(id) DO NOTHING",
+                libsql::params![user_id.to_string(), email],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) \
+                 VALUES (?1, ?2, ?3, ?4, TRUE)",
+                libsql::params![
+                    key_id.to_string(),
+                    user_id.to_string(),
+                    key_hash.to_string(),
+                    name.to_string()
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match step {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(StorageError::from(err))
+            }
+        }
+    }
+
+    async fn revoke_api_key(&self, user_id: &str, key_id: &str) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        let changed = conn
+            .execute(
+                "UPDATE api_keys SET is_active = FALSE WHERE id = ?1 AND user_id = ?2",
+                libsql::params![key_id.to_string(), user_id.to_string()],
+            )
+            .await?;
+        if changed == 0 {
+            let mut rows = conn
+                .query(
+                    "SELECT is_active FROM api_keys WHERE id = ?1 AND user_id = ?2",
+                    libsql::params![key_id.to_string(), user_id.to_string()],
+                )
+                .await?;
+            if rows.next().await?.is_some() {
+                return Ok(());
+            }
+            return Err(StorageError::NotFound);
+        }
         Ok(())
     }
 }

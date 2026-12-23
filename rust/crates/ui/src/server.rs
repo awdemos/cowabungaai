@@ -481,7 +481,9 @@ pub fn init_tracing() {
 pub fn build_router(cfg: Arc<AppCfg>) -> Router {
     let api = Router::new()
         .route("/ui-api/models", get(models_proxy))
-        .route("/ui-api/chat", post(chat_proxy));
+        .route("/ui-api/chat", post(chat_proxy))
+        .route("/ui-api/keys", get(list_keys_proxy).post(create_key_proxy))
+        .route("/ui-api/keys/{id}", axum::routing::delete(revoke_key_proxy));
 
     Router::new()
         .route("/healthz", get(healthz_handler))
@@ -1128,6 +1130,202 @@ async fn models_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Res
     }
 }
 
+async fn keys_upstream_request(
+    cfg: &AppCfg,
+    method: reqwest::Method,
+    upstream_path: &str,
+    bearer: &str,
+    json_body: Option<Value>,
+) -> Response {
+    let url = format!("{}{}", cfg.api_base, upstream_path);
+    let mut req_b = cfg.client.request(method, &url).bearer_auth(bearer);
+    if let Some(b) = json_body {
+        req_b = req_b.json(&b);
+    }
+    let resp = match tokio::time::timeout(cfg.models_timeout, req_b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "keys proxy upstream transport error");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service unavailable",
+                "upstream_unreachable",
+            );
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service timed out",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let status = resp.status();
+    let raw = match tokio::time::timeout(
+        cfg.models_timeout,
+        read_body_bounded(resp, MAX_MODELS_BODY.min(256 * 1024)),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "keys proxy failed reading upstream body");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed reading model service response",
+                "upstream_error",
+            );
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Timed out reading model service response",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    if !status.is_success() {
+        tracing::warn!(status = %status, "keys proxy upstream non-success status");
+        let body = sanitize_error_body(status, &raw, &cfg.api_base);
+        return json_response(status, body);
+    }
+
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => json_response(status, val),
+        Err(err) => {
+            tracing::warn!(error = %err, "keys proxy upstream returned invalid JSON");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Model service returned an invalid response",
+                "upstream_invalid_json",
+            )
+        }
+    }
+}
+
+fn clean_key_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_control) {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+async fn list_keys_proxy(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Response {
+    let Some(caller) = caller_identity(&cfg, &headers) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-list:{}", caller.sem_key), 120) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key list requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::GET,
+        "/openai/v1/keys",
+        &caller.key,
+        None,
+    )
+    .await
+}
+
+async fn create_key_proxy(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
+    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-create:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key creation requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let body_bytes = match to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid request body",
+                "invalid_body",
+            );
+        }
+    };
+    let name = serde_json::from_slice::<Value>(&body_bytes)
+        .ok()
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+        .and_then(|n| clean_key_name(&n));
+    let Some(clean) = name else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Key name must be 1 to 64 non-control characters",
+            "invalid_key_name",
+        );
+    };
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::POST,
+        "/openai/v1/keys",
+        &caller.key,
+        Some(json!({ "name": clean })),
+    )
+    .await
+}
+
+async fn revoke_key_proxy(
+    State(cfg): State<Arc<AppCfg>>,
+    axum::extract::Path(key_id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let Some(caller) = caller_identity(&cfg, req.headers()) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "unauthorized",
+        );
+    };
+    if rate_limited(&cfg, &format!("keys-revoke:{}", caller.sem_key), 30) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many key revoke requests, try again shortly",
+            "rate_limited",
+        );
+    }
+    let valid_id = !key_id.is_empty()
+        && key_id.len() <= 80
+        && key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_id {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid API key id",
+            "invalid_key_id",
+        );
+    }
+    keys_upstream_request(
+        &cfg,
+        reqwest::Method::DELETE,
+        &format!("/openai/v1/keys/{key_id}"),
+        &caller.key,
+        None,
+    )
+    .await
+}
+
 pub fn build_allowlisted_payload(
     body: &Value,
     default_model: &str,
@@ -1524,6 +1722,7 @@ const LOGIN_HTML: &str = r##"<!DOCTYPE html>
     </form>
     <p class="hint">Your key is verified with the CowabungaAI API and stored only in server memory for this session.</p>
   </main>
+  <footer class="login-footer">© 2026 CowauingaAI</footer>
   <script>
     (function () {
       const form = document.getElementById('login-form');

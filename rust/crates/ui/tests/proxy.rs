@@ -1672,3 +1672,337 @@ async fn authenticated_index_renders_context_window_data_attribute() {
         "SSR HTML must not leak inner_html attribute"
     );
 }
+
+struct KeysMockShared {
+    create_calls: AtomicUsize,
+    revoke_calls: AtomicUsize,
+    bearers: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<Value>>,
+}
+
+async fn mock_keys_models() -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(json!({"data": [{"id": "model-1"}]})),
+    )
+        .into_response()
+}
+
+async fn mock_keys_list(State(s): State<Arc<KeysMockShared>>, req: Request) -> Response {
+    lock(&s.bearers).push(extract_bearer(req.headers()).unwrap_or_default());
+    (
+        StatusCode::OK,
+        axum::Json(json!({"object": "list", "data": [{"id": "key-1", "name": "laptop", "is_active": true, "current": true}]})),
+    )
+        .into_response()
+}
+
+async fn mock_keys_create(State(s): State<Arc<KeysMockShared>>, req: Request) -> Response {
+    let bearer = extract_bearer(req.headers()).unwrap_or_default();
+    lock(&s.bearers).push(bearer);
+    let b = to_bytes(req.into_body(), 65536).await.unwrap();
+    let val: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    lock(&s.bodies).push(val);
+    s.create_calls.fetch_add(1, Ordering::SeqCst);
+    if name == "conflict-me" {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": {"message": "Key conflict at http://internal:8080/keys", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::CREATED,
+        axum::Json(
+            json!({"id": "key-new", "object": "api_key", "name": name, "key": "cb-mocked-secret"}),
+        ),
+    )
+        .into_response()
+}
+
+async fn mock_keys_revoke(State(s): State<Arc<KeysMockShared>>, req: Request) -> Response {
+    lock(&s.bearers).push(extract_bearer(req.headers()).unwrap_or_default());
+    s.revoke_calls.fetch_add(1, Ordering::SeqCst);
+    (
+        StatusCode::OK,
+        axum::Json(json!({"id": "key-new", "object": "api_key.deleted", "deleted": true})),
+    )
+        .into_response()
+}
+
+async fn start_keys_mock() -> (MockHandle, Arc<KeysMockShared>) {
+    let shared = Arc::new(KeysMockShared {
+        create_calls: AtomicUsize::new(0),
+        revoke_calls: AtomicUsize::new(0),
+        bearers: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let router = Router::new()
+        .route("/openai/v1/models", get(mock_keys_models))
+        .route(
+            "/openai/v1/keys",
+            get(mock_keys_list).post(mock_keys_create),
+        )
+        .route(
+            "/openai/v1/keys/{id}",
+            axum::routing::delete(mock_keys_revoke),
+        )
+        .with_state(shared.clone());
+    let (base, task) = spawn_server(router).await;
+    (
+        MockHandle {
+            base,
+            shared: Arc::new(MockShared::new()),
+            task,
+        },
+        shared,
+    )
+}
+
+#[tokio::test]
+async fn ui_keys_proxy_auth_csrf_validation_forwarding_and_errors() {
+    let (mock, shared) = start_keys_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+
+    let unauth = router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/ui-api/keys")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_post = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/keys")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+    assert!(cookie.starts_with("cb_session="));
+
+    let list = router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/ui-api/keys")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(
+        list.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let list_body = body_json(list).await;
+    assert_eq!(list_body["data"][0]["id"], "key-1");
+    assert_eq!(
+        lock(&shared.bearers).last().map(String::as_str),
+        Some("good-key")
+    );
+
+    let csrf = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/keys")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::from(r#"{"name":"csrf"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(shared.create_calls.load(Ordering::SeqCst), 0);
+
+    for bad in [
+        json!({"name": ""}),
+        json!({"name": "a".repeat(65)}),
+        json!({"name": "bad\tname"}),
+        json!({}),
+    ] {
+        let r = router
+            .clone()
+            .oneshot(
+                req_builder("POST", "/ui-api/keys")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .body(Body::from(bad.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        shared.create_calls.load(Ordering::SeqCst),
+        0,
+        "invalid names never reach upstream"
+    );
+
+    let ok = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/keys")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://localhost:3000")
+                .body(Body::from(json!({"name": "  my-laptop  "}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::CREATED);
+    assert_eq!(body_json(ok).await["key"], "cb-mocked-secret");
+    assert_eq!(lock(&shared.bodies).last().unwrap()["name"], "my-laptop");
+    assert_eq!(shared.create_calls.load(Ordering::SeqCst), 1);
+
+    let conflict = router
+        .clone()
+        .oneshot(
+            req_builder("POST", "/ui-api/keys")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://localhost:3000")
+                .body(Body::from(json!({"name": "conflict-me"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let raw_conflict = String::from_utf8(
+        to_bytes(conflict.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !raw_conflict.contains("http://internal"),
+        "internal upstream URL must be redacted"
+    );
+
+    let direct = router
+        .clone()
+        .oneshot(
+            req_builder("GET", "/ui-api/keys")
+                .header(header::AUTHORIZATION, "Bearer bearer-direct-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    assert_eq!(
+        lock(&shared.bearers).last().map(String::as_str),
+        Some("bearer-direct-token")
+    );
+
+    let del = router
+        .clone()
+        .oneshot(
+            req_builder("DELETE", "/ui-api/keys/key-new")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(body_json(del).await["deleted"], true);
+    assert_eq!(shared.revoke_calls.load(Ordering::SeqCst), 1);
+
+    let bad_id = router
+        .clone()
+        .oneshot(
+            req_builder("DELETE", "/ui-api/keys/bad%20id")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(shared.revoke_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn templates_include_zen_preferences_keys_dialogs_and_copyright() {
+    let mock = start_default_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+
+    let login_html = String::from_utf8(
+        to_bytes(
+            router
+                .clone()
+                .oneshot(req_builder("GET", "/login").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(login_html.contains("<footer class=\"login-footer\">© 2026 CowauingaAI</footer>"));
+
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+    let html = String::from_utf8(
+        to_bytes(
+            router
+                .oneshot(
+                    req_builder("GET", "/")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    for marker in [
+        "id=\"preferences-dialog\"",
+        "id=\"api-keys-dialog\"",
+        "id=\"zen-toggle\"",
+        "id=\"zen-exit\"",
+        "id=\"preferences-btn\"",
+        "id=\"api-keys-btn\"",
+        "id=\"new-key-name\"",
+        "id=\"create-key-form\"",
+        "© 2026 CowauingaAI",
+        "2026 CowauingaAI",
+    ] {
+        assert!(html.contains(marker), "missing template marker {marker}");
+    }
+    assert!(html.contains("class=\"product-copyright\""));
+}

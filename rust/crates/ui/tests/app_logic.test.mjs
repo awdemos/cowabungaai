@@ -53,6 +53,11 @@ const {
   stripTrailingMatchingFailedUser,
   estimateTokensDefault,
   initBrowserApp,
+  USER_PREFS_STORAGE_KEY,
+  sanitizeUserPreferences,
+  loadUserPreferences,
+  saveUserPreferences,
+  validateNewKeyName,
 } = await import(appModuleUrl);
 
 function sseEvent(obj) {
@@ -1876,4 +1881,257 @@ test('ux-r2-4 local pre-flight invalid params in ChatRunController make zero fet
   assert.equal(out.restorePrompt, true);
   assert.equal(fetches, 0);
   assert.equal(thread.messages.length, 0);
+});
+
+test('user preferences sanitize/clamp values and round-trip safely through storage', () => {
+  const defaults = sanitizeUserPreferences(null);
+  assert.equal(defaults.maxTokens, 4096);
+  assert.equal(defaults.temperature, null);
+  assert.equal(defaults.topP, null);
+  assert.equal(defaults.enterToSend, true);
+
+  const clean = sanitizeUserPreferences({
+    maxTokens: '16384',
+    temperature: 0.3,
+    topP: 0,
+    reasoningEffort: 'bogus',
+    enterToSend: false,
+    compactDensity: true,
+    zenMode: true,
+  });
+  assert.equal(clean.maxTokens, 16384);
+  assert.equal(clean.temperature, 0.3);
+  assert.equal(clean.topP, null, 'top_p 0 rejected in preferences');
+  assert.equal(clean.reasoningEffort, '');
+  assert.equal(clean.enterToSend, false);
+  assert.equal(clean.compactDensity, true);
+  assert.equal(clean.zenMode, true);
+
+  const map = new Map();
+  const fakeStorage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, v),
+  };
+  saveUserPreferences(fakeStorage, { ...clean, temperature: 9 });
+  assert.equal(loadUserPreferences(fakeStorage).temperature, null, 'out of range temp falls back to null on load');
+  assert.equal(loadUserPreferences(fakeStorage).maxTokens, 16384);
+
+  map.set(USER_PREFS_STORAGE_KEY, '{not json');
+  assert.equal(loadUserPreferences(fakeStorage).maxTokens, 4096, 'corrupt JSON never throws');
+  const throwingStorage = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+  assert.equal(loadUserPreferences(throwingStorage).enterToSend, true);
+  assert.equal(saveUserPreferences(throwingStorage, { maxTokens: 500 }).maxTokens, 500);
+});
+
+test('validateNewKeyName enforces trimmed non-empty safe names', () => {
+  assert.deepEqual(validateNewKeyName('  laptop  '), { valid: true, name: 'laptop', error: '' });
+  assert.equal(validateNewKeyName('').valid, false);
+  assert.equal(validateNewKeyName('x'.repeat(65)).valid, false);
+  assert.equal(validateNewKeyName('bad\u0007bell').valid, false);
+});
+
+test('browser zen mode, preferences persistence, and API key create/list/revoke flow', async () => {
+  const doc = makeDoc();
+  const outer = doc.createElement('div');
+  const root = doc.createElement('div');
+  root.className = 'app-layout';
+  root.setAttribute('data-context-window', '32768');
+  outer.appendChild(root);
+
+  const mk = (tag, id, parent = root) => {
+    const el = doc.createElement(tag);
+    if (id) el.id = id;
+    parent.appendChild(el);
+    return el;
+  };
+  mk('div', 'messages');
+  const model = mk('select', 'model');
+  model.setAttribute('data-default-model', 'mock-model');
+  model.value = 'mock-model';
+  const opt0 = mk('option', null, model);
+  opt0.value = 'mock-model';
+  const form = mk('form', 'composer');
+  mk('textarea', 'prompt', form);
+  mk('button', 'send', form);
+  mk('button', 'stop', form);
+  mk('button', 'new-chat');
+  mk('aside', 'sidebar');
+  mk('ul', 'thread-list');
+  mk('button', 'toggle-sidebar');
+  mk('button', 'close-sidebar');
+  mk('div', 'sidebar-backdrop');
+  mk('button', 'logout-btn');
+  mk('div', 'status-live');
+  mk('div', 'run-status');
+  mk('div', 'model-status');
+  mk('button', 'jump-bottom');
+  mk('textarea', 'system-prompt');
+  mk('input', 'max-tokens').value = '4096';
+  mk('input', 'temperature');
+  mk('input', 'top-p');
+  mk('select', 'reasoning-effort');
+  mk('button', 'regenerate');
+  mk('button', 'delete-last');
+  mk('div', 'params-error');
+  mk('p', 'composer-hint');
+
+  mk('button', 'zen-toggle');
+  mk('button', 'zen-exit').className = 'zen-exit secondary-btn hidden';
+
+  mk('button', 'preferences-btn');
+  mk('dialog', 'preferences-dialog');
+  mk('button', 'preferences-close');
+  mk('button', 'preferences-save');
+  mk('button', 'preferences-reset');
+  mk('input', 'pref-max-tokens');
+  mk('input', 'pref-temperature');
+  mk('input', 'pref-top-p');
+  mk('select', 'pref-reasoning-effort');
+  mk('input', 'pref-enter-to-send');
+  mk('input', 'pref-expand-thinking');
+  mk('input', 'pref-compact-density');
+  mk('input', 'pref-zen-mode');
+  mk('div', 'preferences-status');
+
+  mk('button', 'api-keys-btn');
+  mk('dialog', 'api-keys-dialog');
+  mk('button', 'api-keys-close');
+  const createKeyForm = mk('form', 'create-key-form');
+  mk('input', 'new-key-name');
+  mk('button', 'create-key-btn');
+  mk('div', 'created-key-box').className = 'created-key-box hidden';
+  mk('code', 'created-key-value');
+  mk('button', 'copy-created-key');
+  mk('div', 'key-action-status');
+  mk('button', 'refresh-keys-btn');
+  mk('ul', 'api-key-list');
+
+  doc.getElementById = (id) => {
+    let found = null;
+    walkTree(outer, (n) => { if (!found && n.id === id) found = n; });
+    return found;
+  };
+  doc.querySelector = (sel) => outer.querySelector(sel);
+
+  const store = new Map([[USER_PREFS_STORAGE_KEY, JSON.stringify({
+    maxTokens: 8192, temperature: 0.5, enterToSend: false, compactDensity: true,
+  })]]);
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  let chatCalls = 0;
+  const createBodies = [];
+  const deleteUrls = [];
+  const keysData = [
+    { id: 'key-current-1', name: 'current key', is_active: true, current: true, created_at: '2026-12-23 10:00:00' },
+    { id: 'key-other-2', name: '<img src=x onerror=1>', is_active: true, current: false, created_at: '2026-12-23 11:00:00' },
+  ];
+
+  const win = {
+    innerWidth: 1280,
+    navigator: {},
+    location: { assign() {} },
+    localStorage: storage,
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      const method = opts.method || 'GET';
+      if (u.includes('/ui-api/models')) {
+        return responseLike(200, JSON.stringify({ data: [{ id: 'mock-model' }] }), { 'content-type': 'application/json' });
+      }
+      if (u === '/ui-api/keys' && method === 'GET') {
+        return responseLike(200, JSON.stringify({ data: keysData }), { 'content-type': 'application/json' });
+      }
+      if (u === '/ui-api/keys' && method === 'POST') {
+        const body = JSON.parse(opts.body);
+        createBodies.push(body);
+        keysData.push({ id: 'key-new-3', name: body.name, is_active: true, current: false, created_at: '2026-12-23 12:00:00' });
+        return responseLike(201, JSON.stringify({ id: 'key-new-3', name: body.name, key: 'cb-secret-test-key-123' }), { 'content-type': 'application/json' });
+      }
+      if (u.startsWith('/ui-api/keys/') && method === 'DELETE') {
+        const id = decodeURIComponent(u.split('/').pop());
+        deleteUrls.push(id);
+        const target = keysData.find((k) => k.id === id);
+        if (target) target.is_active = false;
+        return responseLike(200, JSON.stringify({ deleted: true, id }), { 'content-type': 'application/json' });
+      }
+      if (u.includes('/ui-api/chat')) {
+        chatCalls += 1;
+        return responseLike(200, sseEvent(contentChunk('ok', 'stop')) + 'data: [DONE]\n\n');
+      }
+      throw new Error(`unexpected fetch ${method} ${u}`);
+    },
+  };
+
+  initBrowserApp(doc, win);
+  await tick(10);
+
+  assert.equal(doc.getElementById('max-tokens').value, '8192', 'saved default max tokens applied on startup');
+  assert.equal(doc.getElementById('temperature').value, '0.5', 'saved default temperature applied');
+  assert.ok(root.classList.contains('density-compact'), 'compact density class applied from prefs');
+  assert.match(doc.getElementById('composer-hint').textContent, /Use Send button/);
+
+  doc.getElementById('prompt').value = 'draft with enter disabled';
+  for (const fn of doc.getElementById('prompt').listeners.keydown || []) {
+    fn({ key: 'Enter', shiftKey: false, preventDefault() {} });
+  }
+  await tick(20);
+  assert.equal(chatCalls, 0, 'enterToSend false blocks Enter submission');
+
+  doc.getElementById('zen-toggle').click();
+  assert.ok(root.classList.contains('zen-mode'), 'zen mode class enabled');
+  assert.equal(doc.getElementById('zen-exit').classList.contains('hidden'), false, 'exit zen button visible');
+  assert.equal(doc.getElementById('zen-toggle').getAttribute('aria-pressed'), 'true');
+  doc.getElementById('zen-exit').click();
+  assert.equal(root.classList.contains('zen-mode'), false, 'exit zen removes zen class');
+
+  doc.getElementById('preferences-btn').click();
+  assert.equal(doc.getElementById('preferences-dialog').open, true, 'preferences dialog opened');
+  assert.equal(doc.getElementById('pref-max-tokens').value, '8192');
+  doc.getElementById('pref-max-tokens').value = '2048';
+  doc.getElementById('pref-enter-to-send').checked = true;
+  doc.getElementById('preferences-save').click();
+  assert.equal(doc.getElementById('max-tokens').value, '2048', 'saved max tokens applied to composer');
+  assert.equal(doc.getElementById('preferences-status').textContent, 'Preferences saved.');
+  assert.equal(loadUserPreferences(storage).maxTokens, 2048);
+  doc.getElementById('preferences-close').click();
+  assert.equal(doc.getElementById('preferences-dialog').open, false);
+
+  doc.getElementById('api-keys-btn').click();
+  await tick(20);
+  assert.equal(doc.getElementById('api-keys-dialog').open, true);
+  const listEl = doc.getElementById('api-key-list');
+  assert.equal(countTag(listEl, 'LI'), 2, 'two keys rendered initially');
+  assert.equal(countTag(listEl, 'IMG'), 0, 'malicious key name never creates an img element');
+  assert.ok(listEl.textContent.includes('<img src=x onerror=1>'), 'key name rendered as literal text');
+
+  const firstRevoke = listEl.childNodes[0].childNodes.find((n) => n.className === 'api-key-revoke');
+  assert.ok(firstRevoke && firstRevoke.disabled, 'current session key revoke disabled');
+  assert.ok(!listEl.childNodes[1].childNodes.find((n) => n.className === 'api-key-revoke').disabled);
+
+  doc.getElementById('new-key-name').value = 'hermes-phone';
+  for (const fn of createKeyForm.listeners.submit || []) fn({ type: 'submit', preventDefault() {} });
+  await tick(30);
+  assert.deepEqual(createBodies, [{ name: 'hermes-phone' }]);
+  assert.equal(doc.getElementById('created-key-value').textContent, 'cb-secret-test-key-123');
+  assert.equal(doc.getElementById('created-key-box').classList.contains('hidden'), false, 'created key box visible');
+  assert.match(doc.getElementById('key-action-status').textContent, /API key created/);
+
+  const otherRevokeBtn = listEl.childNodes[1].childNodes.find((n) => n.className === 'api-key-revoke');
+  assert.ok(otherRevokeBtn, 'non-current key has revoke button');
+  otherRevokeBtn.click();
+  assert.equal(deleteUrls.length, 0, 'first click only arms confirmation');
+  assert.equal(otherRevokeBtn.textContent, 'Confirm revoke');
+  otherRevokeBtn.click();
+  await tick(30);
+  assert.deepEqual(deleteUrls, ['key-other-2'], 'second click revokes once');
+  assert.equal(keysData[1].is_active, false);
+
+  doc.getElementById('api-keys-close').click();
+  assert.equal(doc.getElementById('api-keys-dialog').open, false);
+  assert.equal(doc.getElementById('created-key-value').textContent, '', 'plaintext key cleared from DOM on dialog close');
+  assert.equal(doc.getElementById('created-key-box').classList.contains('hidden'), true);
 });

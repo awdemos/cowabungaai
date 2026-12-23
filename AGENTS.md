@@ -150,6 +150,15 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   session behind the `cb_session` cookie and forwarded per user upstream).
   `COWABUNGA_UI_ALLOWED_HOSTS` sets extra allowed Host/Origin hostnames for
   the Host-header check.
+- API key management: authenticated `GET /openai/v1/keys` and `POST /openai/v1/keys`
+  (body `{"name":"..."}` 1..64 non-control chars) plus `DELETE` (or `POST`)
+  `/openai/v1/keys/{id}`. Created keys (`cb-` + 64 hex chars) belong to the caller's
+  `user_id`, store only SHA-256 `key_hash` in `api_keys`, return plaintext once on
+  create, cap at 50 active keys per user, and survive restarts (env seed rotation
+  only touches `name = 'env-bootstrap'`). Current request key cannot be self-revoked.
+  Rust WebUI proxies these at `/ui-api/keys` (cookie or Bearer auth) and exposes
+  Preferences, API keys dialogs, Zen mode (`Alt+Z`), and footer copyright. Browser
+  user preferences persist in localStorage key `cowabunga:user-preferences:v1`.
 - Model endpoints: bundles wire gRPC via Zarf var `GRPC_MODELS` (Helm
   `api.grpcModels`, env `COWABUNGA_GRPC_MODELS`) in format
   `name=http://host:port,...` (full `http://` or `https://` URIs required, never
