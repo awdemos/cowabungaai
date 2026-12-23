@@ -326,6 +326,45 @@ def check_api_values_files():
             render_api(extra=("-f", str(tmp)))
         finally:
             tmp.unlink(missing_ok=True)
+
+    override_cases = [
+        {
+            "model_base_url": "http://model-http-override:8080/v1",
+            "grpc_models": "Custom-GRPC=http://custom-grpc:50051",
+        },
+        {"model_base_url": "http://model-http-only:9000/v1", "grpc_models": ""},
+        {"model_base_url": "", "grpc_models": "Solo-GRPC=http://solo-grpc:50051"},
+    ]
+    for rel in ["values/upstream-values.yaml", "values/registry1-values.yaml"]:
+        text = (ROOT / "packages/api" / rel).read_text()
+        for ov in override_cases:
+            sub = substitute_zarf(text, defaults_api, ov)
+            assert "###ZARF_" not in sub, f"{rel} left unsubstituted Zarf tokens"
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+                fh.write(sub)
+                tmp = Path(fh.name)
+            try:
+                rendered = render_api(extra=("-f", str(tmp)))
+            finally:
+                tmp.unlink(missing_ok=True)
+            env_list = rendered[6]
+            for env_name, ov_key in (
+                ("COWABUNGA_MODEL_BASE_URL", "model_base_url"),
+                ("COWABUNGA_GRPC_MODELS", "grpc_models"),
+            ):
+                matches = [e for e in env_list if e.get("name") == env_name]
+                if ov[ov_key]:
+                    assert (
+                        len(matches) == 1
+                    ), f"{rel} override {ov_key}: expected exactly 1 {env_name}, got {len(matches)}"
+                    assert (
+                        matches[0].get("value") == ov[ov_key]
+                    ), f"{rel} {env_name} value {matches[0].get('value')!r} != {ov[ov_key]!r}"
+                else:
+                    assert (
+                        matches == []
+                    ), f"{rel} empty {ov_key} must omit {env_name}, got {matches}"
+
     render_api()
     _docs, _dep, _job, _c, _pvcs, env, _ = render_api(
         extra=("--set", "api.modelBaseUrl=http://model-http:8080/v1")

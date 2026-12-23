@@ -3,6 +3,9 @@ api:
     repository: "registry1.dso.mil/ironbank/opensource/defenseunicorns/cowabungaai/api"
     tag: v###ZARF_CONST_IMAGE_VERSION###
 
+  modelBaseUrl: "###ZARF_VAR_MODEL_BASE_URL###"
+  grpcModels: "###ZARF_VAR_GRPC_MODELS###"
+
   env:
     - name: COWABUNGA_LOG_LEVEL
       value: "INFO"
