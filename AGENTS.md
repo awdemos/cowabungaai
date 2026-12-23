@@ -164,9 +164,24 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   namespaces; `api-auth` (key `token`) provisioned in the API namespace
   (`cowabungaai`) and UI namespace (`cowabunga`) for API `COWABUNGA_API_KEY`
   and UI `OPENAI_API_KEY` via `secretKeyRef`.
-- WebUI auth: the Rust WebUI has no built-in Keycloak auth. Users log in at
-  `/login` with an API key validated against the API (stored in an in-memory
-  session behind the `cb_session` cookie and forwarded per user upstream).
+- WebUI auth: Keycloak-free by default. Users log in at `/login` with an API key
+  validated against the API, or via optional OIDC SSO when configured. Browser
+  session cookie `cb_session` maps to `Session { api_key, expires_at }` in local
+  memory for fast lookups; when `COWABUNGA_INTERNAL_SESSION_SECRET` is set on both
+  UI and API, sessions also persist in libSQL `webui_sessions` (V5 migration)
+  through API `/internal/sessions/{put,lookup,delete}` and `/internal/oidc/session`
+  guarded by constant-time compared `x-cowabunga-internal-secret` (404 when
+  secret unset). `revokeOnLogout` is `false` for user API-key logins (logout never
+  revokes user keys) and `true` for OIDC sessions (logout revokes the minted
+  session key). API-key login `Session` cookie adds `Secure` when
+  `x-forwarded-proto` is `https`. Optional OIDC uses PKCE S256, state+nonce,
+  RS256/ES256 JWK verification via `jsonwebtoken` `default-features = false`
+  (no `time` crate; Rust 1.85 compatible), loopback-only http issuer exception
+  (`valid_oidc_issuer`), `OIDC_ADMIN_EMAILS` role mapping, and 404 on
+  `/login/oidc/*` when disabled. `users.is_admin` gates `admin/overview` and
+  `admin/quotas` (403 otherwise) while chat quota enforcement applies to all.
+  Env-bootstrap keys share one canonical operator `user_id` across rotations
+  (preserving existing operator `user_id` on upgrade) with `users.is_admin=1`.
   `COWABUNGA_UI_ALLOWED_HOSTS` sets extra allowed Host/Origin hostnames for
   the Host-header check.
 - API key management: authenticated `GET /openai/v1/keys` and `POST /openai/v1/keys`
@@ -226,6 +241,9 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
     `api_usage_daily`, `api_key_quotas`; adds `live` and `thread_id` columns to
     `webui_shares`. All storage access is scoped by `user_id` except the internal
     scheduler method `list_kv_by_kind_all_users`.
+  - Migration V5 (`webui_sessions`): libSQL-persisted WebUI session store
+    keyed by SHA-256 `token_hash` with `revoke_on_logout` flag, expiry index,
+    500-session cap per user, and `users.is_admin` role helpers.
   - Extra OpenAI HTTP model backends: env `COWABUNGA_HTTP_MODELS` as comma-separated
     `public_name=http://host:port/v1` or `name=base@upstream_id` entries registered
     in `ModelRegistry` and `model_backends`. `COWABUNGA_VISION_MODELS` lists
