@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     response::{IntoResponse, Response},
 };
 
+use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::pack3_runtime::Pack3Runtime;
 use crate::state::AppState;
@@ -29,10 +30,14 @@ fn model_object(name: &str, created: i64, pack3: &Pack3Runtime) -> Model {
     }
 }
 
-pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> {
+pub async fn list_models(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+) -> Json<ModelList> {
     let mut models: Vec<Model> = state
         .model_registry
         .iter()
+        .filter(|m| auth.allowed_models.is_empty() || auth.allowed_models.contains(&m.name))
         .map(|m| model_object(&m.name, state.created_at, &state.pack3))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -41,8 +46,12 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
 
 pub async fn get_model(
     State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
     Path(model_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    if !auth.allowed_models.is_empty() && !auth.allowed_models.contains(&model_id) {
+        return Err(ApiError::ModelNotAvailable(model_id.clone()));
+    }
     state
         .model_registry
         .get(&model_id)
