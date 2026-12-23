@@ -788,6 +788,7 @@ pub async fn execute_schedule(state: Arc<AppState>, user_id: &str, schedule_id: 
             user_id: user_id.to_string(),
             api_key_id: "schedule-runner".to_string(),
             api_key_name: "schedule".to_string(),
+            is_admin: false,
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(120),
