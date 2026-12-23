@@ -2006,3 +2006,74 @@ async fn templates_include_zen_preferences_keys_dialogs_and_copyright() {
     }
     assert!(html.contains("class=\"product-copyright\""));
 }
+
+#[test]
+fn allowlist_accepts_top_k_penalties_seed_stop_and_rejects_out_of_range() {
+    let base = |extra: Value| {
+        let mut o =
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true})
+                .as_object()
+                .unwrap()
+                .clone();
+        for (k, v) in extra.as_object().unwrap() {
+            o.insert(k.clone(), v.clone());
+        }
+        Value::Object(o)
+    };
+
+    let ok = build_allowlisted_payload(
+        &base(json!({
+          "top_k": 0,
+          "frequency_penalty": 0.5,
+          "presence_penalty": -1.25,
+          "seed": 12345,
+          "stop": ["END", "###"]
+        })),
+        "m",
+        100,
+        32000,
+        128000,
+        32768,
+        4096,
+    )
+    .expect("valid sampling extras allowed");
+    assert_eq!(ok["top_k"], 0);
+    assert_eq!(ok["frequency_penalty"], 0.5);
+    assert_eq!(ok["presence_penalty"], -1.25);
+    assert_eq!(ok["seed"], 12345);
+    assert_eq!(ok["stop"], json!(["END", "###"]));
+
+    let single_stop = build_allowlisted_payload(
+        &base(json!({"stop": "DONE"})),
+        "m",
+        100,
+        32000,
+        128000,
+        32768,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(single_stop["stop"], json!(["DONE"]));
+
+    for bad in [
+        json!({"top_k": -1}),
+        json!({"top_k": 201}),
+        json!({"top_k": 1.5}),
+        json!({"top_k": "20"}),
+        json!({"frequency_penalty": 2.1}),
+        json!({"presence_penalty": -3}),
+        json!({"seed": -1}),
+        json!({"seed": 4294967296u64}),
+        json!({"stop": []}),
+        json!({"stop": ["a", "b", "c", "d", "e"]}),
+        json!({"stop": [123]}),
+        json!({"stop": [""]}),
+        json!({"stop": ["x".repeat(300)]}),
+    ] {
+        assert!(
+            build_allowlisted_payload(&base(bad.clone()), "m", 100, 32000, 128000, 32768, 4096)
+                .is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+}

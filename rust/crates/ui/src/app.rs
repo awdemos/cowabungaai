@@ -13,6 +13,9 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     <h2>"Chats"</h2>
                     <button id="close-sidebar" type="button" class="icon-btn" aria-label="Close sidebar">"Close"</button>
                 </div>
+                <div class="sidebar-search">
+                    <input id="thread-search" type="search" placeholder="Search chats (Ctrl+K)" aria-label="Search chats" autocomplete="off"/>
+                </div>
                 <ul id="thread-list" class="thread-list"></ul>
                 <div class="sidebar-foot">
                     <div class="sidebar-tools">
@@ -52,7 +55,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                     <div id="run-status" class="run-status" aria-hidden="true"></div>
                     <form id="composer" class="composer" aria-busy="false" novalidate>
                         <details class="params">
-                            <summary>"System prompt and settings"</summary>
+                            <summary>"Chat parameters"</summary>
                             <div id="params-error" class="params-error hidden" role="alert"></div>
                             <div class="params-grid">
                                 <label class="field-wide">
@@ -72,6 +75,22 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                     <input id="top-p" type="number" min="0.01" max="1" step="any" placeholder="Default"/>
                                 </label>
                                 <label>
+                                    <span>"Top K"</span>
+                                    <input id="top-k" type="number" min="0" max="200" step="1" placeholder="Default"/>
+                                </label>
+                                <label>
+                                    <span>"Frequency penalty"</span>
+                                    <input id="freq-penalty" type="number" min="-2" max="2" step="any" placeholder="Default"/>
+                                </label>
+                                <label>
+                                    <span>"Presence penalty"</span>
+                                    <input id="pres-penalty" type="number" min="-2" max="2" step="any" placeholder="Default"/>
+                                </label>
+                                <label>
+                                    <span>"Seed"</span>
+                                    <input id="seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"/>
+                                </label>
+                                <label>
                                     <span>"Reasoning effort"</span>
                                     <select id="reasoning-effort">
                                         <option value="">"Default"</option>
@@ -81,6 +100,18 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                                         <option value="off">"off"</option>
                                     </select>
                                 </label>
+                                <label class="field-wide">
+                                    <span>"Stop sequences"</span>
+                                    <textarea id="stop-sequences" rows="2" placeholder="One stop sequence per line (up to 4)" spellcheck="false"></textarea>
+                                </label>
+                            </div>
+                            <div class="params-actions">
+                                <span class="params-note">"Saved per chat. New chat defaults come from Preferences."</span>
+                                <div class="params-actions-btns">
+                                    <button id="reset-chat-params" type="button" class="secondary-btn">"Reset to defaults"</button>
+                                    <button id="export-md-btn" type="button" class="secondary-btn">"Export Markdown"</button>
+                                    <button id="export-json-btn" type="button" class="secondary-btn">"Export JSON"</button>
+                                </div>
                             </div>
                         </details>
                         <div class="composer-row">
@@ -95,7 +126,13 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                         </div>
                     </form>
                     <div class="composer-meta">
-                        <p id="composer-hint" class="hint">"Enter to send, Shift+Enter for newline"</p>
+                        <div class="composer-status-left">
+                            <p id="composer-hint" class="hint">"Enter to send, Shift+Enter for newline"</p>
+                            <div class="context-meter" title="Estimated prompt tokens against the model context window; output budget also reserved">
+                                <div class="context-meter-track"><div id="context-meter-fill" class="context-meter-fill"></div></div>
+                                <span id="context-meter-label">"Context: estimating..."</span>
+                            </div>
+                        </div>
                         <div class="turn-actions-bar">
                             <button id="regenerate" type="button" class="secondary-btn">"Regenerate last turn"</button>
                             <button id="delete-last" type="button" class="secondary-btn">"Delete last turn"</button>
@@ -112,7 +149,7 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                         <button id="preferences-close" type="button" class="icon-btn" aria-label="Close preferences">"×"</button>
                     </div>
                     <div class="modal-body">
-                        <p class="modal-sub">"Default sampling parameters and interface options saved on this browser."</p>
+                        <p class="modal-sub">"Defaults for new chats plus interface options saved on this browser. Existing chats keep their own parameters."</p>
                         <div class="prefs-grid">
                             <label>
                                 <span>"Default max tokens"</span>
@@ -125,6 +162,10 @@ pub fn App(default_model: String, context_window: usize) -> impl IntoView {
                             <label>
                                 <span>"Default top P"</span>
                                 <input id="pref-top-p" type="number" min="0.01" max="1" step="any" placeholder="Default"/>
+                            </label>
+                            <label>
+                                <span>"Default top K"</span>
+                                <input id="pref-top-k" type="number" min="0" max="200" step="1" placeholder="Default"/>
                             </label>
                             <label>
                                 <span>"Default reasoning effort"</span>

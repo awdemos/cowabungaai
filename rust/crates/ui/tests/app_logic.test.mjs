@@ -53,6 +53,14 @@ const {
   stripTrailingMatchingFailedUser,
   estimateTokensDefault,
   initBrowserApp,
+  sanitizeChatParams,
+  defaultChatParams,
+  initialThreadParams,
+  validateStopSequences,
+  filterThreads,
+  computeContextUsage,
+  threadToMarkdown,
+  threadToJsonExport,
   USER_PREFS_STORAGE_KEY,
   sanitizeUserPreferences,
   loadUserPreferences,
@@ -1969,11 +1977,22 @@ test('browser zen mode, preferences persistence, and API key create/list/revoke 
   mk('input', 'max-tokens').value = '4096';
   mk('input', 'temperature');
   mk('input', 'top-p');
+  mk('input', 'top-k');
+  mk('input', 'freq-penalty');
+  mk('input', 'pres-penalty');
+  mk('input', 'seed');
+  mk('textarea', 'stop-sequences');
   mk('select', 'reasoning-effort');
   mk('button', 'regenerate');
   mk('button', 'delete-last');
   mk('div', 'params-error');
   mk('p', 'composer-hint');
+  mk('input', 'thread-search');
+  mk('button', 'reset-chat-params');
+  mk('button', 'export-md-btn');
+  mk('button', 'export-json-btn');
+  mk('div', 'context-meter-fill');
+  mk('span', 'context-meter-label');
 
   mk('button', 'zen-toggle');
   mk('button', 'zen-exit').className = 'zen-exit secondary-btn hidden';
@@ -1986,6 +2005,7 @@ test('browser zen mode, preferences persistence, and API key create/list/revoke 
   mk('input', 'pref-max-tokens');
   mk('input', 'pref-temperature');
   mk('input', 'pref-top-p');
+  mk('input', 'pref-top-k');
   mk('select', 'pref-reasoning-effort');
   mk('input', 'pref-enter-to-send');
   mk('input', 'pref-expand-thinking');
@@ -2094,10 +2114,14 @@ test('browser zen mode, preferences persistence, and API key create/list/revoke 
   doc.getElementById('pref-max-tokens').value = '2048';
   doc.getElementById('pref-enter-to-send').checked = true;
   doc.getElementById('preferences-save').click();
-  assert.equal(doc.getElementById('max-tokens').value, '2048', 'saved max tokens applied to composer');
+  assert.equal(doc.getElementById('max-tokens').value, '8192', 'existing chat keeps its own max tokens on preference save');
   assert.equal(doc.getElementById('preferences-status').textContent, 'Preferences saved.');
   assert.equal(loadUserPreferences(storage).maxTokens, 2048);
   doc.getElementById('preferences-close').click();
+
+  doc.getElementById('new-chat').click();
+  assert.equal(doc.getElementById('max-tokens').value, '2048', 'new chat uses new preference default max tokens');
+  assert.equal(doc.getElementById('top-k').value, '', 'new chat empty default top K renders blank');
   assert.equal(doc.getElementById('preferences-dialog').open, false);
 
   doc.getElementById('api-keys-btn').click();
@@ -2134,4 +2158,198 @@ test('browser zen mode, preferences persistence, and API key create/list/revoke 
   assert.equal(doc.getElementById('api-keys-dialog').open, false);
   assert.equal(doc.getElementById('created-key-value').textContent, '', 'plaintext key cleared from DOM on dialog close');
   assert.equal(doc.getElementById('created-key-box').classList.contains('hidden'), true);
+});
+
+test('per-chat sampling validation and buildChatRequestBody emit top_k, penalties, seed, stop', () => {
+  const valid = validateNumericSettings({
+    maxTokensRaw: '4096', temperatureRaw: '0.7', topPRaw: '0.9',
+    topKRaw: '20', freqPenaltyRaw: '0.3', presPenaltyRaw: '-0.5', seedRaw: '42', stopRaw: 'END\n###\n\n',
+  });
+  assert.equal(valid.valid, true, JSON.stringify(valid.errors));
+  assert.equal(valid.values.topK, 20);
+  assert.equal(valid.values.frequencyPenalty, 0.3);
+  assert.equal(valid.values.presencePenalty, -0.5);
+  assert.equal(valid.values.seed, 42);
+  assert.deepEqual(valid.values.stop, ['END', '###']);
+
+  for (const bad of [
+    { topKRaw: '-1' }, { topKRaw: '201' }, { topKRaw: '2.5' }, { topKRaw: 'abc' },
+    { freqPenaltyRaw: '-2.5' }, { presPenaltyRaw: '3' }, { seedRaw: '-1' }, { seedRaw: '4294967296' },
+    { stopRaw: 'a\nb\nc\nd\ne' }, { stopRaw: 'x'.repeat(129) },
+  ]) {
+    assert.equal(validateNumericSettings(bad).valid, false, `expected invalid: ${JSON.stringify(bad)}`);
+  }
+  assert.equal(validateNumericSettings({ topKRaw: '0' }).valid, true, 'top_k 0 allowed to disable');
+  assert.equal(validateStopSequences([]).valid, true);
+
+  const body = buildChatRequestBody({
+    model: 'm', threadMessages: [{ role: 'user', content: 'hi' }],
+    maxTokens: 100, temperature: 0.5, topP: 0.8, topK: 15, frequencyPenalty: 0.2, presencePenalty: 0.1, seed: 7, stop: 'DONE\nSTOP',
+  });
+  assert.equal(body.top_k, 15);
+  assert.equal(body.frequency_penalty, 0.2);
+  assert.equal(body.presence_penalty, 0.1);
+  assert.equal(body.seed, 7);
+  assert.deepEqual(body.stop, ['DONE', 'STOP']);
+
+  const plain = buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }] });
+  assert.equal('top_k' in plain, false, 'top_k omitted when unset');
+  assert.equal('stop' in plain, false, 'stop omitted when unset');
+
+  assert.throws(() => buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], topK: 500 }), ParamValidationError);
+  assert.equal(sanitizeChatParams({ topK: 500, topP: 0 }).topK, null);
+});
+
+test('per-chat params round-trip through serializeThreads and threadToMarkdown/JSON exports', () => {
+  const t = createThread('t-export', 'model-x', 'My export chat', 123);
+  t.systemPrompt = 'Be precise.';
+  t.params = sanitizeChatParams({ maxTokens: 2048, topK: 12, temperature: 0.2, stop: 'END' });
+  t.messages.push({ role: 'user', content: 'Question one' }, { role: 'assistant', content: 'Answer one', reasoning: 'thought', status: 'complete' });
+  const other = createThread('t-other', 'model-x', 'Other topic', 124);
+  other.params = sanitizeChatParams({ maxTokens: 512, topK: 0, topP: 0.5 });
+  const s = serializeThreads([t, other], 't-other');
+  const restored = deserializeThreads(s, 'model-x');
+  assert.equal(restored.threads[0].params.topK, 12);
+  assert.equal(restored.threads[0].params.stop, 'END');
+  assert.equal(restored.threads[1].params.topK, 0);
+  assert.equal(restored.threads[1].params.maxTokens, 512);
+
+  const md = threadToMarkdown(restored.threads[0]);
+  assert.ok(md.startsWith('# My export chat'));
+  assert.ok(md.includes('## System prompt') && md.includes('### User') && md.includes('Question one') && md.includes('Answer one'));
+  const exported = JSON.parse(threadToJsonExport(restored.threads[0]));
+  assert.equal(exported.format, 'cowabunga-thread/v1');
+  assert.equal(exported.params.topK, 12);
+  assert.equal(exported.messages.length, 2);
+
+  const f = filterThreads([t, other], 'ANSWER ONE');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].id, 't-export');
+  assert.equal(filterThreads([t, other], 'Other')[0].id, 't-other');
+  assert.equal(filterThreads([t, other], 'no-such-token').length, 0);
+  assert.equal(filterThreads([t, other], '').length, 2);
+
+  const u = computeContextUsage({ messages: [{ role: 'user', content: 'abcd'.repeat(100) }], maxTokens: 100, contextWindow: 10000 });
+  assert.equal(u.promptTokens, 104);
+  assert.equal(u.ratio, 104 / 10000);
+});
+
+test('per-chat params isolate across thread switches, persist, and send in chat body; search filters sidebar', async () => {
+  const doc = makeDoc();
+  const outer = doc.createElement('div');
+  const root = doc.createElement('div');
+  root.className = 'app-layout';
+  root.setAttribute('data-context-window', '32768');
+  outer.appendChild(root);
+  const mk = (tag, id, parent = root) => {
+    const el = doc.createElement(tag);
+    if (id) el.id = id;
+    parent.appendChild(el);
+    return el;
+  };
+  mk('div', 'messages');
+  const model = mk('select', 'model');
+  model.setAttribute('data-default-model', 'mock-model');
+  model.value = 'mock-model';
+  mk('option', null, model).value = 'mock-model';
+  const form = mk('form', 'composer');
+  mk('textarea', 'prompt', form);
+  mk('button', 'send', form);
+  mk('button', 'stop', form);
+  mk('button', 'new-chat');
+  mk('aside', 'sidebar');
+  mk('ul', 'thread-list');
+  mk('button', 'toggle-sidebar');
+  mk('button', 'close-sidebar');
+  mk('div', 'sidebar-backdrop');
+  mk('button', 'logout-btn');
+  mk('div', 'status-live');
+  mk('div', 'run-status');
+  mk('div', 'model-status');
+  mk('button', 'jump-bottom');
+  mk('textarea', 'system-prompt');
+  mk('input', 'max-tokens').value = '4096';
+  mk('input', 'temperature');
+  mk('input', 'top-p');
+  mk('input', 'top-k');
+  mk('input', 'freq-penalty');
+  mk('input', 'pres-penalty');
+  mk('input', 'seed');
+  mk('textarea', 'stop-sequences');
+  mk('select', 'reasoning-effort');
+  mk('button', 'regenerate');
+  mk('button', 'delete-last');
+  mk('div', 'params-error');
+  mk('p', 'composer-hint');
+  mk('input', 'thread-search');
+  mk('button', 'reset-chat-params');
+  mk('button', 'export-md-btn');
+  mk('button', 'export-json-btn');
+  mk('div', 'context-meter-fill');
+  mk('span', 'context-meter-label');
+
+  doc.getElementById = (id) => {
+    let found = null;
+    walkTree(outer, (n) => { if (!found && n.id === id) found = n; });
+    return found;
+  };
+  doc.querySelector = (sel) => outer.querySelector(sel);
+
+  const store = new Map();
+  const chatBodies = [];
+  const win = {
+    innerWidth: 1280,
+    navigator: {},
+    location: { assign() {} },
+    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    fetch: async (url, opts = {}) => {
+      if (String(url).includes('/ui-api/models')) {
+        return responseLike(200, JSON.stringify({ data: [{ id: 'mock-model' }] }), { 'content-type': 'application/json' });
+      }
+      if (String(url).includes('/ui-api/chat')) {
+        chatBodies.push(JSON.parse(opts.body));
+        return responseLike(200, sseEvent(contentChunk('ok', 'stop')) + 'data: [DONE]\n\n');
+      }
+      throw new Error('unexpected fetch ' + url);
+    },
+  };
+
+  initBrowserApp(doc, win);
+  await tick(20);
+
+  const fireInput = (el) => { for (const fn of el.listeners.input || []) fn({ type: 'input' }); };
+  const topK = doc.getElementById('top-k');
+  topK.value = '25';
+  fireInput(topK);
+  const stop = doc.getElementById('stop-sequences');
+  stop.value = 'END\n###';
+  fireInput(stop);
+  doc.getElementById('prompt').value = 'first chat message';
+  doc.getElementById('composer').requestSubmit();
+  await tick(40);
+  assert.equal(chatBodies.length, 1);
+  assert.equal(chatBodies[0].top_k, 25);
+  assert.deepEqual(chatBodies[0].stop, ['END', '###']);
+
+  const firstThreadId = [...store.values()].join('|').includes('first chat message') ? JSON.parse(store.get(STORAGE_KEY)).activeThreadId : null;
+  assert.ok(firstThreadId, 'active thread persisted with params');
+
+  doc.getElementById('new-chat').click();
+  assert.equal(topK.value, '', 'new chat has default empty top K, not first chat top K');
+  topK.value = '5';
+  fireInput(topK);
+  doc.getElementById('thread-search').value = 'first chat';
+  fireInput(doc.getElementById('thread-search'));
+  const listEl = doc.getElementById('thread-list');
+  assert.equal(countTag(listEl, 'LI'), 1, 'search filters sidebar thread list to matching title');
+  assert.ok(listEl.textContent.includes('first chat message') || listEl.textContent.includes('first chat'));
+
+  // Switch back to first thread via open button in sidebar list
+  const openBtn = listEl.childNodes[0].childNodes[0];
+  openBtn.click();
+  await tick(10);
+  assert.equal(doc.getElementById('top-k').value, '25', 'switching back restores thread-specific top K');
+  assert.equal(doc.getElementById('stop-sequences').value, 'END\n###');
+  assert.ok(doc.getElementById('context-meter-label').textContent.startsWith('Context: ~'));
 });

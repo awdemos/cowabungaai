@@ -929,7 +929,7 @@ export function classifyStreamEnd(state, { stoppedByUser = false, preResponseErr
 }
 
 export function createThread(id, model, title = 'New chat', now = Date.now()) {
-  return { id, title, model, updatedAt: now, systemPrompt: '', messages: [] };
+  return { id, title, model, updatedAt: now, systemPrompt: '', params: defaultChatParams(), messages: [] };
 }
 
 export function titleFromPrompt(text) {
@@ -980,9 +980,130 @@ export class ParamValidationError extends Error {
   }
 }
 
-export function validateNumericSettings({ maxTokensRaw = '', temperatureRaw = '', topPRaw = '' } = {}) {
+export function validateStopSequences(raw) {
+  const lines = Array.isArray(raw)
+    ? raw.map((s) => String(s ?? ''))
+    : String(raw ?? '').split(/\r?\n/);
+  const sequences = lines.map((s) => s.trim()).filter((s) => s.length > 0);
+  if (sequences.length > 4) {
+    return { valid: false, sequences: [], error: 'Stop sequences allow at most 4 entries (one per line).' };
+  }
+  if (sequences.some((s) => s.length > 128)) {
+    return { valid: false, sequences: [], error: 'Each stop sequence must be 128 characters or fewer.' };
+  }
+  return { valid: true, sequences, error: '' };
+}
+
+export function sanitizeChatParams(raw) {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const optNum = (v) => (v === '' || v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+  const mt = optNum(r.maxTokens);
+  const t = optNum(r.temperature);
+  const p = optNum(r.topP);
+  const k = optNum(r.topK);
+  const fp = optNum(r.frequencyPenalty);
+  const pp = optNum(r.presencePenalty);
+  const sd = optNum(r.seed);
+  let stop = '';
+  if (typeof r.stop === 'string') stop = r.stop.slice(0, 1024);
+  else if (Array.isArray(r.stop)) stop = r.stop.map((s) => String(s ?? '')).join('\n').slice(0, 1024);
+  return {
+    maxTokens: mt !== null && Number.isInteger(mt) && mt >= 1 && mt <= 32768 ? mt : 4096,
+    temperature: t !== null && t >= 0 && t <= 2 ? t : null,
+    topP: p !== null && p > 0 && p <= 1 ? p : null,
+    topK: k !== null && Number.isInteger(k) && k >= 0 && k <= 200 ? k : null,
+    frequencyPenalty: fp !== null && fp >= -2 && fp <= 2 ? fp : null,
+    presencePenalty: pp !== null && pp >= -2 && pp <= 2 ? pp : null,
+    seed: sd !== null && Number.isInteger(sd) && sd >= 0 && sd <= 4294967295 ? sd : null,
+    reasoningEffort: typeof r.reasoningEffort === 'string' && VALID_REASONING_EFFORTS.includes(r.reasoningEffort) ? r.reasoningEffort : '',
+    stop,
+  };
+}
+
+export function defaultChatParams(prefs = null) {
+  const p = sanitizeUserPreferences(prefs || {});
+  return sanitizeChatParams({
+    maxTokens: p.maxTokens,
+    temperature: p.temperature,
+    topP: p.topP,
+    topK: p.topK,
+    reasoningEffort: p.reasoningEffort,
+  });
+}
+
+export function initialThreadParams(thread, prefs) {
+  if (thread?.params) {
+    const sp = sanitizeChatParams(thread.params);
+    const untouchedDefault = JSON.stringify(sp) === JSON.stringify(defaultChatParams());
+    const hasHistory = Array.isArray(thread.messages) && thread.messages.length > 0;
+    if (!untouchedDefault || hasHistory) return sp;
+  }
+  return defaultChatParams(prefs);
+}
+
+export function filterThreads(threads, query) {
+  const list = Array.isArray(threads) ? threads : [];
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return list.slice();
+  return list.filter((t) => {
+    if (String(t.title || '').toLowerCase().includes(q)) return true;
+    const msgs = Array.isArray(t.messages) ? t.messages : [];
+    return msgs.some((m) => String(m.content || '').toLowerCase().includes(q));
+  });
+}
+
+export function computeContextUsage({ messages = [], systemPrompt = '', maxTokens = 4096, contextWindow = DEFAULT_CONTEXT_WINDOW, estimateTokens = estimateTokensDefault } = {}) {
+  const apiMsgs = buildApiMessages(Array.isArray(messages) ? messages : [], { systemPrompt });
+  let promptTokens = 0;
+  for (const m of apiMsgs) promptTokens += Math.max(0, Number(estimateTokens(m.content)) || 0) + 4;
+  const win = Number(contextWindow) > 0 ? Number(contextWindow) : DEFAULT_CONTEXT_WINDOW;
+  const mt = Number.isInteger(Number(maxTokens)) && Number(maxTokens) > 0 ? Number(maxTokens) : 4096;
+  return { promptTokens, maxTokens: mt, contextWindow: win, ratio: promptTokens / win };
+}
+
+export function threadToMarkdown(thread) {
+  const t = thread && typeof thread === 'object' ? thread : {};
+  const title = String(t.title || 'Untitled chat');
+  const lines = [`# ${title}`, '', `Model: ${t.model || ''}`, ''];
+  if (typeof t.systemPrompt === 'string' && t.systemPrompt.trim()) {
+    lines.push('## System prompt', '', t.systemPrompt, '');
+  }
+  lines.push('---', '');
+  for (const m of Array.isArray(t.messages) ? t.messages : []) {
+    lines.push(m.role === 'user' ? '### User' : '### Assistant', '');
+    if (m.reasoning) lines.push('<details><summary>Thinking</summary>', '', String(m.reasoning), '', '</details>', '');
+    lines.push(String(m.content || ''), '');
+  }
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+export function threadToJsonExport(thread) {
+  const t = thread && typeof thread === 'object' ? thread : {};
+  return JSON.stringify({
+    format: 'cowabunga-thread/v1',
+    title: String(t.title || 'Untitled chat'),
+    model: String(t.model || ''),
+    systemPrompt: String(t.systemPrompt || ''),
+    params: sanitizeChatParams(t.params),
+    messages: Array.isArray(t.messages) ? t.messages : [],
+  }, null, 2);
+}
+
+export function validateNumericSettings({
+  maxTokensRaw = '',
+  temperatureRaw = '',
+  topPRaw = '',
+  topKRaw = '',
+  freqPenaltyRaw = '',
+  presPenaltyRaw = '',
+  seedRaw = '',
+  stopRaw = '',
+} = {}) {
   const errors = [];
-  const values = { maxTokens: 4096, temperature: null, topP: null };
+  const values = {
+    maxTokens: 4096, temperature: null, topP: null, topK: null,
+    frequencyPenalty: null, presencePenalty: null, seed: null, stop: [],
+  };
 
   const mt = String(maxTokensRaw ?? '').trim();
   if (mt === '') {
@@ -1019,6 +1140,24 @@ export function validateNumericSettings({ maxTokensRaw = '', temperatureRaw = ''
       values.topP = n;
     }
   }
+
+  const optRange = (raw, min, max, integer, fieldId, msg) => {
+    const s = String(raw ?? '').trim();
+    if (s === '') return null;
+    const n = Number(s);
+    if (!Number.isFinite(n) || (integer && !Number.isInteger(n)) || n < min || n > max) {
+      errors.push({ fieldId, message: msg });
+      return null;
+    }
+    return n;
+  };
+  values.topK = optRange(topKRaw, 0, 200, true, 'top-k', 'Top K must be an integer between 0 and 200 (0 disables).');
+  values.frequencyPenalty = optRange(freqPenaltyRaw, -2, 2, false, 'freq-penalty', 'Frequency penalty must be between -2 and 2.');
+  values.presencePenalty = optRange(presPenaltyRaw, -2, 2, false, 'pres-penalty', 'Presence penalty must be between -2 and 2.');
+  values.seed = optRange(seedRaw, 0, 4294967295, true, 'seed', 'Seed must be a non-negative integer up to 4294967295.');
+  const st = validateStopSequences(stopRaw);
+  if (!st.valid) errors.push({ fieldId: 'stop-sequences', message: st.error });
+  values.stop = st.sequences;
 
   return { valid: errors.length === 0, errors, values };
 }
@@ -1084,6 +1223,11 @@ export function buildChatRequestBody({
   maxTokens = 4096,
   temperature = null,
   topP = null,
+  topK = null,
+  frequencyPenalty = null,
+  presencePenalty = null,
+  seed = null,
+  stop = '',
   reasoningEffort = '',
   contextWindow = DEFAULT_CONTEXT_WINDOW,
   estimateTokens = undefined,
@@ -1123,6 +1267,29 @@ export function buildChatRequestBody({
   if (topP !== null && topP !== undefined && topP !== '') {
     body.top_p = Number(topP);
   }
+  if (topK !== null && topK !== undefined && topK !== '') {
+    const k = Number(topK);
+    if (!Number.isInteger(k) || k < 0 || k > 200) throw new ParamValidationError('Top K must be an integer between 0 and 200.', 'top-k');
+    body.top_k = k;
+  }
+  for (const [val, key, label] of [
+    [frequencyPenalty, 'frequency_penalty', 'Frequency penalty'],
+    [presencePenalty, 'presence_penalty', 'Presence penalty'],
+  ]) {
+    if (val !== null && val !== undefined && val !== '') {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < -2 || n > 2) throw new ParamValidationError(`${label} must be between -2 and 2.`, 'params');
+      body[key] = n;
+    }
+  }
+  if (seed !== null && seed !== undefined && seed !== '') {
+    const s = Number(seed);
+    if (!Number.isInteger(s) || s < 0 || s > 4294967295) throw new ParamValidationError('Seed must be a non-negative integer.', 'seed');
+    body.seed = s;
+  }
+  const stCheck = validateStopSequences(stop);
+  if (!stCheck.valid) throw new ParamValidationError(stCheck.error, 'stop-sequences');
+  if (stCheck.sequences.length > 0) body.stop = stCheck.sequences;
   if (typeof reasoningEffort === 'string' && REASONING_EFFORTS.includes(reasoningEffort)) {
     body.reasoning_effort = reasoningEffort;
   }
@@ -1166,6 +1333,7 @@ export function sanitizeUserPreferences(raw) {
     maxTokens: Number.isInteger(mt) && mt >= 1 && mt <= 32768 ? mt : 4096,
     temperature: Number.isFinite(t) && t >= 0 && t <= 2 ? t : null,
     topP: Number.isFinite(p) && p > 0 && p <= 1 ? p : null,
+    topK: (r.topK === '' || r.topK === null || r.topK === undefined ? NaN : Number(r.topK)) >= 0 && Number.isInteger(Number(r.topK)) && Number(r.topK) <= 200 ? Number(r.topK) : null,
     reasoningEffort: typeof r.reasoningEffort === 'string' && VALID_REASONING_EFFORTS.includes(r.reasoningEffort) ? r.reasoningEffort : '',
     enterToSend: typeof r.enterToSend === 'boolean' ? r.enterToSend : true,
     expandThinking: r.expandThinking === true,
@@ -1332,6 +1500,7 @@ function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAG
     model: typeof t.model === 'string' && t.model ? t.model : fallbackModel,
     updatedAt: Number.isFinite(t.updatedAt) ? t.updatedAt : Date.now(),
     systemPrompt: typeof t.systemPrompt === 'string' ? t.systemPrompt.slice(0, 8000) : '',
+    params: sanitizeChatParams(t.params),
     messages,
   };
 }
@@ -1374,7 +1543,7 @@ export function serializeThreads(threads, activeThreadId, { maxThreads = 50, max
     const suffixSums = new Array(msgLengths.length + 1);
     suffixSums[msgLengths.length] = 0;
     for (let i = msgLengths.length - 1; i >= 0; i -= 1) suffixSums[i] = suffixSums[i + 1] + msgLengths[i];
-    const baseLen = jsonLengthOf({ id: t.id, title: t.title, model: t.model, updatedAt: t.updatedAt, systemPrompt: t.systemPrompt, messages: [] });
+    const baseLen = jsonLengthOf({ id: t.id, title: t.title, model: t.model, updatedAt: t.updatedAt, systemPrompt: t.systemPrompt, params: t.params, messages: [] });
     perThreadInfo.set(t.id, { msgLengths, suffixSums, baseLen });
   }
 
@@ -1557,6 +1726,11 @@ export class ChatRunController {
         maxTokens: params.maxTokens ?? 4096,
         temperature: params.temperature,
         topP: params.topP,
+        topK: params.topK,
+        frequencyPenalty: params.frequencyPenalty,
+        presencePenalty: params.presencePenalty,
+        seed: params.seed,
+        stop: params.stop,
         reasoningEffort: params.reasoningEffort,
         contextWindow,
         includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
@@ -1888,6 +2062,7 @@ export function initBrowserApp(doc = document, win = window) {
   const prefTemperatureInput = byId('pref-temperature');
   const prefTopPInput = byId('pref-top-p');
   const prefReasoningSelect = byId('pref-reasoning-effort');
+  const prefTopKInput = byId('pref-top-k');
   const prefEnterToSendInput = byId('pref-enter-to-send');
   const prefExpandThinkingInput = byId('pref-expand-thinking');
   const prefCompactDensityInput = byId('pref-compact-density');
@@ -1915,6 +2090,17 @@ export function initBrowserApp(doc = document, win = window) {
   const maxTokensInput = byId('max-tokens');
   const temperatureInput = byId('temperature');
   const topPInput = byId('top-p');
+  const topKInput = byId('top-k');
+  const freqPenaltyInput = byId('freq-penalty');
+  const presPenaltyInput = byId('pres-penalty');
+  const seedInput = byId('seed');
+  const stopSequencesInput = byId('stop-sequences');
+  const threadSearchInput = byId('thread-search');
+  const resetChatParamsBtn = byId('reset-chat-params');
+  const exportMdBtn = byId('export-md-btn');
+  const exportJsonBtn = byId('export-json-btn');
+  const contextMeterFill = byId('context-meter-fill');
+  const contextMeterLabel = byId('context-meter-label');
   const reasoningSelect = byId('reasoning-effort');
   const regenerateBtn = byId('regenerate');
   const deleteLastBtn = byId('delete-last');
@@ -1929,6 +2115,7 @@ export function initBrowserApp(doc = document, win = window) {
   let currentPrefs = loadUserPreferences(storage);
   const loaded = loadThreadsFromStorage(storage, defaultModel);
   let threads = loaded.threads;
+  for (const t of threads) t.params = initialThreadParams(t, currentPrefs);
   let activeThreadId = loaded.activeThreadId;
   let stickToBottom = true;
   let isComposing = false;
@@ -1944,12 +2131,18 @@ export function initBrowserApp(doc = document, win = window) {
     else clearTimeout(id);
   };
 
+  const createLocalThread = (title = 'New chat') => {
+    const t = createThread(makeLocalId(), modelSelect.value || defaultModel, title);
+    t.params = defaultChatParams(currentPrefs);
+    return t;
+  };
+
   const activeThread = () => {
     let t = threads.find((item) => item.id === activeThreadId);
     if (!t) {
       t = threads[0] || null;
       if (!t) {
-        t = createThread(makeLocalId(), modelSelect.value || defaultModel, 'New chat');
+        t = createLocalThread('New chat');
         threads.push(t);
       }
       activeThreadId = t.id;
@@ -1959,6 +2152,7 @@ export function initBrowserApp(doc = document, win = window) {
 
   let persistDirty = false;
   let persistScheduled = false;
+  let contextMeterFrame = null;
   const flushPersistNow = () => {
     persistDirty = false;
     saveThreadsToStorage(storage, threads, activeThreadId);
@@ -2098,6 +2292,8 @@ export function initBrowserApp(doc = document, win = window) {
     } else if (systemPromptInput) {
       systemPromptInput.value = '';
     }
+    loadThreadParamsToForm(thread);
+    scheduleContextMeter();
     if (thread.model) {
       const hasOpt = Array.from(modelSelect.options || []).some((o) => o.value === thread.model);
       if (hasOpt) modelSelect.value = thread.model;
@@ -2125,7 +2321,15 @@ export function initBrowserApp(doc = document, win = window) {
   const renderSidebar = () => {
     if (!threadListEl) return;
     threadListEl.replaceChildren();
-    for (const t of threads) {
+    const visible = filterThreads(threads, threadSearchInput?.value || '');
+    if (visible.length === 0) {
+      const emptyLi = doc.createElement('li');
+      emptyLi.className = 'thread-list-empty';
+      emptyLi.textContent = 'No matching chats';
+      threadListEl.appendChild(emptyLi);
+      return;
+    }
+    for (const t of visible) {
       const li = doc.createElement('li');
       li.className = 'thread-item' + (t.id === activeThreadId ? ' active' : '');
       const openBtn = doc.createElement('button');
@@ -2165,7 +2369,7 @@ export function initBrowserApp(doc = document, win = window) {
         if (wasActive) {
           clearRunDomEntries();
           if (!threads.length) {
-            const fresh = createThread(makeLocalId(), modelSelect.value || defaultModel, 'New chat');
+            const fresh = createLocalThread('New chat');
             threads.push(fresh);
           }
           activeThreadId = threads[threads.length - 1].id;
@@ -2403,6 +2607,7 @@ export function initBrowserApp(doc = document, win = window) {
           if (p.outcome.kind === 'stopped') input.focus();
         }
         syncTurnActionsUI();
+        scheduleContextMeter();
       }
     },
   });
@@ -2440,12 +2645,7 @@ export function initBrowserApp(doc = document, win = window) {
 
   function applyPreferences(p, applyFields) {
     layoutEl?.classList.toggle('density-compact', Boolean(p.compactDensity));
-    if (applyFields !== false) {
-      if (maxTokensInput) maxTokensInput.value = String(p.maxTokens);
-      if (temperatureInput) temperatureInput.value = p.temperature === null ? '' : String(p.temperature);
-      if (topPInput) topPInput.value = p.topP === null ? '' : String(p.topP);
-      if (reasoningSelect) reasoningSelect.value = p.reasoningEffort;
-    }
+    if (applyFields !== false) scheduleContextMeter();
     if (composerHintEl) {
       composerHintEl.textContent = p.enterToSend
         ? 'Enter to send, Shift+Enter for newline'
@@ -2461,6 +2661,7 @@ export function initBrowserApp(doc = document, win = window) {
     if (prefMaxTokensInput) prefMaxTokensInput.value = String(p.maxTokens);
     if (prefTemperatureInput) prefTemperatureInput.value = p.temperature === null ? '' : String(p.temperature);
     if (prefTopPInput) prefTopPInput.value = p.topP === null ? '' : String(p.topP);
+    if (prefTopKInput) prefTopKInput.value = p.topK === null || p.topK === undefined ? '' : String(p.topK);
     if (prefReasoningSelect) prefReasoningSelect.value = p.reasoningEffort;
     if (prefEnterToSendInput) prefEnterToSendInput.checked = p.enterToSend;
     if (prefExpandThinkingInput) prefExpandThinkingInput.checked = p.expandThinking;
@@ -2473,6 +2674,7 @@ export function initBrowserApp(doc = document, win = window) {
       maxTokens: prefMaxTokensInput ? prefMaxTokensInput.value : 4096,
       temperature: prefTemperatureInput ? prefTemperatureInput.value : '',
       topP: prefTopPInput ? prefTopPInput.value : '',
+      topK: prefTopKInput ? prefTopKInput.value : '',
       reasoningEffort: prefReasoningSelect ? prefReasoningSelect.value : '',
       enterToSend: prefEnterToSendInput ? Boolean(prefEnterToSendInput.checked) : true,
       expandThinking: Boolean(prefExpandThinkingInput?.checked),
@@ -2718,6 +2920,12 @@ export function initBrowserApp(doc = document, win = window) {
   });
 
   win.addEventListener?.('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault?.();
+      threadSearchInput?.focus?.();
+      threadSearchInput?.select?.();
+      return;
+    }
     if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'z' || e.key === 'Z')) {
       e.preventDefault?.();
       const next = !layoutEl?.classList.contains('zen-mode');
@@ -2731,14 +2939,117 @@ export function initBrowserApp(doc = document, win = window) {
     }
   });
 
+  function loadThreadParamsToForm(thread) {
+    const p = sanitizeChatParams(thread?.params);
+    if (thread) thread.params = p;
+    if (maxTokensInput) maxTokensInput.value = String(p.maxTokens);
+    if (temperatureInput) temperatureInput.value = p.temperature === null ? '' : String(p.temperature);
+    if (topPInput) topPInput.value = p.topP === null ? '' : String(p.topP);
+    if (topKInput) topKInput.value = p.topK === null ? '' : String(p.topK);
+    if (freqPenaltyInput) freqPenaltyInput.value = p.frequencyPenalty === null ? '' : String(p.frequencyPenalty);
+    if (presPenaltyInput) presPenaltyInput.value = p.presencePenalty === null ? '' : String(p.presencePenalty);
+    if (seedInput) seedInput.value = p.seed === null ? '' : String(p.seed);
+    if (reasoningSelect) reasoningSelect.value = p.reasoningEffort;
+    if (stopSequencesInput) stopSequencesInput.value = p.stop;
+  }
+
+  function onParamFormInput() {
+    const t = activeThread();
+    t.params = sanitizeChatParams({
+      maxTokens: maxTokensInput?.value,
+      temperature: temperatureInput?.value,
+      topP: topPInput?.value,
+      topK: topKInput?.value,
+      frequencyPenalty: freqPenaltyInput?.value,
+      presencePenalty: presPenaltyInput?.value,
+      seed: seedInput?.value,
+      reasoningEffort: reasoningSelect?.value || '',
+      stop: stopSequencesInput?.value || '',
+    });
+    persistNow();
+    scheduleContextMeter();
+  }
+
+  function updateContextMeter() {
+    const t = activeThread();
+    const maxTok = Number(maxTokensInput?.value) || 4096;
+    const win = modelContextSizes.get(modelSelect.value) || defaultContextWindow;
+    const u = computeContextUsage({
+      messages: t?.messages || [],
+      systemPrompt: systemPromptInput?.value || '',
+      maxTokens: maxTok,
+      contextWindow: win,
+    });
+    if (contextMeterLabel) {
+      contextMeterLabel.textContent = `Context: ~${u.promptTokens.toLocaleString()} / ${u.contextWindow.toLocaleString()} tok`;
+      contextMeterLabel.setAttribute('title', `Estimated prompt tokens. Also reserving ${u.maxTokens} max output tokens.`);
+    }
+    if (contextMeterFill) {
+      const pct = Math.max(1, Math.min(100, Math.round(u.ratio * 100)));
+      contextMeterFill.setAttribute('style', `width: ${pct}%`);
+      contextMeterFill.className = 'context-meter-fill' + (u.ratio > 0.9 ? ' danger' : (u.ratio > 0.75 ? ' warn' : ''));
+    }
+  }
+
+  function scheduleContextMeter() {
+    if (contextMeterFrame !== null && contextMeterFrame !== undefined) return;
+    contextMeterFrame = scheduleFrame(() => {
+      contextMeterFrame = null;
+      updateContextMeter();
+    });
+  }
+
+  function downloadChatExport(asJson) {
+    const t = activeThread();
+    const text = asJson ? threadToJsonExport(t) : threadToMarkdown(t);
+    const urlApi = win.URL || (typeof URL !== 'undefined' ? URL : null);
+    const BlobCtor = win.Blob || (typeof Blob !== 'undefined' ? Blob : null);
+    if (!urlApi?.createObjectURL || !BlobCtor) return false;
+    const blob = new BlobCtor([text], { type: asJson ? 'application/json' : 'text/markdown' });
+    const url = urlApi.createObjectURL(blob);
+    const a = doc.createElement('a');
+    const slug = String(t.title || 'chat').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'chat';
+    a.setAttribute('href', url);
+    a.setAttribute('download', `${slug}.${asJson ? 'json' : 'md'}`);
+    doc.body?.appendChild(a);
+    a.click?.();
+    a.remove?.();
+    setTimeout(() => { try { urlApi.revokeObjectURL(url); } catch {} }, 1000);
+    return true;
+  }
+
+  for (const el of [maxTokensInput, temperatureInput, topPInput, topKInput, freqPenaltyInput, presPenaltyInput, seedInput, stopSequencesInput]) {
+    el?.addEventListener('input', onParamFormInput);
+  }
+  reasoningSelect?.addEventListener('change', onParamFormInput);
+  systemPromptInput?.addEventListener('input', scheduleContextMeter);
+  threadSearchInput?.addEventListener('input', () => renderSidebar());
+  resetChatParamsBtn?.addEventListener('click', () => {
+    const t = activeThread();
+    t.params = defaultChatParams(currentPrefs);
+    loadThreadParamsToForm(t);
+    persistNow();
+    scheduleContextMeter();
+    setStatusLive('Chat parameters reset to defaults');
+  });
+  exportMdBtn?.addEventListener('click', () => { downloadChatExport(false); });
+  exportJsonBtn?.addEventListener('click', () => { downloadChatExport(true); });
+
+  const paramFieldIds = ['max-tokens', 'temperature', 'top-p', 'top-k', 'freq-penalty', 'pres-penalty', 'seed', 'stop-sequences'];
+
   const readRawNumeric = () => ({
     maxTokensRaw: (maxTokensInput?.validity?.badInput ? 'NaN' : maxTokensInput?.value) ?? '',
     temperatureRaw: (temperatureInput?.validity?.badInput ? 'NaN' : temperatureInput?.value) ?? '',
     topPRaw: (topPInput?.validity?.badInput ? 'NaN' : topPInput?.value) ?? '',
+    topKRaw: (topKInput?.validity?.badInput ? 'NaN' : topKInput?.value) ?? '',
+    freqPenaltyRaw: (freqPenaltyInput?.validity?.badInput ? 'NaN' : freqPenaltyInput?.value) ?? '',
+    presPenaltyRaw: (presPenaltyInput?.validity?.badInput ? 'NaN' : presPenaltyInput?.value) ?? '',
+    seedRaw: (seedInput?.validity?.badInput ? 'NaN' : seedInput?.value) ?? '',
+    stopRaw: stopSequencesInput?.value || '',
   });
 
   const clearParamErrors = () => {
-    for (const id of ['max-tokens', 'temperature', 'top-p']) byId(id)?.classList.remove('input-invalid');
+    for (const id of paramFieldIds) byId(id)?.classList.remove('input-invalid');
     if (paramsErrorEl) {
       paramsErrorEl.textContent = '';
       paramsErrorEl.classList.add('hidden');
@@ -2765,6 +3076,11 @@ export function initBrowserApp(doc = document, win = window) {
       maxTokens: v.values.maxTokens,
       temperature: v.values.temperature,
       topP: v.values.topP,
+      topK: v.values.topK,
+      frequencyPenalty: v.values.frequencyPenalty,
+      presencePenalty: v.values.presencePenalty,
+      seed: v.values.seed,
+      stop: stopSequencesInput?.value || '',
       reasoningEffort: reasoningSelect?.value || '',
       contextWindow: modelContextSizes.get(modelSelect.value) || defaultContextWindow,
     };
@@ -2781,6 +3097,7 @@ export function initBrowserApp(doc = document, win = window) {
 
     const thread = activeThread();
     if (systemPromptInput) thread.systemPrompt = systemPromptInput.value;
+    thread.params = sanitizeChatParams(readParams());
     thread.model = modelSelect.value || thread.model || defaultModel;
 
     // Composer retry of a restored failed prompt replaces the trailing matching failed entry instead of duplicating it.
@@ -2803,7 +3120,7 @@ export function initBrowserApp(doc = document, win = window) {
   const handleNewChat = () => {
     runController.cancelActiveForSwitch({ reason: 'new-chat' });
     clearRunDomEntries();
-    const t = createThread(makeLocalId(), modelSelect.value || defaultModel, 'New chat');
+    const t = createLocalThread('New chat');
     threads.push(t);
     activeThreadId = t.id;
     renderSidebar();
@@ -2855,7 +3172,7 @@ export function initBrowserApp(doc = document, win = window) {
 
   jumpBottomBtn?.addEventListener('click', scrollToBottomNow);
 
-  for (const id of ['max-tokens', 'temperature', 'top-p']) {
+  for (const id of paramFieldIds) {
     byId(id)?.addEventListener('input', () => {
       const el = byId(id);
       el?.classList.remove('input-invalid');
