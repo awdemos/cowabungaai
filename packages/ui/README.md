@@ -59,6 +59,24 @@ conversation history is persisted browser-locally via `localStorage` (per
 browser profile) and restored in the browser on reload. The API's dev thread
 endpoints use a volatile in-memory store and are not a durable history backend.
 
+## Model name alignment with the API
+
+`MODEL` (Zarf variable, mapped to `DEFAULT_MODEL`) must be a model ID that the
+paired API registers and routes to a live model backend:
+
+- Bundled CPU and GPU UDS bundles set `cowabunga-ui.model` and `cowabunga-api.model`
+  to `ThinkingCap-Qwen4-35B-A3B-Q4_K_M` and set the API `GRPC_MODELS` map with that
+  exact public model name pointing at the bundle's real gRPC Service
+  (`llama-cpp-python-model.cowabungaai.svc.cluster.local:50051` on CPU or
+  `vllm-model.cowabunga.svc.cluster.local:50051` on GPU). `GRPC_MODELS` values use
+  `name=http://host:port,...` format with full `http://` or `https://` URIs; the
+  `name` key is the public client-facing model ID matched by `request.model`.
+- For an OpenAI-compatible HTTP model server instead, set the API `MODEL_BASE_URL`
+  Zarf variable (Helm `api.modelBaseUrl`) to a reachable HTTP `/v1` URL and set
+  `MODEL` on API and UI to the model ID it serves. `MODEL_BASE_URL` defaults to
+  `""` (no placeholder HTTP Service URL). See
+  [packages/api/README.md](../api/README.md) for full details.
+
 Create the `api-auth` Secret (key `token`) in the UI release namespace if you
 reference it through the default chart `auth.existingSecret` value (or override
 `auth.existingSecret` / `auth.secretKey` to an existing Secret). For API auth,

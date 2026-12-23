@@ -8,7 +8,12 @@ use crate::error::ApiError;
 pub const MAX_TOKENS_CAP: i64 = 32_768;
 pub const MAX_STOP_SEQUENCES: usize = 4;
 pub const MAX_MESSAGES: usize = 4_096;
+/// Maximum total prompt characters. Aligned with `GUARD_BODY_LIMIT_BYTES`
+/// (32 MiB) in `router.rs`: worst-case JSON escaping (`\uXXXX`, 6 bytes/char)
+/// for this budget is 24 MiB plus envelope overhead, so any prompt accepted
+/// here fits within the chat guard and axum body byte budget without 413.
 pub const MAX_PROMPT_CHARS: usize = 4 * 1024 * 1024;
+pub const MAX_USER_CHARS: usize = 256;
 
 /// Request body for `POST /v1/chat/completions`.
 #[derive(Debug, Clone, Deserialize)]
@@ -75,11 +80,11 @@ impl ChatCompletionRequest {
         let mut total_chars = 0usize;
         for message in &self.messages {
             match message.role.as_str() {
-                "system" | "user" | "assistant" | "tool" => {}
+                "system" | "developer" | "user" | "assistant" | "tool" => {}
                 _ => {
                     let role_preview: String = message.role.chars().take(64).collect();
                     return Err(ApiError::InvalidRequest(format!(
-                        "unsupported message role '{role_preview}'; expected system, user, assistant, or tool"
+                        "unsupported message role '{role_preview}'; expected system, developer, user, assistant, or tool"
                     )));
                 }
             }
@@ -103,7 +108,67 @@ impl ChatCompletionRequest {
                 }
             }
         }
+        if let Some(n) = self.extra.get("n") {
+            if !n.is_null() && n.as_i64() != Some(1) {
+                return Err(ApiError::InvalidRequest(
+                    "parameter n must be 1 or omitted; multi-sampling is not supported".to_string(),
+                ));
+            }
+        }
+        if let Some(user) = self.extra.get("user") {
+            if !user.is_null() {
+                let valid = user.as_str().is_some_and(|s| {
+                    let len = s.chars().count();
+                    len > 0 && len <= MAX_USER_CHARS
+                });
+                if !valid {
+                    return Err(ApiError::InvalidRequest(format!(
+                        "user must be a non-empty string of at most {MAX_USER_CHARS} characters"
+                    )));
+                }
+            }
+        }
+        if let Some(parallel) = self.extra.get("parallel_tool_calls") {
+            if !parallel.is_null() && !parallel.is_boolean() {
+                return Err(ApiError::InvalidRequest(
+                    "parallel_tool_calls must be a boolean".to_string(),
+                ));
+            }
+        }
+        if let Some(functions) = &self.functions {
+            for f in functions {
+                let valid_name = f
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|name| !name.is_empty());
+                if !valid_name {
+                    return Err(ApiError::InvalidRequest(
+                        "functions entries must be objects with a non-empty function.name"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(function_call) = self.extra.get("function_call") {
+            if !function_call.is_null() && !is_valid_function_call(function_call) {
+                return Err(ApiError::InvalidRequest(
+                    "function_call must be \"none\", \"auto\", or an object {\"name\": \"<name>\"}"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
+    }
+}
+
+fn is_valid_function_call(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s == "auto" || s == "none",
+        Value::Object(obj) => obj
+            .get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| !n.is_empty()),
+        _ => false,
     }
 }
 

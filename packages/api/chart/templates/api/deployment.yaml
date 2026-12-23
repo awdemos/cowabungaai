@@ -50,6 +50,14 @@ spec:
               value: {{ printf "0.0.0.0:%v" .Values.api.service.port | quote }}
             - name: PORT
               value: {{ .Values.api.service.port | quote }}
+            {{- if .Values.api.modelBaseUrl }}
+            - name: COWABUNGA_MODEL_BASE_URL
+              value: {{ .Values.api.modelBaseUrl | quote }}
+            {{- end }}
+            {{- if .Values.api.grpcModels }}
+            - name: COWABUNGA_GRPC_MODELS
+              value: {{ .Values.api.grpcModels | quote }}
+            {{- end }}
             - name: COWABUNGA_API_KEY
               valueFrom:
                 secretKeyRef:

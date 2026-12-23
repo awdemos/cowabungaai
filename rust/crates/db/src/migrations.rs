@@ -1,6 +1,6 @@
 //! Embedded SQL migrations run through libsql.
 
-use std::collections::HashMap;
+use libsql::TransactionBehavior;
 
 use crate::error::StorageError;
 
@@ -30,7 +30,9 @@ pub fn migrations() -> Vec<Migration> {
 }
 
 /// Run migrations on a libsql connection, tracking applied versions in
-/// `cowabunga_schema_migrations`.
+/// `cowabunga_schema_migrations`. Each migration's DDL and version row insert
+/// run in one `IMMEDIATE` transaction with the applied-version check inside
+/// that transaction, so concurrent initializers never double-apply a version.
 pub async fn run_migrations(conn: &mut libsql::Connection) -> Result<Vec<String>, StorageError> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS cowabunga_schema_migrations (
@@ -42,34 +44,49 @@ pub async fn run_migrations(conn: &mut libsql::Connection) -> Result<Vec<String>
     )
     .await?;
 
-    let applied: HashMap<String, ()> = {
-        let mut rows = conn
-            .query("SELECT version FROM cowabunga_schema_migrations", ())
-            .await?;
-        let mut map = HashMap::new();
-        while let Some(row) = rows.next().await? {
-            let version: String = row.get(0)?;
-            map.insert(version, ());
-        }
-        map
-    };
-
     let mut newly_applied = Vec::new();
     for migration in migrations() {
-        if applied.contains_key(&migration.version) {
-            continue;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let step: Result<bool, libsql::Error> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT 1 FROM cowabunga_schema_migrations WHERE version = ?1",
+                    libsql::params![migration.version.clone()],
+                )
+                .await?;
+            let already_applied = rows.next().await?.is_some();
+            drop(rows);
+            if already_applied {
+                return Ok(false);
+            }
+
+            tx.execute_batch(&migration.sql).await?;
+            tx.execute(
+                "INSERT INTO cowabunga_schema_migrations (version, name) VALUES (?1, ?2)",
+                libsql::params![migration.version.clone(), migration.name.clone()],
+            )
+            .await?;
+            Ok(true)
         }
+        .await;
 
-        conn.execute_batch(&migration.sql).await?;
-
-        conn.execute(
-            "INSERT INTO cowabunga_schema_migrations (version, name) VALUES (?, ?)",
-            libsql::params![migration.version.clone(), migration.name.clone()],
-        )
-        .await?;
-
-        newly_applied.push(migration.version.clone());
-        tracing::info!(version = %migration.version, name = %migration.name, "applied migration");
+        match step {
+            Ok(true) => {
+                tx.commit().await?;
+                newly_applied.push(migration.version.clone());
+                tracing::info!(version = %migration.version, name = %migration.name, "applied migration");
+            }
+            Ok(false) => {
+                tx.rollback().await?;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StorageError::from(err));
+            }
+        }
     }
 
     Ok(newly_applied)

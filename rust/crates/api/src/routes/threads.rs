@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::{
@@ -77,7 +78,7 @@ struct ThreadEntry {
     thread_bytes: usize,
     messages_bytes: usize,
     created_seq: u64,
-    last_access: Instant,
+    last_access_ms: AtomicU64,
 }
 
 impl ThreadEntry {
@@ -98,9 +99,10 @@ impl ThreadData {
         self.seq_counter
     }
 
-    fn evict_expired(&mut self, now: Instant, ttl: Duration) {
-        self.threads
-            .retain(|_, entry| now.saturating_duration_since(entry.last_access) < ttl);
+    fn evict_expired(&mut self, now_ms: u64, ttl_ms: u64) {
+        self.threads.retain(|_, entry| {
+            now_ms.saturating_sub(entry.last_access_ms.load(Ordering::Relaxed)) < ttl_ms
+        });
     }
 
     fn owner_thread_count(&self, owner: &str) -> usize {
@@ -118,28 +120,21 @@ impl ThreadData {
     fn total_bytes(&self) -> usize {
         self.threads.values().map(ThreadEntry::total_bytes).sum()
     }
+}
 
-    fn evict_lru_until_below(&mut self, limit: usize) {
-        while self.threads.len() >= limit && !self.threads.is_empty() {
-            let oldest_id = self
-                .threads
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_access)
-                .map(|(id, _)| id.clone());
-            match oldest_id {
-                Some(id) => {
-                    self.threads.remove(&id);
-                }
-                None => break,
-            }
-        }
-    }
+fn dur_ms(d: Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn touch(entry: &ThreadEntry, now_ms: u64) {
+    entry.last_access_ms.fetch_max(now_ms, Ordering::Relaxed);
 }
 
 #[derive(Clone)]
 pub struct ThreadStore {
     inner: Arc<RwLock<ThreadData>>,
     limits: ThreadLimits,
+    epoch: Instant,
 }
 
 impl Default for ThreadStore {
@@ -153,11 +148,17 @@ impl ThreadStore {
         Self {
             inner: Arc::new(RwLock::new(ThreadData::default())),
             limits,
+            epoch: Instant::now(),
         }
     }
 
     pub async fn thread_count(&self) -> usize {
         self.inner.read().await.threads.len()
+    }
+
+    fn now_ms(&self) -> (u64, u64) {
+        let now_ms = dur_ms(Instant::now().saturating_duration_since(self.epoch));
+        (now_ms, dur_ms(self.limits.idle_ttl))
     }
 }
 
@@ -186,10 +187,38 @@ fn payload_too_large(message: &str, code: &str) -> Response {
 fn entry_live<'a>(
     entry: Option<&'a ThreadEntry>,
     owner: &str,
-    now: Instant,
-    ttl: Duration,
+    now_ms: u64,
+    ttl_ms: u64,
 ) -> Option<&'a ThreadEntry> {
-    entry.filter(|e| e.owner == owner && now.saturating_duration_since(e.last_access) < ttl)
+    entry.filter(|e| {
+        e.owner == owner && now_ms.saturating_sub(e.last_access_ms.load(Ordering::Relaxed)) < ttl_ms
+    })
+}
+
+/// Cursor window `(slice_start, slice_end, has_more)` over `ordered` (already in
+/// requested `order`). `before` walks backward to the adjacent page; `after`
+/// alone walks forward from `start`.
+fn page_window(
+    len: usize,
+    start: usize,
+    end: usize,
+    has_before: bool,
+    limit: usize,
+) -> (usize, usize, bool) {
+    let start = start.min(len);
+    let end = end.min(len);
+    if start >= end {
+        return (0, 0, false);
+    }
+    if has_before {
+        let slice_end = end;
+        let slice_start = start.max(slice_end.saturating_sub(limit));
+        (slice_start, slice_end, slice_start > start)
+    } else {
+        let slice_start = start;
+        let slice_end = slice_start.saturating_add(limit).min(end);
+        (slice_start, slice_end, slice_end < end)
+    }
 }
 
 fn validate_metadata(raw: Option<&Value>, limits: &ThreadLimits) -> Result<Value, Response> {
@@ -357,23 +386,23 @@ pub async fn create_thread(
     let thread_bytes = serde_json::to_vec(&thread).map(|b| b.len()).unwrap_or(0);
 
     let created = {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let mut data = state.threads.inner.write().await;
-        let now = Instant::now();
-        data.evict_expired(now, limits.idle_ttl);
+        data.evict_expired(now_ms, ttl_ms);
         if data.owner_thread_count(&auth.user_id) >= limits.max_threads_per_owner {
             drop(data);
             return quota_error("Per-user thread quota exceeded", "thread_quota_exceeded");
         }
         if limits.max_global_threads == 0
+            || data.threads.len() >= limits.max_global_threads
             || data.total_bytes() + thread_bytes > limits.max_global_bytes
         {
             drop(data);
             return quota_error(
-                "Global thread storage quota exceeded",
+                "Global thread storage capacity reached",
                 "global_thread_quota_exceeded",
             );
         }
-        data.evict_lru_until_below(limits.max_global_threads);
         let seq = data.next_seq();
         data.threads.insert(
             id.clone(),
@@ -384,7 +413,7 @@ pub async fn create_thread(
                 thread_bytes,
                 messages_bytes: 0,
                 created_seq: seq,
-                last_access: now,
+                last_access_ms: AtomicU64::new(now_ms),
             },
         );
         thread
@@ -406,17 +435,15 @@ pub async fn list_threads(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let limits = state.threads.limits;
-
-    let (items, has_more) = {
+    let result: Result<(Vec<Value>, bool), Response> = 'res: {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let data = state.threads.inner.read().await;
-        let now = Instant::now();
         let mut matching: Vec<(&String, &ThreadEntry)> = data
             .threads
             .iter()
             .filter(|(_, e)| {
                 e.owner == auth.user_id
-                    && now.saturating_duration_since(e.last_access) < limits.idle_ttl
+                    && now_ms.saturating_sub(e.last_access_ms.load(Ordering::Relaxed)) < ttl_ms
             })
             .collect();
         if params.desc {
@@ -428,32 +455,36 @@ pub async fn list_threads(
         let start = match &params.after {
             Some(cursor) => match ids.iter().position(|id| *id == cursor.as_str()) {
                 Some(i) => i + 1,
-                None => return invalid_request_error("after cursor does not exist"),
+                None => break 'res Err(invalid_request_error("after cursor does not exist")),
             },
             None => 0,
-        }
-        .min(matching.len());
+        };
         let end = match &params.before {
             Some(cursor) => match ids.iter().position(|id| *id == cursor.as_str()) {
                 Some(i) => i,
-                None => return invalid_request_error("before cursor does not exist"),
+                None => break 'res Err(invalid_request_error("before cursor does not exist")),
             },
             None => matching.len(),
+        };
+        let (slice_start, slice_end, has_more) = page_window(
+            matching.len(),
+            start,
+            end,
+            params.before.is_some(),
+            params.limit,
+        );
+        let mut page = Vec::with_capacity(slice_end.saturating_sub(slice_start));
+        for (_, entry) in &matching[slice_start..slice_end] {
+            touch(entry, now_ms);
+            page.push(entry.object.clone());
         }
-        .min(matching.len());
-        if start > end {
-            (Vec::new(), false)
-        } else {
-            let page_end = start.saturating_add(params.limit).min(end);
-            let page: Vec<Value> = matching[start..page_end]
-                .iter()
-                .map(|(_, e)| e.object.clone())
-                .collect();
-            (page, page_end < end)
-        }
+        Ok((page, has_more))
     };
 
-    page_envelope(items, has_more)
+    match result {
+        Ok((items, has_more)) => page_envelope(items, has_more),
+        Err(r) => r,
+    }
 }
 
 pub async fn get_thread(
@@ -461,16 +492,13 @@ pub async fn get_thread(
     Extension(auth): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Response {
-    let limits = state.threads.limits;
     let thread = {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let data = state.threads.inner.read().await;
-        entry_live(
-            data.threads.get(&id),
-            &auth.user_id,
-            Instant::now(),
-            limits.idle_ttl,
-        )
-        .map(|e| e.object.clone())
+        entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms).map(|e| {
+            touch(e, now_ms);
+            e.object.clone()
+        })
     };
     match thread {
         Some(t) => Json(t).into_response(),
@@ -500,8 +528,8 @@ pub async fn update_thread(
 
     let updated: Result<Value, Response> = {
         let mut data = state.threads.inner.write().await;
-        let now = Instant::now();
-        let current = entry_live(data.threads.get(&id), &auth.user_id, now, limits.idle_ttl);
+        let (now_ms, ttl_ms) = state.threads.now_ms();
+        let current = entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms);
         let Some(entry_ref) = current else {
             return not_found_error("thread not found");
         };
@@ -537,7 +565,7 @@ pub async fn update_thread(
                 entry.thread_bytes = serde_json::to_vec(&entry.object)
                     .map(|b| b.len())
                     .unwrap_or(0);
-                entry.last_access = now;
+                entry.last_access_ms.store(now_ms, Ordering::Relaxed);
                 Ok(entry.object.clone())
             }
         }
@@ -554,19 +582,15 @@ pub async fn delete_thread(
     Extension(auth): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Response {
-    let limits = state.threads.limits;
     let removed = {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let mut data = state.threads.inner.write().await;
-        let now = Instant::now();
-        match data.threads.get(&id) {
-            Some(entry)
-                if entry.owner == auth.user_id
-                    && now.saturating_duration_since(entry.last_access) < limits.idle_ttl =>
-            {
+        match entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms) {
+            Some(_) => {
                 data.threads.remove(&id);
                 true
             }
-            _ => false,
+            None => false,
         }
     };
     if !removed {
@@ -589,19 +613,13 @@ pub async fn list_messages(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let limits = state.threads.limits;
-
-    let (page, has_more) = {
+    let result: Result<(Vec<Arc<Value>>, bool), Response> = 'res: {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let data = state.threads.inner.read().await;
-        let Some(entry) = entry_live(
-            data.threads.get(&id),
-            &auth.user_id,
-            Instant::now(),
-            limits.idle_ttl,
-        ) else {
-            drop(data);
-            return not_found_error("thread not found");
+        let Some(entry) = entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms) else {
+            break 'res Err(not_found_error("thread not found"));
         };
+        touch(entry, now_ms);
         let ordered: Vec<&Arc<Value>> = if params.desc {
             entry.messages.iter().rev().collect()
         } else {
@@ -616,38 +634,45 @@ pub async fn list_messages(
             Some(c) => match find_pos(c) {
                 Some(i) => i + 1,
                 None => {
-                    drop(data);
-                    return invalid_request_error("after cursor does not exist in this thread");
+                    break 'res Err(invalid_request_error(
+                        "after cursor does not exist in this thread",
+                    ));
                 }
             },
             None => 0,
-        }
-        .min(ordered.len());
+        };
         let end = match &params.before {
             Some(c) => match find_pos(c) {
                 Some(i) => i,
                 None => {
-                    drop(data);
-                    return invalid_request_error("before cursor does not exist in this thread");
+                    break 'res Err(invalid_request_error(
+                        "before cursor does not exist in this thread",
+                    ));
                 }
             },
             None => ordered.len(),
-        }
-        .min(ordered.len());
-        if start > end {
-            (Vec::new(), false)
-        } else {
-            let page_end = start.saturating_add(params.limit).min(end);
-            let arcs: Vec<Arc<Value>> = ordered[start..page_end]
-                .iter()
-                .map(|a| Arc::clone(a))
-                .collect();
-            (arcs, page_end < end)
-        }
+        };
+        let (slice_start, slice_end, has_more) = page_window(
+            ordered.len(),
+            start,
+            end,
+            params.before.is_some(),
+            params.limit,
+        );
+        let arcs: Vec<Arc<Value>> = ordered[slice_start..slice_end]
+            .iter()
+            .map(|a| Arc::clone(a))
+            .collect();
+        Ok((arcs, has_more))
     };
 
-    let items: Vec<Value> = page.into_iter().map(|arc| (*arc).clone()).collect();
-    page_envelope(items, has_more)
+    match result {
+        Ok((page, has_more)) => {
+            let items: Vec<Value> = page.into_iter().map(|arc| (*arc).clone()).collect();
+            page_envelope(items, has_more)
+        }
+        Err(r) => r,
+    }
 }
 
 pub async fn create_message(
@@ -701,10 +726,10 @@ pub async fn create_message(
     let msg_arc = Arc::new(msg);
 
     {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let mut data = state.threads.inner.write().await;
-        let now = Instant::now();
-        data.evict_expired(now, limits.idle_ttl);
-        match entry_live(data.threads.get(&id), &auth.user_id, now, limits.idle_ttl) {
+        data.evict_expired(now_ms, ttl_ms);
+        match entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms) {
             Some(entry) => {
                 if entry.messages.len() >= limits.max_messages_per_thread {
                     drop(data);
@@ -736,7 +761,7 @@ pub async fn create_message(
         if let Some(entry) = data.threads.get_mut(&id) {
             entry.messages.push(Arc::clone(&msg_arc));
             entry.messages_bytes += msg_size;
-            entry.last_access = now;
+            entry.last_access_ms.store(now_ms, Ordering::Relaxed);
         }
     }
 
@@ -748,21 +773,19 @@ pub async fn get_message(
     Extension(auth): Extension<AuthUser>,
     Path((id, mid)): Path<(String, String)>,
 ) -> Response {
-    let limits = state.threads.limits;
     let found = {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let data = state.threads.inner.read().await;
-        entry_live(
-            data.threads.get(&id),
-            &auth.user_id,
-            Instant::now(),
-            limits.idle_ttl,
-        )
-        .and_then(|entry| {
-            entry
+        entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms).and_then(|entry| {
+            let msg = entry
                 .messages
                 .iter()
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(mid.as_str()))
-                .map(Arc::clone)
+                .map(Arc::clone);
+            if msg.is_some() {
+                touch(entry, now_ms);
+            }
+            msg
         })
     };
     match found {
@@ -776,12 +799,10 @@ pub async fn delete_message(
     Extension(auth): Extension<AuthUser>,
     Path((id, mid)): Path<(String, String)>,
 ) -> Response {
-    let limits = state.threads.limits;
     let removed = {
+        let (now_ms, ttl_ms) = state.threads.now_ms();
         let mut data = state.threads.inner.write().await;
-        let now = Instant::now();
-        let is_owner =
-            entry_live(data.threads.get(&id), &auth.user_id, now, limits.idle_ttl).is_some();
+        let is_owner = entry_live(data.threads.get(&id), &auth.user_id, now_ms, ttl_ms).is_some();
         if !is_owner {
             false
         } else if let Some(entry) = data.threads.get_mut(&id) {
@@ -795,7 +816,7 @@ pub async fn delete_message(
                     .map(|b| b.len())
                     .unwrap_or(0);
                 entry.messages_bytes = entry.messages_bytes.saturating_sub(size);
-                entry.last_access = now;
+                entry.last_access_ms.store(now_ms, Ordering::Relaxed);
                 true
             } else {
                 false
@@ -947,19 +968,34 @@ mod tests {
         let (st, _) = call(&app, "key-a", "POST", "/openai/v1/threads", Some(json!({}))).await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 
-        let mut b_ids = Vec::new();
-        for _ in 0..2 {
-            let (st, t) = call(&app, "key-b", "POST", "/openai/v1/threads", Some(json!({}))).await;
-            assert_eq!(st, StatusCode::OK);
-            b_ids.push(t["id"].as_str().unwrap().to_string());
+        // Global cap (3) is reached by A(2) + B(1); no cross-owner eviction.
+        let (st, t) = call(&app, "key-b", "POST", "/openai/v1/threads", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let b_tid = t["id"].as_str().unwrap().to_string();
+        let (st, err) = call(&app, "key-b", "POST", "/openai/v1/threads", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err["error"]["code"], json!("global_thread_quota_exceeded"));
+        assert_eq!(store.thread_count().await, 3);
+        for tid in &a_ids {
+            assert_eq!(
+                call(
+                    &app,
+                    "key-a",
+                    "GET",
+                    &format!("/openai/v1/threads/{tid}"),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
         }
-        assert!(store.thread_count().await <= 3);
         assert_eq!(
             call(
                 &app,
                 "key-b",
                 "GET",
-                &format!("/openai/v1/threads/{}", b_ids[0]),
+                &format!("/openai/v1/threads/{b_tid}"),
                 None
             )
             .await
@@ -975,7 +1011,7 @@ mod tests {
                 &app,
                 "key-b",
                 "POST",
-                &format!("/openai/v1/threads/{}/messages", b_ids[0]),
+                &format!("/openai/v1/threads/{}/messages", b_tid),
                 Some(json!({"role": "user", "content": big})),
             )
             .await;
@@ -989,11 +1025,133 @@ mod tests {
             &app,
             "key-b",
             "GET",
-            &format!("/openai/v1/threads/{}/messages", b_ids[0]),
+            &format!("/openai/v1/threads/{}/messages", b_tid),
             None,
         )
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(!list["data"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_access_refreshes_idle_ttl_for_thread_and_message_reads() {
+        let limits = ThreadLimits {
+            idle_ttl: Duration::from_secs(3600),
+            ..ThreadLimits::default()
+        };
+        let (app, _store) = test_app(limits).await;
+
+        let (_, t1) = call(&app, "key-a", "POST", "/openai/v1/threads", Some(json!({}))).await;
+        let tid = t1["id"].as_str().unwrap().to_string();
+        let (_, m) = call(
+            &app,
+            "key-a",
+            "POST",
+            &format!("/openai/v1/threads/{tid}/messages"),
+            Some(json!({"role": "user", "content": "hello"})),
+        )
+        .await;
+        let mid = m["id"].as_str().unwrap().to_string();
+
+        // Control thread never read after creation expires at t > 3600s.
+        let (_, ctrl) = call(&app, "key-a", "POST", "/openai/v1/threads", Some(json!({}))).await;
+        let ctrl_tid = ctrl["id"].as_str().unwrap().to_string();
+
+        tokio::time::advance(Duration::from_secs(1800)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // t = 3700s: 3700s since creation, only 1900s since last read.
+        tokio::time::advance(Duration::from_secs(1900)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{ctrl_tid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Exercise list_messages and get_message touches as well.
+        tokio::time::advance(Duration::from_secs(1800)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}/messages"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        tokio::time::advance(Duration::from_secs(1800)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}/messages/{mid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Still within TTL from last read, then past last_read + 3600s -> 404.
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        assert_eq!(
+            call(
+                &app,
+                "key-a",
+                "GET",
+                &format!("/openai/v1/threads/{tid}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
     }
 }

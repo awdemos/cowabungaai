@@ -34,7 +34,9 @@ Specifically:
 
   - Zarf, UDS bundle, and tasks schema hooks automatically download the `defenseunicorns/uds-cli` `v0.16.0` schemas into `.pre-commit-cache/` (already covered by `**/*.schema.json` in `.gitignore`) using fail-closed `curl -fsSL` and atomic temp-file rename. Manual `wget` is not required; if prefetching offline, place `zarf-v0.16.0.schema.json`, `uds-v0.16.0.schema.json`, and `tasks-v0.16.0.schema.json` in `.pre-commit-cache/` with matching URLs from `https://raw.githubusercontent.com/defenseunicorns/uds-cli/v0.16.0/{zarf,uds,tasks}.schema.json`.
 
-  The `.github/workflows/rust-ui-checks.yml` GitHub Actions workflow also runs the local pre-commit JS, UDS override, and schema checks plus Helm lint/render assertions, Rust clippy/tests, and changed-file rustfmt checks on pull requests.
+  - Local `js-syntax-check` uses `language: system` and intentionally runs the host `node` on `PATH` (Node.js >= 18 required for `--input-type=module --check`); `default_language_version` does not apply to `language: system` hooks. The `chart-config-render-check` local hook runs `.github/scripts/check_model_and_chart_config.py` (requires `helm` and Python `yaml`) to cross-check rendered charts, bundle gRPC model Services, migration hooks, and README/Makefile archive consistency.
+
+  The `.github/workflows/rust-ui-checks.yml` GitHub Actions workflow also runs the local pre-commit JS, Rust format, UDS override, render, and schema checks plus Helm lint, Rust clippy/tests, and workspace `cargo fmt --all -- --check` on pull requests.
 
 4. Create a Draft Pull Request as soon as you can, even if it is just 5 minutes after you started working on it. We lean towards working in the open as much as we can.
 

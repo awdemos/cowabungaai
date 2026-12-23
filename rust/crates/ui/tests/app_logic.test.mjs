@@ -41,6 +41,17 @@ const {
   shouldSubmitOnEnter,
   truncateAtWord,
   copyTextToClipboard,
+  DEFAULT_CONTEXT_WINDOW,
+  ContextBudgetError,
+  ParamValidationError,
+  MAX_PERSIST_MESSAGES_PER_THREAD,
+  validateNumericSettings,
+  inlineTokensPlainText,
+  renderAssistantBubbleInto,
+  usageLabel,
+  clearMatchingComposerDraft,
+  stripTrailingMatchingFailedUser,
+  estimateTokensDefault,
 } = await import(appModuleUrl);
 
 function sseEvent(obj) {
@@ -1010,7 +1021,7 @@ test('markdown parser handles headings, lists, bold, italic, inline code, links,
   assert.equal(codeBlock.code, 'def hello():\n    print("hello")\n\nhello()');
 
   const inline = parseInline('**bold** `code` [ok](https://example.com) [bad](javascript:alert(1))');
-  assert.ok(inline.some((t) => t.type === 'strong' && t.text === 'bold'));
+  assert.ok(inline.some((t) => t.type === 'strong' && inlineTokensPlainText(t.children) === 'bold'));
   assert.ok(inline.some((t) => t.type === 'code' && t.text === 'code'));
   const links = inline.filter((t) => t.type === 'link');
   assert.equal(links.length, 1);
@@ -1099,4 +1110,606 @@ test('style.css contains narrow-viewport wrapping, pre overflow rules, and focus
   assert.match(cssText, /button:focus-visible[\s\S]*outline:\s*2px solid/);
   const emptyRule = cssText.match(/\.empty\s*\{[^}]*\}/)[0];
   assert.ok(!emptyRule.includes('margin: auto'), '.empty must not use margin:auto');
+});
+
+
+// ---------------------------------------------------------------------------
+// Wave 13 M tests: ux-r2-1 markdown inline fidelity
+// ---------------------------------------------------------------------------
+
+function countTag(root, tagName) {
+  let count = 0;
+  const upper = tagName.toUpperCase();
+  walkTree(root, (n) => { if (n.tagName === upper) count += 1; });
+  return count;
+}
+
+function findFirstTag(root, tagName) {
+  const upper = tagName.toUpperCase();
+  let found = null;
+  walkTree(root, (n) => { if (!found && n.tagName === upper) found = n; });
+  return found;
+}
+
+test('ux-r2-1 inline markdown preserves intraword underscores, math operators, URLs, code spans and balanced link parens', () => {
+  const doc = makeDoc();
+  const literalCases = [
+    'RUST_BROWSER_OK',
+    'foo_bar_baz',
+    'snake_case_identifiers',
+    'a_b_c_d_e',
+    'https://example.com/foo_bar_baz',
+    '2*3*4 = 24',
+  ];
+  for (const s of literalCases) {
+    const container = doc.createElement('div');
+    renderMarkdownInto(container, s, doc);
+    assert.equal(container.textContent, s, `exact textContent for ${s}`);
+    assert.equal(countTag(container, 'em'), 0, `zero <em> inside ${s}`);
+  }
+
+  for (const wrapped of ['_foo_bar_', '*real italic*']) {
+    const c = doc.createElement('div');
+    renderMarkdownInto(c, wrapped, doc);
+    assert.equal(c.textContent, wrapped === '_foo_bar_' ? 'foo_bar' : 'real italic');
+    assert.equal(countTag(c, 'em'), 1);
+  }
+
+  for (const codeMd of ['`foo_bar`', '**`foo_bar`**']) {
+    const c = doc.createElement('div');
+    renderMarkdownInto(c, codeMd, doc);
+    assert.equal(c.textContent, 'foo_bar');
+    assert.equal(countTag(c, 'code'), 1);
+    assert.ok(!c.textContent.includes('`'));
+    if (codeMd.startsWith('**')) {
+      assert.equal(countTag(c, 'strong'), 1);
+      const strong = findFirstTag(c, 'strong');
+      assert.ok(strong.childNodes.some((n) => n.tagName === 'CODE'));
+    }
+  }
+
+  const linkC = doc.createElement('div');
+  renderMarkdownInto(linkC, '[x](https://en.wikipedia.org/wiki/Foo_(bar))', doc);
+  const a = findFirstTag(linkC, 'a');
+  assert.ok(a, 'link anchor rendered');
+  assert.equal(a.getAttribute('href'), 'https://en.wikipedia.org/wiki/Foo_(bar)');
+  assert.equal(a.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(linkC.textContent, 'x', 'no leftover closing parenthesis');
+
+  const unsafeC = doc.createElement('div');
+  renderMarkdownInto(unsafeC, '[bad](javascript:alert(1))', doc);
+  assert.equal(countTag(unsafeC, 'a'), 0);
+  assert.equal(unsafeC.textContent, '[bad](javascript:alert(1))');
+
+  const xssC = doc.createElement('div');
+  renderMarkdownInto(xssC, '<img src=x onerror="window.__xss=1"> <script>window.__xss=2</script>', doc);
+  assert.equal(countTag(xssC, 'img'), 0);
+  assert.equal(countTag(xssC, 'script'), 0);
+  assert.ok(xssC.textContent.includes('<img src=x onerror="window.__xss=1">'));
+});
+
+// ---------------------------------------------------------------------------
+// Wave 13: stream_options and usage footer (abuse-10, spec-wave2-5)
+// ---------------------------------------------------------------------------
+
+test('stream_options include_usage defaults true in builder and usage-only chunk renders token label in msg-meta', async () => {
+  const defaultBody = buildChatRequestBody({ model: 'm1', threadMessages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(defaultBody.stream_options, { include_usage: true });
+  const falseBody = buildChatRequestBody({ model: 'm1', threadMessages: [{ role: 'user', content: 'hi' }], includeUsage: false });
+  assert.deepEqual(falseBody.stream_options, { include_usage: false });
+
+  const usage = { prompt_tokens: 123, completion_tokens: 45, total_tokens: 168 };
+  const sse = sseEvent(contentChunk('Answer')) + sseEvent({ choices: [], usage }) + 'data: [DONE]\n\n';
+  let sentBody = null;
+  const rc = new ChatRunController({
+    fetchImpl: async (_u, opts) => { sentBody = JSON.parse(opts.body); return responseLike(200, sse); },
+  });
+  const thread = createThread('usage-t', 'm1');
+  const out = await rc.start({ thread, text: 'count tokens', model: 'm1' });
+  assert.equal(out.kind, 'complete');
+  assert.deepEqual(sentBody.stream_options, { include_usage: true });
+  const am = outcomeAssistant(thread);
+  assert.deepEqual(am.usage, usage, 'assistantMsg.usage set from usage-only chunk');
+
+  const doc = makeDoc();
+  const bubble = doc.createElement('div');
+  renderAssistantBubbleInto(bubble, am, doc);
+  let metaText = '';
+  walkTree(bubble, (n) => { if (n.className === 'msg-meta') metaText = n.textContent; });
+  assert.ok(metaText.includes(usageLabel(usage)), `msg-meta includes usage label: ${metaText}`);
+  assert.ok(metaText.includes('Tokens: 123 in / 45 out'));
+  // Usage is shown only in footer, not injected into assistant body content.
+  assert.equal(am.content, 'Answer');
+});
+
+// ---------------------------------------------------------------------------
+// Wave 13: O(N) budget, contextWindow wiring, cap-w9-1 omission notice (perf-3, cap-w9-1)
+// ---------------------------------------------------------------------------
+
+test('perf-3 applyTokenBudget is O(N) with linear estimator calls and <50ms on 2k/4k/8k turn histories', () => {
+  for (const turns of [2_000, 4_000, 8_000]) {
+    const msgs = [];
+    for (let i = 0; i < turns; i += 1) {
+      msgs.push({ role: 'user', content: `turn ${i} question text here`, status: 'complete' });
+      msgs.push({ role: 'assistant', content: `turn ${i} answer text here`, status: 'complete' });
+    }
+    let apiList;
+    if (turns <= 4_000) {
+      const raw = serializeThreads([{ id: 'big', title: 'Big', model: 'm', updatedAt: 1, systemPrompt: '', messages: msgs }], 'big');
+      const restored = deserializeThreads(raw, 'm');
+      apiList = buildApiMessages(restored.threads[0].messages);
+    } else {
+      apiList = buildApiMessages(msgs);
+    }
+    assert.ok(apiList.length > 0);
+    let calls = 0;
+    const counter = (s) => { calls += 1; return Math.ceil(String(s).length / 4); };
+    const t0 = performance.now();
+    const res = applyTokenBudget(apiList, { contextWindow: 4096, maxTokens: 1024, estimateTokens: counter });
+    const dt = performance.now() - t0;
+    assert.ok(calls <= 2 * apiList.length, `estimator calls ${calls} <= 2x ${apiList.length} for ${turns} turns`);
+    assert.equal(calls, apiList.length, 'exactly one estimate per message');
+    assert.ok(res.maxTokens === 1024, 'selected maxTokens never silently reduced');
+    assert.ok(res.promptTokens + res.maxTokens <= 4096);
+    assert.ok(dt < 50, `applyTokenBudget took ${dt.toFixed(2)}ms for ${turns} turns (<50ms)`);
+  }
+});
+
+test('perf-3 pre-network rejection restores prompt and makes zero fetch calls when fixed content cannot fit', async () => {
+  for (const cw of [32_768, 262_144]) {
+    let fetchCalls = 0;
+    const events = [];
+    const rc = new ChatRunController({
+      fetchImpl: async () => { fetchCalls += 1; return responseLike(200, sseEvent(contentChunk('x')) + 'data: [DONE]\n\n'); },
+      onEvent: (t, p) => events.push([t, p]),
+      contextWindow: cw,
+    });
+    const thread = createThread('huge-u', 'm1');
+    const hugePrompt = 'u'.repeat(1_100_000);
+    const out = await rc.start({ thread, text: hugePrompt, model: 'm1', params: { contextWindow: cw } });
+    assert.equal(out.kind, 'preflight-failed');
+    assert.equal(out.restorePrompt, true);
+    assert.equal(fetchCalls, 0, `zero network calls for 1.1M char prompt at contextWindow ${cw}`);
+    assert.equal(thread.messages.length, 0, 'thread history not polluted by rejected prompt');
+    assert.ok(out.message.length > 10);
+    assert.ok(events.some(([t]) => t === 'pre-flight-error'));
+  }
+
+  // 400,000-char system prompt: either zero network calls with restore, or every fetch body satisfies invariant.
+  for (const cw of [32_768, 262_144]) {
+    const bodies = [];
+    const rc = new ChatRunController({
+      fetchImpl: async (_u, opts) => { bodies.push(JSON.parse(opts.body)); return responseLike(200, sseEvent(contentChunk('ok')) + 'data: [DONE]\n\n'); },
+      contextWindow: cw,
+    });
+    const thread = createThread('huge-sys', 'm1');
+    const out = await rc.start({
+      thread, text: 'user question here', model: 'm1',
+      params: { contextWindow: cw, systemPrompt: 's'.repeat(400_000), maxTokens: 4096 },
+    });
+    if (out.kind === 'preflight-failed') {
+      assert.equal(bodies.length, 0);
+      assert.equal(out.restorePrompt, true);
+      assert.equal(thread.messages.length, 0);
+    } else {
+      assert.equal(bodies.length, 1);
+      const promptEst = bodies[0].messages.reduce((sum, m) => sum + estimateTokensDefault(m.content) + 4, 0);
+      assert.ok(promptEst + bodies[0].max_tokens <= cw, 'request reaching fetch satisfies budget invariant');
+    }
+  }
+});
+
+test('contextWindow config flows from controller/readParams into budget instead of hardcoded 32k, and omissions are explicit', async () => {
+  // Build ~30k-token multi-turn prompt (~125k chars, under 128k proxy total cap).
+  const pairText = 'w'.repeat(5_500);
+  const history = [];
+  for (let i = 0; i < 10; i += 1) {
+    history.push({ role: 'user', content: `${pairText}-u${i}`, status: 'complete' });
+    history.push({ role: 'assistant', content: `${pairText}-a${i}`, status: 'complete' });
+  }
+  assert.equal(history.length, 20);
+  const bodyDefault = buildChatRequestBody({ model: 'm', threadMessages: [...history, { role: 'user', content: 'next question' }] });
+  assert.equal(bodyDefault.contextWindow, DEFAULT_CONTEXT_WINDOW);
+  assert.notEqual(bodyDefault.contextWindow, 32_768);
+  assert.equal(bodyDefault.messages.length, 21, 'all 20 prior messages + new prompt preserved at 262k window');
+  assert.equal(bodyDefault.omittedTurns, 0);
+
+  for (const selected of [16_384, 32_768]) {
+    const b = buildChatRequestBody({ model: 'm', threadMessages: [...history, { role: 'user', content: 'next question' }], maxTokens: selected });
+    assert.equal(b.max_tokens, selected, `user selected max_tokens ${selected} never silently reduced`);
+  }
+
+  // Wire contextWindow via controller params -> smaller context forces explicit omission flag while keeping maxTokens and stored thread intact.
+  const bodies = [];
+  const events = [];
+  const rc = new ChatRunController({
+    fetchImpl: async (_u, o) => { bodies.push(JSON.parse(o.body)); return responseLike(200, sseEvent(contentChunk('ok')) + 'data: [DONE]\n\n'); },
+    onEvent: (t, p) => events.push([t, p]),
+    contextWindow: 12_000,
+  });
+  const thread = createThread('budget-notice', 'm');
+  thread.messages = [...history];
+  const origLen = thread.messages.length;
+  const out = await rc.start({ thread, text: 'latest prompt for budget', model: 'm', params: { contextWindow: 12_000, maxTokens: 2_000 } });
+  assert.equal(out.kind, 'complete');
+  const sent = bodies[0];
+  assert.equal(sent.max_tokens, 2_000, 'selected max_tokens preserved when trimming older turns');
+  assert.ok(bodyMessagesPromptEst(sent.messages) + sent.max_tokens <= 12_000);
+  const tsEvent = events.find(([t]) => t === 'turn-start')[1];
+  assert.ok(tsEvent.omittedTurns > 0, 'turn-start carries omittedTurns count');
+  assert.equal(thread.messages.filter((m) => m.role === 'user').length, 11, 'stored thread keeps all user turns locally');
+  const am = outcomeAssistant(thread);
+  assert.equal(am.omittedTurns, tsEvent.omittedTurns);
+  const doc = makeDoc();
+  const bubble = doc.createElement('div');
+  renderAssistantBubbleInto(bubble, am, doc);
+  assert.ok(findByClass(bubble, 'context-notice'), 'rendered bubble includes visible context omission notice');
+  void origLen;
+});
+
+function bodyMessagesPromptEst(messages) {
+  return messages.reduce((sum, m) => sum + estimateTokensDefault(m.content) + 4, 0);
+}
+
+function findByClass(root, cls) {
+  let found = null;
+  walkTree(root, (n) => { if (!found && n.className === cls) found = n; });
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 13: perf-w9-1 serialization bounds and stringify passes
+// ---------------------------------------------------------------------------
+
+test('perf-w9-1 16k message thread serializes in <=5 stringify passes and <50ms repeatedly with <=1.5M chars', () => {
+  const msgs = [];
+  for (let i = 0; i < 8_000; i += 1) {
+    msgs.push({ role: 'user', content: `question ${i} ` + 'x'.repeat(120), status: 'complete' });
+    msgs.push({ role: 'assistant', content: `answer ${i} ` + 'y'.repeat(140), status: 'complete' });
+  }
+  assert.equal(msgs.length, 16_000);
+  const threads = [{ id: 'mega', title: 'Mega', model: 'm', updatedAt: 1, systemPrompt: '', messages: msgs }];
+
+  const origStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  let resultStr = '';
+  const start1 = performance.now();
+  JSON.stringify = function (...args) {
+    stringifyCalls += 1;
+    return origStringify.apply(JSON, args);
+  };
+  try {
+    resultStr = serializeThreads(threads, 'mega');
+  } finally {
+    JSON.stringify = origStringify;
+  }
+  const dt1 = performance.now() - start1;
+  assert.ok(stringifyCalls <= 5, `full serialization JSON.stringify calls ${stringifyCalls} <= 5`);
+  assert.ok(resultStr.length <= 1_500_000, `serialized length ${resultStr.length} <= 1.5M`);
+  assert.ok(dt1 < 50, `first serialize took ${dt1.toFixed(2)}ms (<50ms)`);
+
+  const t0b = performance.now();
+  const again = serializeThreads(threads, 'mega');
+  const dt2 = performance.now() - t0b;
+  assert.ok(again.length <= 1_500_000);
+  assert.ok(dt2 < 50, `second serialize took ${dt2.toFixed(2)}ms (<50ms)`);
+
+  let saves = 0;
+  saveThreadsToStorage({ setItem: () => { saves += 1; } }, threads, 'mega');
+  assert.equal(saves, 1, 'single setItem per save call');
+
+  // 2,000 and 4,000-turn histories still persist in full under default 1.5M cap.
+  for (const turns of [2_000, 4_000]) {
+    const m = [];
+    for (let i = 0; i < turns; i += 1) {
+      m.push({ role: 'user', content: `u${i} ` + 'q'.repeat(20), status: 'complete' });
+      m.push({ role: 'assistant', content: `a${i} ` + 'r'.repeat(20), status: 'complete' });
+    }
+    const s = serializeThreads([{ id: 't', title: 'T', model: 'm', updatedAt: 1, systemPrompt: '', messages: m }], 't');
+    const d = deserializeThreads(s, 'm');
+    assert.equal(d.threads[0].messages.length, turns * 2, `${turns}-turn thread persists in full`);
+  }
+
+  // Bounded load window on deserializeThreads for oversized histories.
+  const oversized = JSON.stringify({
+    version: 1, activeThreadId: 'o',
+    threads: [{ id: 'o', title: 'O', model: 'm', updatedAt: 1, messages: msgs.concat(msgs).concat(msgs).concat(msgs) }],
+  });
+  const bounded = deserializeThreads(oversized, 'm');
+  assert.ok(bounded.threads[0].messages.length <= MAX_PERSIST_MESSAGES_PER_THREAD);
+});
+
+// ---------------------------------------------------------------------------
+// Wave 13: thread switch settlement and canonical buildApiMessages (ux-r2-2, cap-new-w10-1, ux-c2-1, cap-new-w10-2)
+// ---------------------------------------------------------------------------
+
+test('buildApiMessages canonical rule emits every non-error non-blank user prompt and omits empty assistants', () => {
+  const t1 = buildApiMessages([
+    { role: 'user', content: 'P1' },
+    { role: 'assistant', content: '', status: 'truncated', reasoning: 'thinking...' },
+    { role: 'user', content: 'P2' },
+  ]);
+  assert.deepEqual(t1, [{ role: 'user', content: 'P1' }, { role: 'user', content: 'P2' }]);
+  assert.ok(t1.every((m) => m.role === 'user'));
+
+  for (const arr of [
+    [{ role: 'user', content: 'U1' }, { role: 'assistant', content: '', status: 'interrupted' }, { role: 'user', content: 'U2' }],
+    [{ role: 'user', content: 'U1' }, { role: 'assistant', content: '', status: 'interrupted' }],
+    [{ role: 'user', content: 'U1' }, { role: 'user', content: 'U2' }],
+  ]) {
+    const out = buildApiMessages(arr);
+    const expectedUsers = arr.filter((m) => m.role === 'user').map((m) => m.content);
+    assert.deepEqual(out.filter((m) => m.role === 'user').map((m) => m.content), expectedUsers);
+    assert.ok(out.every((m) => m.content.trim() !== ''), 'no empty assistant content sent');
+  }
+});
+
+test('cancelActiveForSwitch settles partial into owning thread and persists it; removes unanswered user when empty', async () => {
+  // Case A: partial text present when switching threads.
+  let abortReject;
+  const fetchImpl = (_u, opts) => new Promise((resolve) => {
+    opts.signal.addEventListener('abort', () => {
+      setTimeout(() => abortReject?.(), 5);
+    });
+    const enc = new TextEncoder();
+    let step = 0;
+    resolve(new Response(new ReadableStream({
+      pull(c) {
+        if (step === 0) { step += 1; c.enqueue(enc.encode(sseEvent(contentChunk('Partial switch answer ')))); return; }
+        if (step === 1) { step += 1; c.enqueue(enc.encode(sseEvent(contentChunk('more text')))); return; }
+        return new Promise((_, rej) => {
+          abortReject = () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+      },
+    }), { status: 200 }));
+  });
+  const persisted = [];
+  const rc = new ChatRunController({ fetchImpl, onEvent: (t, p) => { if (t === 'persist') persisted.push(p); } });
+  const oldThread = createThread('old-own', 'm1', 'Old');
+  const pOld = rc.start({ thread: oldThread, text: 'original question', model: 'm1' });
+  await tick(30);
+  rc.cancelActiveForSwitch({ reason: 'switch' });
+
+  assert.ok(!oldThread.messages.some((m) => m.role === 'user' && m.status === 'sent'), 'no plain sent orphan user left');
+  const am = outcomeAssistant(oldThread);
+  assert.ok(am && am.content.includes('Partial switch answer'), 'partial assistant committed synchronously');
+  assert.equal(am.status, 'stopped');
+  assert.equal(am.badge, 'Stopped (switched chat)');
+  assert.ok(persisted.some((p) => p.thread === oldThread), 'owning old thread emitted for persistence');
+  await pOld;
+
+  // Switch back to old thread and send follow-up: outgoing context includes prior prompt and partial.
+  const bodies = [];
+  const rc2 = new ChatRunController({
+    fetchImpl: async (_u, o) => { bodies.push(JSON.parse(o.body)); return responseLike(200, sseEvent(contentChunk('follow-up ok')) + 'data: [DONE]\n\n'); },
+  });
+  await rc2.start({ thread: oldThread, text: 'follow-up question', model: 'm1' });
+  const sentMsgs = bodies[0].messages;
+  assert.deepEqual(sentMsgs[0], { role: 'user', content: 'original question' });
+  assert.ok(sentMsgs[1].content.includes('Partial switch answer') && sentMsgs[1].role === 'assistant');
+  assert.deepEqual(sentMsgs.at(-1), { role: 'user', content: 'follow-up question' });
+
+  // Case B: switch before any chunk removes unanswered user cleanly and emits persist.
+  const rcB = new ChatRunController({ fetchImpl: (_u, opts) => new Promise((_res, rej) => {
+    opts.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }) });
+  const tB = createThread('empty-switch', 'm1');
+  const pb = rcB.start({ thread: tB, text: 'will cancel before tokens', model: 'm1' });
+  await tick(10);
+  rcB.cancelActiveForSwitch({ reason: 'switch' });
+  await pb;
+  assert.equal(tB.messages.filter((m) => m.status === 'sent').length, 0);
+  assert.equal(tB.messages.length, 0);
+
+  // Case C: deleted thread is not persisted by settlement.
+  const persistedDel = [];
+  const rcDel = new ChatRunController({ fetchImpl, onEvent: (t, p) => { if (t === 'persist') persistedDel.push(p); } });
+  const delThread = createThread('deleted-mid', 'm1');
+  const pd = rcDel.start({ thread: delThread, text: 'delete me mid-run', model: 'm1' });
+  await tick(30);
+  persistedDel.length = 0;
+  rcDel.cancelActiveForSwitch({ deletedThread: true });
+  await pd;
+  assert.equal(persistedDel.length, 0, 'deleted thread never persisted/resurrected by switch settlement');
+});
+
+test('legacy plain sent orphan user entries reconciled to explicit error state on load', () => {
+  const raw = JSON.stringify({
+    version: 1,
+    activeThreadId: 'leg',
+    threads: [{ id: 'leg', title: 'Legacy', model: 'm', updatedAt: 1, messages: [
+      { role: 'user', content: 'orphan old prompt', status: 'sent' },
+    ] }],
+  });
+  const loaded = deserializeThreads(raw, 'm').threads[0];
+  assert.equal(loaded.messages[0].status, 'error');
+  assert.ok(loaded.messages[0].errorMessage);
+});
+
+test('reasoning-only length and stop turns produce explanation + persistent Retry and keep user prompts in follow-up context', async () => {
+  for (const finishReason of ['length', 'stop']) {
+    const bodies = [];
+    let call = 0;
+    const sse = sseEvent(reasoningChunk('Deep thinking chain only.')) + sseEvent(contentChunk('', finishReason)) + 'data: [DONE]\n\n';
+    const rc = new ChatRunController({
+      fetchImpl: async (_u, o) => { bodies.push(JSON.parse(o.body)); call += 1;
+        return responseLike(200, call === 1 ? sse : sseEvent(contentChunk('second answer')) + 'data: [DONE]\n\n'); },
+    });
+    const thread = createThread(`think-${finishReason}`, 'm1');
+    const out = await rc.start({ thread, text: 'P1 reasoning math question', model: 'm1' });
+    assert.notEqual(out.status, 'complete');
+    assert.notEqual(out.kind, 'complete');
+    assert.notEqual(out.message, 'Response complete');
+    assert.notEqual(out.message, 'length');
+    assert.equal(out.retryable, true);
+    const am = outcomeAssistant(thread);
+    assert.equal(am.status, 'interrupted');
+    assert.equal(am.retryable, true);
+    assert.ok(am.notice && am.notice.length > 20);
+
+    // Persist and restore -> Retry still rendered.
+    const restored = deserializeThreads(serializeThreads([thread], thread.id), 'm1').threads[0];
+    const doc = makeDoc();
+    let retryCalled = 0;
+    const bubble = renderAssistantBubbleInto(doc.createElement('div'), restored.messages.at(-1), doc, { onRetry: () => { retryCalled += 1; } });
+    const retryBtn = findByClass(bubble, 'turn-retry');
+    assert.ok(retryBtn, 'Retry button present on restored reasoning-only bubble');
+    assert.ok(bubble.textContent.includes('Token limit') || bubble.textContent.includes('reasoning'), bubble.textContent);
+    retryBtn.click();
+    assert.equal(retryCalled, 1);
+
+    // Follow-up P2 keeps P1 in outgoing messages and omits empty assistant content.
+    await rc.start({ thread, text: 'P2 follow-up', model: 'm1' });
+    const sent = bodies[1].messages;
+    const userContents = sent.filter((m) => m.role === 'user').map((m) => m.content);
+    assert.ok(userContents.includes('P1 reasoning math question'), 'P1 retained in context');
+    assert.ok(userContents.includes('P2 follow-up'), 'P2 present');
+    assert.ok(sent.every((m) => m.content.trim() !== ''), 'no empty assistant content sent upstream');
+  }
+});
+
+test('non-empty length truncation also has friendly message, notice and working Retry', async () => {
+  const rc = new ChatRunController({
+    fetchImpl: async () => responseLike(200, sseEvent(contentChunk('Half answer')) + sseEvent(contentChunk('', 'length')) + 'data: [DONE]\n\n'),
+  });
+  const thread = createThread('len-partial', 'm1');
+  const out = await rc.start({ thread, text: 'write long answer', model: 'm1' });
+  assert.equal(out.status, 'truncated');
+  assert.notEqual(out.message, 'length');
+  assert.ok(out.notice && out.notice.includes('token limit'));
+  const am = outcomeAssistant(thread);
+  const doc = makeDoc();
+  const bubble = renderAssistantBubbleInto(doc.createElement('div'), am, doc);
+  assert.ok(findByClass(bubble, 'turn-retry'), 'Retry rendered on truncated message');
+});
+
+// ---------------------------------------------------------------------------
+// Wave 13: Retry composer handling (ux-r2-3), param validation (ux-r2-4, cap-w9-2), 401 (ux-c2-2)
+// ---------------------------------------------------------------------------
+
+test('ux-r2-3 pure composer consumption and trailing failed user dedup helpers', async () => {
+  assert.equal(clearMatchingComposerDraft('my failed prompt', 'my failed prompt'), '');
+  assert.equal(clearMatchingComposerDraft('unrelated newer draft', 'my failed prompt'), 'unrelated newer draft');
+  assert.deepEqual(
+    stripTrailingMatchingFailedUser([{ role: 'user', content: 'p', status: 'error' }], 'p'),
+    [],
+  );
+  assert.deepEqual(
+    stripTrailingMatchingFailedUser([{ role: 'user', content: 'other', status: 'error' }], 'p').length,
+    1,
+  );
+
+  // Full fail-once -> retry via controller state never accumulates duplicate user turns when caller strips failed entry.
+  let fail = true;
+  const bodies = [];
+  const rc = new ChatRunController({
+    fetchImpl: async (_u, o) => {
+      bodies.push(JSON.parse(o.body));
+      if (fail) { fail = false; return new Response(JSON.stringify({ error: { message: 'server boom' } }), { status: 500 }); }
+      return responseLike(200, sseEvent(contentChunk('clean reply')) + 'data: [DONE]\n\n');
+    },
+  });
+  const thread = createThread('retry-clean', 'm1');
+  await rc.start({ thread, text: 'retry exact prompt', model: 'm1' });
+  assert.equal(thread.messages.at(-1).status, 'error');
+  const stripped = stripTrailingMatchingFailedUser(thread.messages, 'retry exact prompt');
+  thread.messages.splice(0, thread.messages.length, ...stripped);
+  await rc.start({ thread, text: 'retry exact prompt', model: 'm1' });
+  assert.equal(thread.messages.filter((m) => m.role === 'user').length, 1);
+  assert.equal(thread.messages.filter((m) => m.role === 'assistant').length, 1);
+  assert.equal(thread.messages.some((m) => m.status === 'error'), false);
+  assert.deepEqual(bodies[1].messages, [{ role: 'user', content: 'retry exact prompt' }]);
+});
+
+test('ux-r2-4 and cap-w9-2 numeric validation blocks invalid ranges and preserves valid boundaries exactly', () => {
+  for (const bad of [
+    { temperatureRaw: '-1', maxTokensRaw: '4096', topPRaw: '' },
+    { temperatureRaw: '5', maxTokensRaw: '4096', topPRaw: '' },
+    { maxTokensRaw: '0' },
+    { maxTokensRaw: '99999' },
+    { topPRaw: '-0.1' },
+    { topPRaw: '1.5' },
+    { topPRaw: '0' },
+  ]) {
+    const v = validateNumericSettings(bad);
+    assert.equal(v.valid, false, `expected invalid for ${JSON.stringify(bad)}`);
+    assert.ok(v.errors[0].message.length > 10);
+  }
+  const topZero = validateNumericSettings({ topPRaw: '0' });
+  assert.match(topZero.errors[0].message, /greater than 0/);
+
+  for (const [t, p, m] of [[0, 0.01, 1], [2, 1, 32768]]) {
+    const v = validateNumericSettings({ temperatureRaw: String(t), topPRaw: String(p), maxTokensRaw: String(m) });
+    assert.equal(v.valid, true);
+    const b = buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], temperature: v.values.temperature, topP: v.values.topP, maxTokens: v.values.maxTokens });
+    assert.equal(b.temperature, t);
+    assert.equal(b.top_p, p);
+    assert.equal(b.max_tokens, m);
+  }
+  const blankOpt = validateNumericSettings({ temperatureRaw: '', topPRaw: '' });
+  assert.equal(blankOpt.valid, true);
+  const bBlank = buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], temperature: blankOpt.values.temperature, topP: blankOpt.values.topP });
+  assert.ok(!('temperature' in bBlank) && !('top_p' in bBlank));
+
+  assert.throws(() => buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], topP: 0 }), ParamValidationError);
+  assert.throws(() => buildChatRequestBody({ model: 'm', threadMessages: [{ role: 'user', content: 'hi' }], maxTokens: 99999 }), ParamValidationError);
+
+  const appRs = readFileSync(join(here, '../src/app.rs'), 'utf8');
+  assert.match(appRs, /id="top-p"[^>]*min="0\.01"|min="0\.01"[^>]*id="top-p"/);
+});
+
+test('ux-c2-2 HTTP 401 rolls back cleanly, persists before navigating to /login, and ignores stale view', async () => {
+  const order = [];
+  const thread = createThread('auth-exp', 'm1');
+  thread.messages.push({ role: 'user', content: 'prior ok', status: 'complete' }, { role: 'assistant', content: 'prior reply', status: 'complete' });
+  const beforeCount = thread.messages.length;
+
+  const rc = new ChatRunController({
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'Authentication required', code: 'unauthorized' } }), { status: 401 }),
+    navigate: (path) => order.push(`navigate:${path}`),
+    onEvent: (t, p) => {
+      if (t === 'persist') order.push('persist');
+      if (t === 'status-announce') order.push(`announce:${p.text}`);
+      if (t === 'turn-end') order.push(`end:${p.outcome.kind}`);
+    },
+  });
+  const out = await rc.start({ thread, text: 'prompt after session expiry', model: 'm1' });
+  assert.equal(out.kind, 'unauthorized');
+  assert.equal(thread.messages.length, beforeCount, '401 prompt rolled back from stored thread');
+  assert.equal(thread.messages.some((m) => m.status === 'error'), false, 'no failed Retry loop bubble stored');
+  assert.ok(order.includes('persist'));
+  assert.ok(order.includes('end:unauthorized'));
+  assert.ok(order.includes('announce:Session expired. Redirecting to sign in...'));
+  const navIdx = order.indexOf('navigate:/login');
+  assert.ok(navIdx !== -1, 'navigated to /login');
+  assert.ok(order.indexOf('persist') < navIdx, 'threads persisted before navigating');
+
+  // Stale view (New chat during pending fetch before 401 resolves) never triggers redirect.
+  let release401;
+  const navigations = [];
+  const rcStale = new ChatRunController({
+    fetchImpl: () => new Promise((res) => { release401 = () => res(new Response('{}', { status: 401 })); }),
+    navigate: (p) => navigations.push(p),
+  });
+  const oldT = createThread('old-stale-401', 'm1');
+  const pending = rcStale.start({ thread: oldT, text: 'old request', model: 'm1' });
+  await tick(5);
+  rcStale.cancelActiveForSwitch({ reason: 'new-chat' });
+  release401();
+  await pending;
+  assert.deepEqual(navigations, [], 'cancelled stale 401 does not redirect after New chat');
+});
+
+test('ux-r2-4 local pre-flight invalid params in ChatRunController make zero fetch calls and restore prompt', async () => {
+  let fetches = 0;
+  const rc = new ChatRunController({
+    fetchImpl: async () => { fetches += 1; return responseLike(200, sseEvent(contentChunk('x'))); },
+  });
+  const thread = createThread('pre-invalid', 'm1');
+  const out = await rc.start({ thread, text: 'should not send', model: 'm1', params: { topP: 0 } });
+  assert.equal(out.kind, 'preflight-failed');
+  assert.equal(out.restorePrompt, true);
+  assert.equal(fetches, 0);
+  assert.equal(thread.messages.length, 0);
 });

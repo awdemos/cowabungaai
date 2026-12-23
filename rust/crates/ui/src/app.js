@@ -3,6 +3,7 @@
 // DOM initialization only runs in a browser environment.
 
 export const STORAGE_KEY = 'cowabunga_ui_threads_v1';
+export const DEFAULT_CONTEXT_WINDOW = 262144;
 export const STORAGE_VERSION = 1;
 export const REASONING_EFFORTS = ['low', 'high', 'xhigh', 'off', 'none'];
 
@@ -28,96 +29,251 @@ export function sanitizeHref(rawHref) {
   }
 }
 
-function findUnescapedBacktick(text, fromIndex) {
-  let i = fromIndex;
-  while (i < text.length) {
-    const idx = text.indexOf('`', i);
-    if (idx === -1) return -1;
-    let slashes = 0;
-    for (let j = idx - 1; j >= 0 && text[j] === '\\'; j -= 1) slashes += 1;
-    if (slashes % 2 === 0) return idx;
-    i = idx + 1;
+function isUnicodeWs(ch) {
+  return /\s/u.test(ch);
+}
+
+function isUnicodePunct(ch) {
+  return /[\p{P}\p{S}]/u.test(ch);
+}
+
+function isAlnum(ch) {
+  return /[\p{L}\p{N}]/u.test(ch);
+}
+
+function mergeTextTokens(tokens) {
+  const out = [];
+  for (const t of tokens) {
+    if (t.type === 'text' && !t.text) continue;
+    if (t.type === 'text' && out.length && out[out.length - 1].type === 'text') {
+      out[out.length - 1].text += t.text;
+    } else {
+      out.push(t.type === 'text' ? { type: 'text', text: t.text } : t);
+    }
+  }
+  return out;
+}
+
+function scanBacktickSpan(s, start) {
+  let runLen = 0;
+  while (start + runLen < s.length && s[start + runLen] === '`') runLen += 1;
+  let j = start + runLen;
+  while (j < s.length) {
+    if (s[j] !== '`') { j += 1; continue; }
+    let closeLen = 0;
+    while (j + closeLen < s.length && s[j + closeLen] === '`') closeLen += 1;
+    if (closeLen === runLen) {
+      let text = s.slice(start + runLen, j);
+      if (text.length >= 2 && text.startsWith(' ') && text.endsWith(' ') && text.trim().length > 0) {
+        text = text.slice(1, -1);
+      }
+      return { end: j + closeLen, text };
+    }
+    j += closeLen;
+  }
+  return null;
+}
+
+function findMatchingBracket(s, openIdx) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < s.length) {
+    if (s[i] === '\\') { i += 2; continue; }
+    if (s[i] === '`') {
+      const span = scanBacktickSpan(s, i);
+      if (span) { i = span.end; continue; }
+    }
+    if (s[i] === '[') depth += 1;
+    else if (s[i] === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
   }
   return -1;
 }
 
+function findLinkDestEnd(s, openParen) {
+  let depth = 0;
+  let i = openParen;
+  while (i < s.length) {
+    if (s[i] === '\\') { i += 2; continue; }
+    if (s[i] === '(') depth += 1;
+    else if (s[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function extractLinkUrl(innerRaw) {
+  const trimmed = innerRaw.trim();
+  if (!trimmed) return '';
+  let urlPart;
+  if (trimmed.startsWith('<')) {
+    const closeAngle = trimmed.indexOf('>');
+    if (closeAngle === -1) return '';
+    urlPart = trimmed.slice(1, closeAngle);
+  } else {
+    // Take up to top-level whitespace (balanced parens already matched), allowing URLs with parentheses.
+    let cut = trimmed.length;
+    let d = 0;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '\\') { i += 1; continue; }
+      if (trimmed[i] === '(') d += 1;
+      else if (trimmed[i] === ')') d -= 1;
+      else if (/\s/.test(trimmed[i]) && d <= 0) { cut = i; break; }
+    }
+    urlPart = trimmed.slice(0, cut);
+  }
+  return urlPart.replace(/\\([\\()`<>])/g, '$1');
+}
+
+export function inlineTokensPlainText(tokens) {
+  let out = '';
+  for (const t of tokens || []) {
+    if (t.type === 'text' || t.type === 'code') out += t.text;
+    else if (t.children) out += inlineTokensPlainText(t.children);
+    else if (typeof t.text === 'string') out += t.text;
+  }
+  return out;
+}
+
 export function parseInline(text) {
   const s = String(text ?? '');
-  const tokens = [];
-  let i = 0;
-  let plainStart = 0;
+  const items = [];
+  let textBuf = '';
 
-  const pushText = (chunk) => {
-    if (!chunk) return;
-    if (tokens.length && tokens[tokens.length - 1].type === 'text') {
-      tokens[tokens.length - 1].text += chunk;
-    } else {
-      tokens.push({ type: 'text', text: chunk });
+  const flushText = () => {
+    if (textBuf) {
+      items.push({ kind: 'node', node: { type: 'text', text: textBuf } });
+      textBuf = '';
     }
   };
 
+  let i = 0;
   while (i < s.length) {
-    if (s[i] === '\\' && i + 1 < s.length && '`\\*[]_()'.includes(s[i + 1])) {
-      pushText(s.slice(plainStart, i) + s[i + 1]);
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && /[\p{P}\p{S}]/u.test(s[i + 1])) {
+      textBuf += s[i + 1];
       i += 2;
-      plainStart = i;
       continue;
     }
-    if (s[i] === '`') {
-      const end = findUnescapedBacktick(s, i + 1);
-      if (end !== -1) {
-        pushText(s.slice(plainStart, i));
-        tokens.push({ type: 'code', text: s.slice(i + 1, end) });
-        i = end + 1;
-        plainStart = i;
+    if (ch === '`') {
+      const span = scanBacktickSpan(s, i);
+      if (span) {
+        flushText();
+        items.push({ kind: 'node', node: { type: 'code', text: span.text } });
+        i = span.end;
         continue;
       }
     }
-    if (s[i] === '*' && s[i + 1] === '*') {
-      const end = s.indexOf('**', i + 2);
-      if (end !== -1 && end > i + 2) {
-        pushText(s.slice(plainStart, i));
-        tokens.push({ type: 'strong', text: s.slice(i + 2, end) });
-        i = end + 2;
-        plainStart = i;
-        continue;
-      }
-    }
-    if (s[i] === '*' || s[i] === '_') {
-      const ch = s[i];
-      const end = s.indexOf(ch, i + 1);
-      if (end !== -1 && end > i + 1 && !/\s/.test(s[i + 1])) {
-        pushText(s.slice(plainStart, i));
-        tokens.push({ type: 'em', text: s.slice(i + 1, end) });
-        i = end + 1;
-        plainStart = i;
-        continue;
-      }
-    }
-    if (s[i] === '[') {
-      const closeBracket = s.indexOf('](', i + 1);
-      if (closeBracket !== -1 && closeBracket > i + 1) {
-        const closeParen = s.indexOf(')', closeBracket + 2);
+    if (ch === '[' && !(i > 0 && s[i - 1] === '!')) {
+      const closeBracket = findMatchingBracket(s, i);
+      if (closeBracket !== -1 && s[closeBracket + 1] === '(') {
+        const closeParen = findLinkDestEnd(s, closeBracket + 1);
         if (closeParen !== -1) {
-          const label = s.slice(i + 1, closeBracket);
-          const rawUrl = s.slice(closeBracket + 2, closeParen);
-          const safeUrl = sanitizeHref(rawUrl);
-          pushText(s.slice(plainStart, i));
+          const rawSource = s.slice(i, closeParen + 1);
+          const labelInner = s.slice(i + 1, closeBracket);
+          const dest = extractLinkUrl(s.slice(closeBracket + 2, closeParen));
+          const safeUrl = sanitizeHref(dest);
+          flushText();
           if (safeUrl) {
-            tokens.push({ type: 'link', href: safeUrl, text: label });
+            items.push({ kind: 'node', node: { type: 'link', href: safeUrl, children: parseInline(labelInner) } });
           } else {
-            pushText(label);
+            textBuf += rawSource;
           }
           i = closeParen + 1;
-          plainStart = i;
           continue;
         }
       }
     }
+    if (ch === '*' || ch === '_') {
+      let runLen = 0;
+      while (i + runLen < s.length && s[i + runLen] === ch) runLen += 1;
+      const before = i > 0 ? s[i - 1] : ' ';
+      const after = i + runLen < s.length ? s[i + runLen] : ' ';
+      const leftFlanking = !isUnicodeWs(after) && (!isUnicodePunct(after) || isUnicodeWs(before) || isUnicodePunct(before));
+      const rightFlanking = !isUnicodeWs(before) && (!isUnicodePunct(before) || isUnicodeWs(after) || isUnicodePunct(after));
+      let canOpen;
+      let canClose;
+      if (ch === '_') {
+        canOpen = leftFlanking && (!rightFlanking || isUnicodePunct(before));
+        canClose = rightFlanking && (!leftFlanking || isUnicodePunct(after));
+      } else {
+        const bothAlnum = isAlnum(before) && isAlnum(after);
+        canOpen = leftFlanking && !bothAlnum;
+        canClose = rightFlanking && !bothAlnum;
+      }
+      flushText();
+      items.push({ kind: 'delim', ch, len: runLen, canOpen, canClose });
+      i += runLen;
+      continue;
+    }
+    textBuf += ch;
     i += 1;
   }
-  pushText(s.slice(plainStart));
-  return tokens;
+  flushText();
+
+  // CommonMark-style innermost-first emphasis resolution over delimiter runs.
+  const maxOps = s.length + items.length + 64;
+  let ops = 0;
+  while (ops++ < maxOps) {
+    let closerIdx = -1;
+    for (let k = 0; k < items.length; k += 1) {
+      if (items[k].kind === 'delim' && items[k].len > 0 && items[k].canClose) { closerIdx = k; break; }
+    }
+    if (closerIdx === -1) break;
+    const closer = items[closerIdx];
+    let openerIdx = -1;
+    for (let j = closerIdx - 1; j >= 0; j -= 1) {
+      const it = items[j];
+      if (it.kind === 'delim' && it.ch === closer.ch && it.len > 0 && it.canOpen) { openerIdx = j; break; }
+    }
+    if (openerIdx === -1) { closer.canClose = false; continue; }
+    const opener = items[openerIdx];
+    const between = items.slice(openerIdx + 1, closerIdx);
+    const use = opener.len >= 2 && closer.len >= 2 ? 2 : 1;
+    const childItems = [];
+    for (const b of between) {
+      if (b.kind === 'delim') {
+        if (b.len > 0) childItems.push({ type: 'text', text: b.ch.repeat(b.len) });
+      } else {
+        childItems.push(b.node);
+      }
+    }
+    const children = mergeTextTokens(childItems);
+    if (children.length === 0 || inlineTokensPlainText(children) === '') {
+      closer.canClose = false;
+      continue;
+    }
+
+    const wrapped = {
+      kind: 'node',
+      node: { type: use === 2 ? 'strong' : 'em', children },
+    };
+    opener.len -= use;
+    closer.len -= use;
+
+    if (opener.len === 0 && closer.len === 0) {
+      items.splice(openerIdx, closerIdx - openerIdx + 1, wrapped);
+    } else if (opener.len > 0 && closer.len === 0) {
+      items.splice(openerIdx + 1, closerIdx - openerIdx, wrapped);
+    } else if (opener.len === 0 && closer.len > 0) {
+      items.splice(openerIdx, closerIdx - openerIdx, wrapped);
+    } else {
+      items.splice(openerIdx + 1, closerIdx - openerIdx - 1, wrapped);
+    }
+  }
+
+  const tokens = [];
+  for (const it of items) {
+    if (it.kind === 'delim') tokens.push({ type: 'text', text: it.ch.repeat(Math.max(0, it.len)) });
+    else tokens.push(it.node);
+  }
+  return mergeTextTokens(tokens);
 }
 
 function isTableSeparator(line) {
@@ -265,21 +421,18 @@ export function renderMarkdownInto(container, text, doc = globalThis.document, h
   if (!container || !doc) return container;
   container.replaceChildren();
 
-  const appendInline = (parent, inlineText) => {
-    for (const tok of parseInline(inlineText)) {
+  const renderInlineNodes = (parent, nodes) => {
+    for (const tok of nodes || []) {
       if (tok.type === 'text') {
         parent.appendChild(doc.createTextNode(tok.text));
       } else if (tok.type === 'code') {
         const el = doc.createElement('code');
         el.textContent = tok.text;
         parent.appendChild(el);
-      } else if (tok.type === 'strong') {
-        const el = doc.createElement('strong');
-        el.textContent = tok.text;
-        parent.appendChild(el);
-      } else if (tok.type === 'em') {
-        const el = doc.createElement('em');
-        el.textContent = tok.text;
+      } else if (tok.type === 'strong' || tok.type === 'em') {
+        const el = doc.createElement(tok.type);
+        if (Array.isArray(tok.children)) renderInlineNodes(el, tok.children);
+        else el.textContent = tok.text || '';
         parent.appendChild(el);
       } else if (tok.type === 'link') {
         const safe = sanitizeHref(tok.href);
@@ -288,13 +441,18 @@ export function renderMarkdownInto(container, text, doc = globalThis.document, h
           a.setAttribute('href', safe);
           a.setAttribute('rel', 'noopener noreferrer');
           a.setAttribute('target', '_blank');
-          a.textContent = tok.text;
+          if (Array.isArray(tok.children)) renderInlineNodes(a, tok.children);
+          else a.textContent = tok.text || '';
           parent.appendChild(a);
         } else {
-          parent.appendChild(doc.createTextNode(tok.text));
+          parent.appendChild(doc.createTextNode(inlineTokensPlainText(tok.children) || tok.text || ''));
         }
       }
     }
+  };
+
+  const appendInline = (parent, inlineText) => {
+    renderInlineNodes(parent, parseInline(inlineText));
   };
 
   for (const block of parseMarkdown(text)) {
@@ -681,20 +839,43 @@ export function classifyStreamEnd(state, { stoppedByUser = false, preResponseErr
     };
   }
 
-  if (state.finishReason && !['stop', 'tool_calls'].includes(state.finishReason)) {
+  if (state.content === '' && state.reasoning !== '') {
+    const isLength = state.finishReason === 'length';
     return {
-      kind: 'truncated',
-      status: 'truncated',
-      badge: state.finishReason === 'length' ? 'Truncated (length limit)' : `Stopped: ${state.finishReason}`,
+      kind: isLength ? 'truncated-thinking' : 'reasoning-only',
+      status: 'interrupted',
+      badge: isLength ? 'Token limit during thinking' : 'No answer text produced',
       commitAssistant: true,
       keepVisible: true,
       removeUserBubble: false,
       markUserError: false,
       restorePrompt: false,
-      retryable: state.content === '',
+      retryable: true,
       incomplete: true,
-      message: state.finishReason,
-      notice: null,
+      message: isLength
+        ? 'Token limit reached during thinking before an answer was produced'
+        : 'The model produced reasoning without final answer text',
+      notice: isLength
+        ? 'Token limit reached during thinking before an answer was produced. Increase Max tokens or use non-thinking mode (Reasoning effort: off), then Retry.'
+        : 'The model produced reasoning but no final answer text. Try again or set Reasoning effort to off, then Retry.',
+    };
+  }
+
+  if (state.finishReason && !['stop', 'tool_calls'].includes(state.finishReason)) {
+    const isLength = state.finishReason === 'length';
+    return {
+      kind: 'truncated',
+      status: 'truncated',
+      badge: isLength ? 'Truncated (length limit)' : `Stopped: ${state.finishReason}`,
+      commitAssistant: true,
+      keepVisible: true,
+      removeUserBubble: false,
+      markUserError: false,
+      restorePrompt: false,
+      retryable: true,
+      incomplete: true,
+      message: isLength ? 'Response truncated by token limit' : `Response stopped (${state.finishReason})`,
+      notice: isLength ? 'Response reached the token limit and may be incomplete. Retry with a higher Max tokens budget if needed.' : `Response stopped with reason: ${state.finishReason}.`,
     };
   }
   if (state.content === '' && state.reasoning === '') {
@@ -710,7 +891,7 @@ export function classifyStreamEnd(state, { stoppedByUser = false, preResponseErr
       retryable: true,
       incomplete: true,
       message: 'Model returned an empty response',
-      notice: 'Model returned an empty response.',
+      notice: 'The model returned an empty response. Try Retry, a higher Max tokens value, or Reasoning effort: off.',
     };
   }
   return {
@@ -749,34 +930,12 @@ export function buildApiMessages(threadMessages, { systemPrompt = '' } = {}) {
   if (typeof systemPrompt === 'string' && systemPrompt.trim()) {
     out.push({ role: 'system', content: systemPrompt });
   }
-  const clean = (Array.isArray(threadMessages) ? threadMessages : [])
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant')
-      && m.status !== 'error' && m.excludeFromApi !== true
-      && typeof m.content === 'string');
-
-  let i = 0;
-  while (i < clean.length) {
-    const m = clean[i];
-    if (m.role !== 'user' || !m.content.trim()) {
-      i += 1;
-      continue;
-    }
-    let j = i + 1;
-    while (j < clean.length && clean[j].role !== 'user') j += 1;
-    let answer = null;
-    for (let k = i + 1; k < j; k += 1) {
-      if (clean[k].role === 'assistant' && clean[k].content.trim()) {
-        answer = clean[k];
-        break;
-      }
-    }
-    if (answer) {
-      out.push({ role: 'user', content: m.content });
-      out.push({ role: 'assistant', content: answer.content });
-    } else if (j === clean.length) {
-      out.push({ role: 'user', content: m.content });
-    }
-    i = j;
+  const list = Array.isArray(threadMessages) ? threadMessages : [];
+  for (const m of list) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    if (m.status === 'error' || m.excludeFromApi === true || typeof m.content !== 'string') continue;
+    if (!m.content.trim()) continue;
+    out.push({ role: m.role, content: m.content });
   }
   return out;
 }
@@ -785,29 +944,119 @@ export function estimateTokensDefault(text) {
   return Math.ceil(String(text ?? '').length / 4);
 }
 
-export function applyTokenBudget(apiMessages, { contextWindow = 32768, maxTokens = 4096, estimateTokens = estimateTokensDefault } = {}) {
-  const win = Math.max(512, Number(contextWindow) || 32768);
-  let maxOut = Math.min(Math.max(1, Math.floor(Number(maxTokens) || 4096)), Math.max(1, win - 128));
-  const msgs = apiMessages.map((m) => ({ role: m.role, content: m.content }));
-
-  const tokensOf = () => msgs.reduce((sum, m) => sum + estimateTokens(m.content) + 4, 0);
-
-  let promptTokens = tokensOf();
-  while (promptTokens + maxOut > win - 32) {
-    const firstUser = msgs.findIndex((m) => m.role === 'user');
-    const lastUser = (() => {
-      for (let k = msgs.length - 1; k >= 0; k -= 1) if (msgs[k].role === 'user') return k;
-      return -1;
-    })();
-    if (firstUser === -1 || firstUser === lastUser) break;
-    let removeEnd = firstUser + 1;
-    while (removeEnd < msgs.length && msgs[removeEnd].role !== 'user') removeEnd += 1;
-    if (removeEnd > lastUser) break;
-    msgs.splice(firstUser, removeEnd - firstUser);
-    promptTokens = tokensOf();
+export class ContextBudgetError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'ContextBudgetError';
+    this.code = 'context_budget_exceeded';
+    Object.assign(this, details);
   }
-  maxOut = Math.max(1, Math.min(maxOut, win - promptTokens - 16));
-  return { messages: msgs, maxTokens: maxOut, promptTokens };
+}
+
+export class ParamValidationError extends Error {
+  constructor(message, fieldId = '') {
+    super(message);
+    this.name = 'ParamValidationError';
+    this.code = 'invalid_params';
+    this.fieldId = fieldId;
+  }
+}
+
+export function validateNumericSettings({ maxTokensRaw = '', temperatureRaw = '', topPRaw = '' } = {}) {
+  const errors = [];
+  const values = { maxTokens: 4096, temperature: null, topP: null };
+
+  const mt = String(maxTokensRaw ?? '').trim();
+  if (mt === '') {
+    values.maxTokens = 4096;
+  } else {
+    const n = Number(mt);
+    if (!Number.isInteger(n) || n < 1 || n > 32768) {
+      errors.push({ fieldId: 'max-tokens', message: 'Max tokens must be an integer between 1 and 32768.' });
+    } else {
+      values.maxTokens = n;
+    }
+  }
+
+  const t = String(temperatureRaw ?? '').trim();
+  if (t === '') {
+    values.temperature = null;
+  } else {
+    const n = Number(t);
+    if (!Number.isFinite(n) || n < 0 || n > 2) {
+      errors.push({ fieldId: 'temperature', message: 'Temperature must be a number between 0 and 2.' });
+    } else {
+      values.temperature = n;
+    }
+  }
+
+  const p = String(topPRaw ?? '').trim();
+  if (p === '') {
+    values.topP = null;
+  } else {
+    const n = Number(p);
+    if (!Number.isFinite(n) || n <= 0 || n > 1) {
+      errors.push({ fieldId: 'top-p', message: 'Top P must be greater than 0 and at most 1.' });
+    } else {
+      values.topP = n;
+    }
+  }
+
+  return { valid: errors.length === 0, errors, values };
+}
+
+export function applyTokenBudget(
+  apiMessages,
+  { contextWindow = DEFAULT_CONTEXT_WINDOW, maxTokens = 4096, estimateTokens = estimateTokensDefault } = {},
+) {
+  const win = Math.max(1024, Math.floor(Number(contextWindow) || DEFAULT_CONTEXT_WINDOW));
+  const selectedMax = Math.max(1, Math.floor(Number(maxTokens) || 4096));
+  const list = Array.isArray(apiMessages) ? apiMessages : [];
+  const n = list.length;
+
+  // One estimator call per message and prefix sums -> O(N) budget decisions.
+  const prefix = new Array(n + 1);
+  prefix[0] = 0;
+  for (let i = 0; i < n; i += 1) {
+    prefix[i + 1] = prefix[i] + Math.max(0, Number(estimateTokens(list[i].content)) || 0) + 4;
+  }
+
+  let headCount = 0;
+  while (headCount < n && list[headCount].role === 'system') headCount += 1;
+  const headTokens = prefix[headCount];
+
+  const segBounds = [];
+  for (let i = headCount; i < n; i += 1) {
+    if (segBounds.length === 0 || list[i].role === 'user') segBounds.push(i);
+  }
+  segBounds.push(n);
+  const k = segBounds.length - 1;
+  const segPrefix = new Array(k + 1);
+  segPrefix[0] = 0;
+  for (let s = 0; s < k; s += 1) {
+    segPrefix[s + 1] = segPrefix[s] + (prefix[segBounds[s + 1]] - prefix[segBounds[s]]);
+  }
+
+  let startSeg = 0;
+  let omittedTurns = 0;
+  while (startSeg < k - 1) {
+    const promptTokensNow = headTokens + (segPrefix[k] - segPrefix[startSeg]);
+    if (promptTokensNow + selectedMax <= win) break;
+    startSeg += 1;
+    omittedTurns += 1;
+  }
+
+  const promptTokens = headTokens + (segPrefix[k] - segPrefix[startSeg]);
+  if (promptTokens + selectedMax > win) {
+    throw new ContextBudgetError(
+      `Message and fixed context need about ${promptTokens} tokens plus ${selectedMax} max_tokens, exceeding the configured context window (${win}). Shorten the prompt or lower Max tokens.`,
+      { promptTokens, maxTokens: selectedMax, contextWindow: win, omittedTurns },
+    );
+  }
+
+  const msgStart = k > 0 ? segBounds[startSeg] : headCount;
+  const kept = [...list.slice(0, headCount), ...list.slice(msgStart)].map((m) => ({ role: m.role, content: m.content }));
+  return { messages: kept, maxTokens: selectedMax, promptTokens, omittedTurns, contextWindow: win };
 }
 
 export function buildChatRequestBody({
@@ -818,28 +1067,52 @@ export function buildChatRequestBody({
   temperature = null,
   topP = null,
   reasoningEffort = '',
-  contextWindow = 32768,
+  contextWindow = DEFAULT_CONTEXT_WINDOW,
   estimateTokens = undefined,
+  includeUsage = true,
 }) {
+  if (maxTokens !== undefined && maxTokens !== null) {
+    const m = Number(maxTokens);
+    if (!Number.isInteger(m) || m < 1 || m > 32768) {
+      throw new ParamValidationError('Max tokens must be an integer between 1 and 32768.', 'max-tokens');
+    }
+  }
+  if (temperature !== null && temperature !== undefined && temperature !== '') {
+    const t = Number(temperature);
+    if (!Number.isFinite(t) || t < 0 || t > 2) {
+      throw new ParamValidationError('Temperature must be a number between 0 and 2.', 'temperature');
+    }
+  }
+  if (topP !== null && topP !== undefined && topP !== '') {
+    const p = Number(topP);
+    if (!Number.isFinite(p) || p <= 0 || p > 1) {
+      throw new ParamValidationError('Top P must be greater than 0 and at most 1.', 'top-p');
+    }
+  }
+
   const apiMessages = buildApiMessages(threadMessages, { systemPrompt });
-  const budgeted = applyTokenBudget(apiMessages, { contextWindow, maxTokens, estimateTokens });
+  const budgeted = applyTokenBudget(apiMessages, { contextWindow, maxTokens: maxTokens ?? 4096, estimateTokens });
   const body = {
     model: typeof model === 'string' && model.trim() ? model : '',
     messages: budgeted.messages,
     stream: true,
     max_tokens: budgeted.maxTokens,
+    stream_options: { include_usage: includeUsage !== false },
   };
-  if (temperature !== null && temperature !== undefined && temperature !== '' && Number.isFinite(Number(temperature))) {
-    const t = Number(temperature);
-    if (t >= 0 && t <= 2) body.temperature = t;
+  if (temperature !== null && temperature !== undefined && temperature !== '') {
+    body.temperature = Number(temperature);
   }
-  if (topP !== null && topP !== undefined && topP !== '' && Number.isFinite(Number(topP))) {
-    const p = Number(topP);
-    if (p >= 0 && p <= 1) body.top_p = p;
+  if (topP !== null && topP !== undefined && topP !== '') {
+    body.top_p = Number(topP);
   }
   if (typeof reasoningEffort === 'string' && REASONING_EFFORTS.includes(reasoningEffort)) {
     body.reasoning_effort = reasoningEffort;
   }
+  Object.defineProperties(body, {
+    omittedTurns: { value: budgeted.omittedTurns, enumerable: false },
+    promptTokens: { value: budgeted.promptTokens, enumerable: false },
+    contextWindow: { value: budgeted.contextWindow, enumerable: false },
+  });
   return body;
 }
 
@@ -868,6 +1141,24 @@ export function restorePromptText(currentDraft, failedText) {
   return String(failedText ?? '');
 }
 
+export function clearMatchingComposerDraft(currentDraft, retryPrompt) {
+  const draft = String(currentDraft ?? '');
+  const target = String(retryPrompt ?? '').trim();
+  return draft.trim() === target && target.length > 0 ? '' : draft;
+}
+
+export function stripTrailingMatchingFailedUser(messages, promptText) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const target = String(promptText ?? '').trim();
+  if (!target) return list;
+  while (list.length) {
+    const last = list[list.length - 1];
+    if (last && last.role === 'user' && last.status === 'error' && last.content.trim() === target) list.pop();
+    else break;
+  }
+  return list;
+}
+
 export function shouldSubmitOnEnter(eventLike, composingState = false) {
   if (!eventLike || eventLike.key !== 'Enter') return false;
   if (eventLike.shiftKey) return false;
@@ -885,7 +1176,51 @@ export function badgeForMessage(m) {
   return null;
 }
 
+
+
+function jsonStringLength(str) {
+  const s = String(str);
+  let len = 2;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x0c || c === 0x0a || c === 0x0d || c === 0x09) len += 2;
+    else if (c < 0x20) len += 6;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { len += 2; i += 1; } else len += 6;
+    } else if (c >= 0xdc00 && c <= 0xdfff) len += 6;
+    else len += 1;
+  }
+  return len;
+}
+
+function jsonLengthOf(v) {
+  if (v === null || v === undefined) return 4;
+  const t = typeof v;
+  if (t === 'string') return jsonStringLength(v);
+  if (t === 'number') return Number.isFinite(v) ? String(v).length : 4;
+  if (t === 'boolean') return v ? 4 : 5;
+  if (Array.isArray(v)) {
+    let len = 2;
+    for (let i = 0; i < v.length; i += 1) len += (i ? 1 : 0) + jsonLengthOf(v[i]);
+    return len;
+  }
+  if (t === 'object') {
+    let len = 1;
+    let first = true;
+    for (const [key, val] of Object.entries(v)) {
+      if (val === undefined || typeof val === 'function') continue;
+      if (!first) len += 1;
+      first = false;
+      len += jsonStringLength(key) + 1 + jsonLengthOf(val);
+    }
+    return len + 1;
+  }
+  return 4;
+}
+
 const VALID_MESSAGE_STATUSES = new Set(['complete', 'stopped', 'interrupted', 'error', 'truncated', 'sent']);
+export const MAX_PERSIST_MESSAGES_PER_THREAD = 50_000;
 
 function sanitizeStoredMessage(m) {
   if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string') return null;
@@ -900,15 +1235,35 @@ function sanitizeStoredMessage(m) {
   if (m.notice) clean.notice = String(m.notice).slice(0, 600);
   if (typeof m.model === 'string') clean.model = m.model.slice(0, 200);
   if (m.usage && typeof m.usage === 'object') clean.usage = m.usage;
+  if (m.retryable === true) clean.retryable = true;
+  if (Number.isInteger(m.omittedTurns) && m.omittedTurns > 0) clean.omittedTurns = m.omittedTurns;
   if (status === 'interrupted' && !clean.badge) clean.badge = 'Incomplete / interrupted';
   if (status === 'stopped' && !clean.badge) clean.badge = 'Stopped by user';
   if (status === 'truncated' && !clean.badge) clean.badge = 'Truncated (length limit)';
   return clean;
 }
 
-function sanitizeStoredThread(t, fallbackModel) {
+function sanitizeStoredThread(t, fallbackModel, maxMessages = MAX_PERSIST_MESSAGES_PER_THREAD) {
   if (!t || typeof t.id !== 'string' || !t.id) return null;
-  const messages = Array.isArray(t.messages) ? t.messages.map(sanitizeStoredMessage).filter(Boolean) : [];
+  const rawMsgs = Array.isArray(t.messages) ? t.messages : [];
+  const windowed = rawMsgs.length > maxMessages ? rawMsgs.slice(rawMsgs.length - maxMessages) : rawMsgs;
+  const messages = windowed.map(sanitizeStoredMessage).filter(Boolean);
+
+  // Reconcile legacy plain 'sent' orphan user entries with no text answer.
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m.role === 'user' && m.status === 'sent') {
+      let paired = false;
+      for (let j = i + 1; j < messages.length && messages[j].role !== 'user'; j += 1) {
+        if (messages[j].role === 'assistant' && messages[j].content.trim()) { paired = true; break; }
+      }
+      if (!paired) {
+        m.status = 'error';
+        m.errorMessage = m.errorMessage || 'Generation did not complete (interrupted or cancelled before a reply).';
+      }
+    }
+  }
+
   return {
     id: t.id,
     title: typeof t.title === 'string' && t.title.trim() ? t.title.slice(0, 100) : 'Saved chat',
@@ -919,34 +1274,74 @@ function sanitizeStoredThread(t, fallbackModel) {
   };
 }
 
-export function serializeThreads(threads, activeThreadId, { maxThreads = 50, maxChars = 1_500_000 } = {}) {
-  const cleaned = (Array.isArray(threads) ? threads : [])
-    .map((t) => sanitizeStoredThread(t, ''))
+function cutIndexForBudget(msgLengths, suffixSums, msgBudgetChars) {
+  // Find smallest start index whose suffix of messages fits msgBudgetChars (binary search on O(N) suffix sums).
+  const m = msgLengths.length;
+  if (m === 0 || msgBudgetChars <= 0) return m;
+  const totalWithCommas = (start) => {
+    const count = m - start;
+    return suffixSums[start] + (count > 0 ? count - 1 : 0);
+  };
+  let lo = 0;
+  let hi = m;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (totalWithCommas(mid) <= msgBudgetChars) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+export function serializeThreads(threads, activeThreadId, { maxThreads = 50, maxChars = 1_500_000, maxMessagesPerThread = MAX_PERSIST_MESSAGES_PER_THREAD } = {}) {
+  const cap = Math.max(1000, Number(maxChars) || 1_500_000);
+  const sanitized = (Array.isArray(threads) ? threads : [])
+    .map((t) => sanitizeStoredThread(t, '', maxMessagesPerThread))
     .filter(Boolean)
     .slice(-maxThreads);
 
-  // Never persist transient 'sent' assistant-less user turns from an active run as complete.
-  const buildPayload = (list) => JSON.stringify({ version: STORAGE_VERSION, activeThreadId, threads: list });
-  let working = cleaned;
-  let jsonStr = buildPayload(working);
-  while (jsonStr.length > maxChars && working.length > 1) {
-    let oldestIdx = 0;
-    for (let i = 1; i < working.length; i += 1) {
-      if (working[i].id !== activeThreadId && working[i].updatedAt < working[oldestIdx].updatedAt) oldestIdx = i;
-    }
-    if (working[oldestIdx].id === activeThreadId) {
-      const nonActive = working.findIndex((t) => t.id !== activeThreadId);
-      if (nonActive === -1) break;
-      oldestIdx = nonActive;
-    }
-    working = working.filter((_, idx) => idx !== oldestIdx);
-    jsonStr = buildPayload(working);
+  const outerBase = jsonLengthOf({ version: STORAGE_VERSION, activeThreadId, threads: [] });
+  const priority = sanitized.slice().sort((a, b) => {
+    if (a.id === activeThreadId) return -1;
+    if (b.id === activeThreadId) return 1;
+    return b.updatedAt - a.updatedAt;
+  });
+  const selected = priority.slice(0, maxThreads);
+  const perThreadInfo = new Map();
+  for (const t of selected) {
+    const msgLengths = t.messages.map((m) => jsonLengthOf(m));
+    const suffixSums = new Array(msgLengths.length + 1);
+    suffixSums[msgLengths.length] = 0;
+    for (let i = msgLengths.length - 1; i >= 0; i -= 1) suffixSums[i] = suffixSums[i + 1] + msgLengths[i];
+    const baseLen = jsonLengthOf({ id: t.id, title: t.title, model: t.model, updatedAt: t.updatedAt, systemPrompt: t.systemPrompt, messages: [] });
+    perThreadInfo.set(t.id, { msgLengths, suffixSums, baseLen });
   }
-  while (jsonStr.length > maxChars && working.length === 1 && working[0].messages.length > 1) {
-    working = [{ ...working[0], messages: working[0].messages.slice(2) }];
-    jsonStr = buildPayload(working);
+
+  // Allocate budget across selected threads in priority order with one O(N) pass.
+  let remainingChars = Math.max(100, cap - outerBase - selected.length);
+  const chosenIds = new Set();
+  const chosenMsgStart = new Map();
+  const remainingCountByIdx = (idx) => Math.max(1, selected.length - idx);
+  for (let idx = 0; idx < priority.length; idx += 1) {
+    const t = priority[idx];
+    if (remainingChars < 200 && idx >= maxThreads) continue;
+    if (remainingChars < 50) break;
+    const info = perThreadInfo.get(t.id);
+    const share = Math.max(0, Math.floor(remainingChars / remainingCountByIdx(idx)) - info.baseLen - 16);
+    const startIdx = cutIndexForBudget(info.msgLengths, info.suffixSums, share);
+    const slice = t.messages.slice(startIdx);
+    const sliceChars = (info.suffixSums[0] - info.suffixSums[startIdx]) + (slice.length > 0 ? slice.length - 1 : 0);
+    const threadChars = info.baseLen + sliceChars;
+    remainingChars -= threadChars + 1;
+    chosenIds.add(t.id);
+    chosenMsgStart.set(t.id, startIdx);
   }
-  return jsonStr;
+
+  const finalThreads = sanitized
+    .filter((t) => chosenIds.has(t.id))
+    .map((t) => ({ ...t, messages: t.messages.slice(chosenMsgStart.get(t.id) || 0) }));
+  const payload = { version: STORAGE_VERSION, activeThreadId, threads: finalThreads };
+  // Exactly one full-payload stringify for the bounded selection.
+  return JSON.stringify(payload);
 }
 
 export function deserializeThreads(rawJson, defaultModel = '') {
@@ -962,7 +1357,8 @@ export function deserializeThreads(rawJson, defaultModel = '') {
     return fallback();
   }
   if (!parsed || parsed.version !== STORAGE_VERSION || !Array.isArray(parsed.threads)) return fallback();
-  const threads = parsed.threads.map((t) => sanitizeStoredThread(t, defaultModel)).filter(Boolean);
+  const boundedThreads = parsed.threads.slice(-50);
+  const threads = boundedThreads.map((t) => sanitizeStoredThread(t, defaultModel)).filter(Boolean);
   if (threads.length === 0) return fallback();
   let activeThreadId = typeof parsed.activeThreadId === 'string' ? parsed.activeThreadId : null;
   if (!threads.some((t) => t.id === activeThreadId)) activeThreadId = threads[threads.length - 1].id;
@@ -978,15 +1374,14 @@ export function loadThreadsFromStorage(storage, defaultModel = '') {
 }
 
 export function saveThreadsToStorage(storage, threads, activeThreadId) {
+  const serialized = serializeThreads(threads, activeThreadId);
   try {
-    storage?.setItem?.(STORAGE_KEY, serializeThreads(threads, activeThreadId));
+    storage?.setItem?.(STORAGE_KEY, serialized);
     return true;
   } catch {
     try {
-      const nonActive = threads.filter((t) => t.id !== activeThreadId);
-      const active = threads.filter((t) => t.id === activeThreadId);
-      const pruned = [...nonActive.slice(-5), ...active].map((t) => ({ ...t, messages: t.messages.slice(-40) }));
-      storage?.setItem?.(STORAGE_KEY, JSON.stringify({ version: STORAGE_VERSION, activeThreadId, threads: pruned }));
+      const pruned = serializeThreads(threads, activeThreadId, { maxChars: 200_000, maxThreads: 10, maxMessagesPerThread: 2_000 });
+      storage?.setItem?.(STORAGE_KEY, pruned);
       return true;
     } catch {
       return false;
@@ -995,10 +1390,12 @@ export function saveThreadsToStorage(storage, threads, activeThreadId) {
 }
 
 export class ChatRunController {
-  constructor({ fetchImpl, onEvent } = {}) {
+  constructor({ fetchImpl, onEvent, navigate, contextWindow = DEFAULT_CONTEXT_WINDOW } = {}) {
     if (typeof fetchImpl !== 'function') throw new TypeError('ChatRunController requires fetchImpl');
     this.fetchImpl = fetchImpl;
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
+    this.navigate = typeof navigate === 'function' ? navigate : null;
+    this.contextWindow = Number(contextWindow) || DEFAULT_CONTEXT_WINDOW;
     this.activeRun = null;
     this.generation = 0;
     this.runSeq = 0;
@@ -1012,11 +1409,43 @@ export class ChatRunController {
     this.onEvent(type, payload);
   }
 
-  cancelActiveForSwitch() {
+  cancelActiveForSwitch(options = {}) {
+    const run = this.activeRun;
+    const hasOutput = run && (run.state.content !== '' || run.state.reasoning !== '');
+    if (run) {
+      run.stopRequested = true;
+      const outcome = hasOutput
+        ? {
+            kind: 'stopped',
+            status: 'stopped',
+            badge: options.badge || 'Stopped (switched chat)',
+            commitAssistant: true,
+            keepVisible: true,
+            removeUserBubble: false,
+            markUserError: false,
+            restorePrompt: false,
+            retryable: false,
+            incomplete: true,
+            message: options.badge || 'Stopped (switched chat)',
+            notice: null,
+          }
+        : { kind: 'stopped-empty', removeUserBubble: true, commitAssistant: false };
+      if (!options.deletedThread) {
+        this.commitOutcome(run, outcome);
+        if (!hasOutput) {
+          // commitOutcome for stopped-empty removes the unanswered user turn.
+        }
+      }
+      run.settledOutcome = outcome;
+      run.committedOutcome = true;
+    }
+
     this.generation += 1;
-    const old = this.activeRun;
     this.activeRun = null;
-    if (old) old.controller.abort();
+    if (run && !options.deletedThread) {
+      this.emit('persist', { thread: run.thread, immediate: true });
+    }
+    if (run) run.controller.abort();
     this.emit('busy-change', { busy: false, viewCurrent: true });
   }
 
@@ -1044,7 +1473,7 @@ export class ChatRunController {
         promptToRestore: outcome.restorePrompt ? run.prompt : null,
         viewCurrent: true,
       });
-      this.emit('persist', { thread: run.thread });
+      this.emit('persist', { thread: run.thread, immediate: true });
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
     }
     run.controller.abort();
@@ -1056,6 +1485,36 @@ export class ChatRunController {
     if (!prompt || !thread) return { started: false, reason: 'empty' };
     if (this.activeRun) return { started: false, reason: 'busy' };
 
+    const contextWindow = Number(params.contextWindow) || this.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    let payload;
+    try {
+      payload = buildChatRequestBody({
+        model,
+        threadMessages: [...thread.messages, { role: 'user', content: prompt }],
+        systemPrompt: params.systemPrompt ?? thread.systemPrompt ?? '',
+        maxTokens: params.maxTokens ?? 4096,
+        temperature: params.temperature,
+        topP: params.topP,
+        reasoningEffort: params.reasoningEffort,
+        contextWindow,
+        includeUsage: params.includeUsage !== undefined ? params.includeUsage : true,
+      });
+    } catch (preErr) {
+      const msg = preErr?.message || 'Request could not be sent locally due to validation or context size.';
+      this.emit('pre-flight-error', { thread, prompt, message: msg, viewCurrent: true });
+      this.emit('status-announce', { text: msg, viewCurrent: true });
+      return {
+        started: false,
+        kind: 'preflight-failed',
+        status: 'error',
+        restorePrompt: true,
+        retryable: false,
+        message: msg,
+        omittedTurns: preErr?.omittedTurns || 0,
+      };
+    }
+
+    const omittedTurns = payload.omittedTurns || 0;
     const runId = ++this.runSeq;
     const generation = this.generation;
     const controller = new AbortController();
@@ -1066,11 +1525,14 @@ export class ChatRunController {
       thread,
       model,
       prompt,
+      contextWindow,
+      omittedTurns,
       controller,
       state: createStreamState(),
       stopRequested: false,
       assistantCommitted: false,
       settledOutcome: null,
+      committedOutcome: false,
       headersReceived: false,
       userMsg,
     };
@@ -1081,21 +1543,19 @@ export class ChatRunController {
 
     const viewCurrent = () => run.generation === this.generation;
     this.emit('user-added', { runId, threadId: thread.id, message: userMsg, viewCurrent: viewCurrent() });
-    this.emit('turn-start', { runId, threadId: thread.id, model, prompt, run, viewCurrent: viewCurrent() });
+    this.emit('turn-start', {
+      runId,
+      threadId: thread.id,
+      model,
+      prompt,
+      run,
+      omittedTurns,
+      contextWindow,
+      viewCurrent: viewCurrent(),
+    });
     this.emit('busy-change', { busy: true, viewCurrent: true });
     this.emit('status-announce', { text: 'Generating response', viewCurrent: true });
     this.emit('persist', { thread });
-
-    const payload = buildChatRequestBody({
-      model,
-      threadMessages: thread.messages,
-      systemPrompt: params.systemPrompt ?? thread.systemPrompt ?? '',
-      maxTokens: params.maxTokens,
-      temperature: params.temperature,
-      topP: params.topP,
-      reasoningEffort: params.reasoningEffort,
-      contextWindow: params.contextWindow,
-    });
 
     let outcome = null;
 
@@ -1108,6 +1568,22 @@ export class ChatRunController {
       });
       if (!viewCurrent()) {
         try { await r?.body?.cancel?.(); } catch { /* ignore */ }
+      } else if (r.status === 401) {
+        try { await r.body?.cancel?.(); } catch { /* ignore */ }
+        outcome = {
+          kind: 'unauthorized',
+          status: 'unauthorized',
+          badge: null,
+          commitAssistant: false,
+          keepVisible: false,
+          removeUserBubble: true,
+          markUserError: false,
+          restorePrompt: false,
+          retryable: false,
+          incomplete: false,
+          message: 'Session expired. Redirecting to sign in...',
+          notice: null,
+        };
       } else if (!r.ok) {
         let errText = '';
         try { errText = await r.text(); } catch { errText = ''; }
@@ -1169,8 +1645,11 @@ export class ChatRunController {
         promptToRestore: outcome.restorePrompt ? prompt : null,
         viewCurrent: true,
       });
-      this.emit('persist', { thread });
+      this.emit('persist', { thread, immediate: outcome.kind === 'unauthorized' });
       this.emit('status-announce', { text: outcome.message, viewCurrent: true });
+      if (outcome.kind === 'unauthorized' && this.navigate) {
+        this.navigate('/login');
+      }
     }
     if (this.activeRun === run) {
       this.activeRun = null;
@@ -1181,7 +1660,7 @@ export class ChatRunController {
 
   commitOutcome(run, outcome) {
     const { thread, userMsg, state } = run;
-    if (outcome.kind === 'stopped-empty') {
+    if (outcome.kind === 'stopped-empty' || outcome.kind === 'unauthorized') {
       const idx = thread.messages.indexOf(userMsg);
       if (idx !== -1) thread.messages.splice(idx, 1);
       return;
@@ -1191,12 +1670,14 @@ export class ChatRunController {
       userMsg.errorMessage = outcome.message;
       return;
     }
-    userMsg.status = userMsg.status === 'error' ? 'sent' : userMsg.status;
+    userMsg.status = 'complete';
     if (outcome.commitAssistant && !run.assistantCommitted) {
       const assistantMsg = { role: 'assistant', content: state.content, status: outcome.status };
       if (state.reasoning) assistantMsg.reasoning = state.reasoning;
       if (outcome.badge) assistantMsg.badge = outcome.badge;
       if (outcome.notice) assistantMsg.notice = outcome.notice;
+      assistantMsg.retryable = outcome.retryable === true;
+      if (run.omittedTurns > 0) assistantMsg.omittedTurns = run.omittedTurns;
       assistantMsg.model = run.model;
       if (state.usage) assistantMsg.usage = state.usage;
       const userIdx = thread.messages.indexOf(userMsg);
@@ -1209,13 +1690,101 @@ export class ChatRunController {
   }
 }
 
-function usageLabel(usage) {
+export function usageLabel(usage) {
   if (!usage || typeof usage !== 'object') return '';
   const p = usage.prompt_tokens;
   const c = usage.completion_tokens;
-  if (Number.isFinite(p) || Number.isFinite(c)) return `${Number(p) || 0} in / ${Number(c) || 0} out tokens`;
-  if (Number.isFinite(usage.total_tokens)) return `${usage.total_tokens} tokens`;
+  if (Number.isFinite(p) || Number.isFinite(c)) return `Tokens: ${Number(p) || 0} in / ${Number(c) || 0} out`;
+  if (Number.isFinite(usage.total_tokens)) return `Tokens: ${usage.total_tokens} total`;
   return '';
+}
+
+export function renderAssistantBubbleInto(root, m, doc = globalThis.document, actions = {}) {
+  if (!root || !doc) return root;
+  root.replaceChildren();
+  root.className = 'msg assistant';
+  const badge = badgeForMessage(m);
+  if (badge) {
+    const b = doc.createElement('span');
+    b.className = 'badge ' + (
+      m.status === 'stopped' ? 'badge-stopped'
+        : m.status === 'interrupted' ? 'badge-interrupted'
+          : m.status === 'truncated' ? 'badge-truncated' : 'badge-error'
+    );
+    b.textContent = badge;
+    root.appendChild(b);
+  }
+
+  if (m.omittedTurns > 0) {
+    const omitNote = doc.createElement('div');
+    omitNote.className = 'context-notice';
+    omitNote.textContent = `Context budget: ${m.omittedTurns} earlier turn(s) omitted from this request only; saved in this chat.`;
+    root.appendChild(omitNote);
+  }
+
+  if (m.reasoning) {
+    const details = doc.createElement('details');
+    details.className = 'thinking';
+    details.open = false;
+    const summary = doc.createElement('summary');
+    summary.textContent = 'Thinking';
+    const bodyDiv = doc.createElement('div');
+    bodyDiv.className = 'thinking-body';
+    bodyDiv.textContent = m.reasoning;
+    details.appendChild(summary);
+    details.appendChild(bodyDiv);
+    root.appendChild(details);
+  }
+
+  const bodyEl = doc.createElement('div');
+  bodyEl.className = 'content-body';
+  if (m.content) {
+    renderMarkdownInto(bodyEl, m.content, doc, actions.copyHooks || {});
+  }
+  root.appendChild(bodyEl);
+
+  if (m.notice) {
+    const note = doc.createElement('div');
+    note.className = 'turn-error-note';
+    note.textContent = m.notice;
+    root.appendChild(note);
+  }
+
+  const meta = doc.createElement('div');
+  meta.className = 'msg-meta';
+  if (m.model) {
+    const modelTag = doc.createElement('span');
+    modelTag.className = 'model-tag';
+    modelTag.textContent = m.model;
+    meta.appendChild(modelTag);
+  }
+  const uLabel = usageLabel(m.usage);
+  if (uLabel) {
+    const usageSpan = doc.createElement('span');
+    usageSpan.className = 'usage-tag';
+    usageSpan.textContent = uLabel;
+    meta.appendChild(usageSpan);
+  }
+  const copyBtn = doc.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'msg-copy';
+  copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', () => {
+    if (actions.onCopyText) actions.onCopyText(m.content || m.reasoning || '', copyBtn);
+    else copyTextToClipboard(m.content || m.reasoning || '', copyBtn, doc);
+  });
+  meta.appendChild(copyBtn);
+
+  if (m.status === 'interrupted' || m.retryable === true || m.status === 'truncated') {
+    const retryBtn = doc.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'turn-retry';
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', () => actions.onRetry?.(m));
+    meta.appendChild(retryBtn);
+  }
+  root.appendChild(meta);
+  return root;
 }
 
 function makeLocalId() {
@@ -1258,8 +1827,12 @@ export function initBrowserApp(doc = document, win = window) {
   const regenerateBtn = byId('regenerate');
   const deleteLastBtn = byId('delete-last');
   const layoutEl = doc.querySelector('.app-layout');
+  const paramsErrorEl = byId('params-error');
+  const paramsDetailsEl = doc.querySelector('.params');
 
   const defaultModel = modelSelect.getAttribute('data-default-model') || modelSelect.value || '';
+  const defaultContextWindow = Number(layoutEl?.getAttribute('data-context-window') || messagesEl.getAttribute('data-context-window')) || DEFAULT_CONTEXT_WINDOW;
+  const modelContextSizes = new Map();
   const storage = getSafeStorage(win);
   const loaded = loadThreadsFromStorage(storage, defaultModel);
   let threads = loaded.threads;
@@ -1291,8 +1864,22 @@ export function initBrowserApp(doc = document, win = window) {
     return t;
   };
 
-  const persistNow = () => {
+  let persistDirty = false;
+  let persistScheduled = false;
+  const flushPersistNow = () => {
+    persistDirty = false;
     saveThreadsToStorage(storage, threads, activeThreadId);
+  };
+  const persistNow = () => {
+    persistDirty = true;
+    if (persistScheduled) return;
+    persistScheduled = true;
+    const runFlush = () => {
+      persistScheduled = false;
+      if (persistDirty) flushPersistNow();
+    };
+    if (typeof win.queueMicrotask === 'function') win.queueMicrotask(runFlush);
+    else queueMicrotask(runFlush);
   };
 
   const setStatusLive = (text) => {
@@ -1350,82 +1937,11 @@ export function initBrowserApp(doc = document, win = window) {
     onCopyCode: (code, btn) => copyTextToClipboard(code, btn, doc, win.navigator),
   };
 
-  const renderAssistantBubbleInto = (root, m, thread) => {
-    root.replaceChildren();
-    root.className = 'msg assistant';
-    const badge = badgeForMessage(m);
-    if (badge) {
-      const b = doc.createElement('span');
-      b.className = 'badge ' + (
-        m.status === 'stopped' ? 'badge-stopped'
-          : m.status === 'interrupted' ? 'badge-interrupted'
-            : m.status === 'truncated' ? 'badge-truncated' : 'badge-error'
-      );
-      b.textContent = badge;
-      root.appendChild(b);
-    }
-
-    if (m.reasoning) {
-      const details = doc.createElement('details');
-      details.className = 'thinking';
-      details.open = false;
-      const summary = doc.createElement('summary');
-      summary.textContent = 'Thinking';
-      const bodyDiv = doc.createElement('div');
-      bodyDiv.className = 'thinking-body';
-      bodyDiv.textContent = m.reasoning;
-      details.appendChild(summary);
-      details.appendChild(bodyDiv);
-      root.appendChild(details);
-    }
-
-    const bodyEl = doc.createElement('div');
-    bodyEl.className = 'content-body';
-    if (m.content) {
-      renderMarkdownInto(bodyEl, m.content, doc, copyHandler);
-    }
-    root.appendChild(bodyEl);
-
-    if (m.notice) {
-      const note = doc.createElement('div');
-      note.className = 'turn-error-note';
-      note.textContent = m.notice;
-      root.appendChild(note);
-    }
-
-    const meta = doc.createElement('div');
-    meta.className = 'msg-meta';
-    if (m.model) {
-      const modelTag = doc.createElement('span');
-      modelTag.className = 'model-tag';
-      modelTag.textContent = m.model;
-      meta.appendChild(modelTag);
-    }
-    const uLabel = usageLabel(m.usage);
-    if (uLabel) {
-      const usageSpan = doc.createElement('span');
-      usageSpan.textContent = uLabel;
-      meta.appendChild(usageSpan);
-    }
-    const copyBtn = doc.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'msg-copy';
-    copyBtn.textContent = 'Copy';
-    copyBtn.addEventListener('click', () => {
-      copyTextToClipboard(m.content || m.reasoning || '', copyBtn, doc, win.navigator);
-    });
-    meta.appendChild(copyBtn);
-
-    if (m.status === 'interrupted') {
-      const retryBtn = doc.createElement('button');
-      retryBtn.type = 'button';
-      retryBtn.className = 'turn-retry';
-      retryBtn.textContent = 'Retry';
-      retryBtn.addEventListener('click', () => retryAssistantMessage(thread, m));
-      meta.appendChild(retryBtn);
-    }
-    root.appendChild(meta);
-  };
+  const paintAssistantBubble = (root, m, thread) => renderAssistantBubbleInto(root, m, doc, {
+    copyHooks: copyHandler,
+    onCopyText: (text, btn) => copyTextToClipboard(text, btn, doc, win.navigator),
+    onRetry: (msg) => retryAssistantMessage(thread, msg),
+  });
 
   const renderUserBubbleInto = (root, m, thread) => {
     root.replaceChildren();
@@ -1446,18 +1962,18 @@ export function initBrowserApp(doc = document, win = window) {
   };
 
   const retryFailedUserMessage = (thread, userMsg) => {
-    if (runController.isBusy()) return;
+    if (runController.isBusy()) return Promise.resolve({ started: false, reason: 'busy' });
     const target = threads.find((t) => t.messages.includes(userMsg)) || thread;
     const idx = target.messages.indexOf(userMsg);
     const text = userMsg.content;
     if (idx !== -1) target.messages.splice(idx, 1);
-    persistNow();
+    input.value = clearMatchingComposerDraft(input.value, text);
     renderActiveThread();
-    submitPrompt(text);
+    return submitPrompt(text);
   };
 
   const retryAssistantMessage = (thread, assistantMsg) => {
-    if (runController.isBusy()) return;
+    if (runController.isBusy()) return Promise.resolve({ started: false, reason: 'busy' });
     const target = threads.find((t) => t.messages.includes(assistantMsg)) || thread;
     const idx = target.messages.indexOf(assistantMsg);
     let prompt = '';
@@ -1468,11 +1984,11 @@ export function initBrowserApp(doc = document, win = window) {
       start = idx - 1;
       count = 2;
     }
-    if (!prompt) return;
+    if (!prompt) return Promise.resolve({ started: false, reason: 'no-prompt' });
     target.messages.splice(start, count);
-    persistNow();
+    input.value = clearMatchingComposerDraft(input.value, prompt);
     renderActiveThread();
-    submitPrompt(prompt);
+    return submitPrompt(prompt);
   };
 
   const renderActiveThread = () => {
@@ -1498,7 +2014,7 @@ export function initBrowserApp(doc = document, win = window) {
         renderUserBubbleInto(div, m, thread);
       } else {
         div.className = 'msg assistant';
-        renderAssistantBubbleInto(div, m, thread);
+        paintAssistantBubble(div, m, thread);
       }
       messagesEl.appendChild(div);
     }
@@ -1542,7 +2058,7 @@ export function initBrowserApp(doc = document, win = window) {
         const idx = threads.indexOf(t);
         if (idx === -1) return;
         const wasActive = t.id === activeThreadId;
-        if (wasActive) runController.cancelActiveForSwitch();
+        if (wasActive) runController.cancelActiveForSwitch({ deletedThread: true, reason: 'delete' });
         threads.splice(idx, 1);
         if (wasActive) {
           clearRunDomEntries();
@@ -1566,10 +2082,10 @@ export function initBrowserApp(doc = document, win = window) {
 
   const switchThread = (id) => {
     if (id !== activeThreadId) {
-      runController.cancelActiveForSwitch();
+      runController.cancelActiveForSwitch({ reason: 'switch' });
       clearRunDomEntries();
       activeThreadId = id;
-      persistNow();
+      flushPersistNow();
       renderActiveThread();
     }
     renderSidebar();
@@ -1578,13 +2094,29 @@ export function initBrowserApp(doc = document, win = window) {
 
   const runController = new ChatRunController({
     fetchImpl: (...args) => win.fetch(...args),
+    navigate: (path) => win.location.assign(path),
+    contextWindow: defaultContextWindow,
     onEvent: (type, p) => {
       if (type === 'busy-change') {
         if (p.viewCurrent !== false) setBusyUI(p.busy);
         return;
       }
       if (type === 'persist') {
-        persistNow();
+        if (p.immediate) flushPersistNow();
+        else persistNow();
+        return;
+      }
+      if (type === 'pre-flight-error') {
+        if (p.viewCurrent === false) return;
+        messagesEl.querySelector('.preflight-error')?.remove();
+        const banner = doc.createElement('div');
+        banner.className = 'preflight-error';
+        banner.setAttribute('role', 'alert');
+        banner.textContent = p.message;
+        messagesEl.appendChild(banner);
+        input.value = restorePromptText(input.value, p.prompt);
+        if (runStatusEl) runStatusEl.textContent = '';
+        input.focus();
         return;
       }
       if (type === 'status-announce') {
@@ -1621,7 +2153,12 @@ export function initBrowserApp(doc = document, win = window) {
         if (thread.title === 'New chat' && thread.messages.length === 1) {
           thread.title = titleFromPrompt(p.prompt);
           renderSidebar();
-          persistNow();
+        }
+        if (p.omittedTurns > 0) {
+          const trimNote = doc.createElement('div');
+          trimNote.className = 'context-notice';
+          trimNote.textContent = `Context budget: ${p.omittedTurns} earlier turn(s) omitted from this model request only. All turns stay saved in this chat.`;
+          messagesEl.appendChild(trimNote);
         }
         const entry = runDom.get(p.runId) || { startedAt: Date.now(), timerId: null, rafId: null };
         const outDiv = doc.createElement('div');
@@ -1734,7 +2271,12 @@ export function initBrowserApp(doc = document, win = window) {
         const thread = threads.find((t) => t.id === p.threadId) || activeThread();
         const wasNearBottom = isNearBottom(messagesEl);
 
-        if (p.outcome.kind === 'stopped-empty') {
+        if (p.outcome.kind === 'unauthorized') {
+          entry?.userBubble?.remove();
+          entry?.outDiv?.remove();
+          ensureEmptyState();
+          if (runStatusEl) runStatusEl.textContent = '';
+        } else if (p.outcome.kind === 'stopped-empty') {
           entry?.userBubble?.remove();
           entry?.outDiv?.remove();
           input.value = restorePromptText(input.value, p.promptToRestore || '');
@@ -1750,7 +2292,7 @@ export function initBrowserApp(doc = document, win = window) {
           if (runStatusEl) runStatusEl.textContent = '';
           input.focus();
         } else if (entry?.outDiv && p.assistantMessage) {
-          renderAssistantBubbleInto(entry.outDiv, p.assistantMessage, thread);
+          paintAssistantBubble(entry.outDiv, p.assistantMessage, thread);
           if (wasNearBottom || stickToBottom) scrollToBottomNow();
           if (runStatusEl) runStatusEl.textContent = '';
           if (p.outcome.kind === 'stopped') input.focus();
@@ -1759,42 +2301,84 @@ export function initBrowserApp(doc = document, win = window) {
     },
   });
 
+  const readRawNumeric = () => ({
+    maxTokensRaw: (maxTokensInput?.validity?.badInput ? 'NaN' : maxTokensInput?.value) ?? '',
+    temperatureRaw: (temperatureInput?.validity?.badInput ? 'NaN' : temperatureInput?.value) ?? '',
+    topPRaw: (topPInput?.validity?.badInput ? 'NaN' : topPInput?.value) ?? '',
+  });
+
+  const clearParamErrors = () => {
+    for (const id of ['max-tokens', 'temperature', 'top-p']) byId(id)?.classList.remove('input-invalid');
+    if (paramsErrorEl) {
+      paramsErrorEl.textContent = '';
+      paramsErrorEl.classList.add('hidden');
+    }
+  };
+
+  const showParamErrors = (errors) => {
+    clearParamErrors();
+    if (paramsDetailsEl) paramsDetailsEl.open = true;
+    if (paramsErrorEl) {
+      paramsErrorEl.textContent = errors.map((e) => e.message).join(' ');
+      paramsErrorEl.classList.remove('hidden');
+    }
+    for (const e of errors) byId(e.fieldId)?.classList.add('input-invalid');
+    const first = byId(errors[0]?.fieldId || '');
+    first?.focus();
+    setStatusLive(errors[0]?.message || 'Invalid parameter settings.');
+  };
+
   const readParams = () => {
-    const mtRaw = maxTokensInput?.value?.trim() || '';
-    const parsedMt = mtRaw ? Number.parseInt(mtRaw, 10) : 4096;
-    const tRaw = temperatureInput?.value?.trim() || '';
-    const pRaw = topPInput?.value?.trim() || '';
+    const v = validateNumericSettings(readRawNumeric());
     return {
       systemPrompt: systemPromptInput?.value || '',
-      maxTokens: Number.isFinite(parsedMt) && parsedMt >= 1 ? Math.min(32768, parsedMt) : 4096,
-      temperature: tRaw === '' ? null : Number(tRaw),
-      topP: pRaw === '' ? null : Number(pRaw),
+      maxTokens: v.values.maxTokens,
+      temperature: v.values.temperature,
+      topP: v.values.topP,
       reasoningEffort: reasoningSelect?.value || '',
+      contextWindow: modelContextSizes.get(modelSelect.value) || defaultContextWindow,
     };
   };
 
   const submitPrompt = (text) => {
+    const validation = validateNumericSettings(readRawNumeric());
+    if (!validation.valid) {
+      showParamErrors(validation.errors);
+      return Promise.resolve({ started: false, kind: 'validation-failed', message: validation.errors[0]?.message || 'Invalid settings' });
+    }
+    clearParamErrors();
+    messagesEl.querySelector('.preflight-error')?.remove();
+
     const thread = activeThread();
     if (systemPromptInput) thread.systemPrompt = systemPromptInput.value;
     thread.model = modelSelect.value || thread.model || defaultModel;
-    persistNow();
-    return runController.start({
+
+    // Composer retry of a restored failed prompt replaces the trailing matching failed entry instead of duplicating it.
+    const stripped = stripTrailingMatchingFailedUser(thread.messages, text);
+    if (stripped.length !== thread.messages.length) {
+      thread.messages.splice(0, thread.messages.length, ...stripped);
+      renderActiveThread();
+    }
+
+    const runPromise = runController.start({
       thread,
       text,
       model: thread.model,
       params: readParams(),
     });
+    if (input.value.trim() === text.trim()) input.value = '';
+    return runPromise;
   };
 
   const handleNewChat = () => {
-    runController.cancelActiveForSwitch();
+    runController.cancelActiveForSwitch({ reason: 'new-chat' });
     clearRunDomEntries();
     const t = createThread(makeLocalId(), modelSelect.value || defaultModel, 'New chat');
     threads.push(t);
     activeThreadId = t.id;
-    persistNow();
     renderSidebar();
     renderActiveThread();
+    flushPersistNow();
     setStatusLive('New chat started');
     input.focus();
   };
@@ -1812,7 +2396,6 @@ export function initBrowserApp(doc = document, win = window) {
     }
     const text = input.value.trim();
     if (!text) return;
-    input.value = '';
     submitPrompt(text);
   });
 
@@ -1836,6 +2419,17 @@ export function initBrowserApp(doc = document, win = window) {
   });
 
   jumpBottomBtn?.addEventListener('click', scrollToBottomNow);
+
+  for (const id of ['max-tokens', 'temperature', 'top-p']) {
+    byId(id)?.addEventListener('input', () => {
+      const el = byId(id);
+      el?.classList.remove('input-invalid');
+      if (!doc.querySelector('.input-invalid') && paramsErrorEl) {
+        paramsErrorEl.textContent = '';
+        paramsErrorEl.classList.add('hidden');
+      }
+    });
+  }
 
   systemPromptInput?.addEventListener('change', () => {
     const t = activeThread();
@@ -1911,6 +2505,10 @@ export function initBrowserApp(doc = document, win = window) {
       }
       hideModelBanner();
       for (const m of list) {
+        const ctxVal = m.n_ctx ?? m.meta?.n_ctx ?? m.context_length;
+        if (Number.isFinite(Number(ctxVal)) && Number(ctxVal) >= 4096) {
+          modelContextSizes.set(m.id, Number(ctxVal));
+        }
         const opt = doc.createElement('option');
         opt.value = m.id;
         opt.textContent = m.id;

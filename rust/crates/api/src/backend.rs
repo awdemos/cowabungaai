@@ -85,7 +85,8 @@ pub trait Backend: Send + Sync {
             .boxed())
     }
 
-    /// Whether this backend is reachable and healthy. Stub/gRPC default healthy.
+    /// Whether this backend is reachable and healthy. Default returns true and
+    /// applies only to in-process `StubBackend`; network backends override it.
     async fn health_check(&self) -> bool {
         true
     }
@@ -95,6 +96,7 @@ pub trait Backend: Send + Sync {
 #[derive(Clone, Default)]
 pub struct GrpcBackend {
     channels: HashMap<String, Channel>,
+    endpoints: HashMap<String, String>,
 }
 
 impl GrpcBackend {
@@ -102,6 +104,7 @@ impl GrpcBackend {
     pub fn new() -> Self {
         Self {
             channels: HashMap::new(),
+            endpoints: HashMap::new(),
         }
     }
 
@@ -113,8 +116,24 @@ impl GrpcBackend {
     ) -> Result<(), tonic::transport::Error> {
         let endpoint: tonic::transport::Endpoint = dst.into();
         let channel = endpoint.connect().await?;
-        self.channels.insert(model.into(), channel);
+        let key = model.into();
+        self.endpoints
+            .insert(key.clone(), endpoint.uri().to_string());
+        self.channels.insert(key, channel);
         Ok(())
+    }
+
+    /// Register an endpoint lazily without connecting immediately.
+    pub fn register_lazy(
+        &mut self,
+        model: impl Into<String>,
+        dst: impl Into<tonic::transport::Endpoint>,
+    ) {
+        let endpoint: tonic::transport::Endpoint = dst.into();
+        let key = model.into();
+        self.endpoints
+            .insert(key.clone(), endpoint.uri().to_string());
+        self.channels.insert(key, endpoint.connect_lazy());
     }
 
     /// Whether a backend endpoint is registered for `model`.
@@ -126,6 +145,7 @@ impl GrpcBackend {
 fn role_to_proto(role: &str) -> ChatRole {
     match role {
         "system" => ChatRole::System,
+        "developer" => ChatRole::System,
         "user" => ChatRole::User,
         "function" => ChatRole::Function,
         _ => ChatRole::Assistant,
@@ -219,6 +239,45 @@ impl Backend for GrpcBackend {
             .into_inner()
             .map(|item| item.map_err(ApiError::Backend));
         Ok(stream.boxed())
+    }
+
+    /// Actively probe transport/HTTP2 reachability of ALL registered endpoints
+    /// with bounded per-endpoint timeout. No health service or inference call needed.
+    async fn health_check(&self) -> bool {
+        if self.channels.is_empty() {
+            return false;
+        }
+        if self.endpoints.is_empty() {
+            let probes = self.channels.values().cloned().map(|channel| async move {
+                let mut client = tonic::client::Grpc::new(channel);
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(2), client.ready()).await,
+                    Ok(Ok(()))
+                )
+            });
+            return futures::future::join_all(probes)
+                .await
+                .into_iter()
+                .all(|ok| ok);
+        }
+
+        let uris: Vec<String> = self.endpoints.values().cloned().collect();
+        let probes = uris.into_iter().map(|uri| async move {
+            let check = async {
+                let endpoint = tonic::transport::Endpoint::from_shared(uri)
+                    .ok()?
+                    .connect_timeout(Duration::from_millis(1500));
+                endpoint.connect().await.ok()
+            };
+            matches!(
+                tokio::time::timeout(Duration::from_secs(2), check).await,
+                Ok(Some(_))
+            )
+        });
+        futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .all(|ok| ok)
     }
 }
 
@@ -559,7 +618,6 @@ impl OpenAiCompatBackend {
             }
         }
         for key in [
-            "tools",
             "tool_choice",
             "response_format",
             "seed",
@@ -568,6 +626,8 @@ impl OpenAiCompatBackend {
             "presence_penalty",
             "logprobs",
             "top_logprobs",
+            "user",
+            "parallel_tool_calls",
         ] {
             if let Some(v) = request.extra.get(key) {
                 if !v.is_null() {
@@ -575,6 +635,60 @@ impl OpenAiCompatBackend {
                 }
             }
         }
+
+        // Merge canonical tools with legacy `functions` mapped to tool objects.
+        // Existing `tools` entries win on `function.name` conflicts.
+        let mut merged_tools: Vec<Value> = request
+            .extra
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut tool_names: std::collections::HashSet<String> = merged_tools
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        if let Some(functions) = &request.functions {
+            for f in functions {
+                if let Some(name) = f.get("name").and_then(|n| n.as_str()) {
+                    if tool_names.insert(name.to_string()) {
+                        merged_tools.push(json!({
+                            "type": "function",
+                            "function": f.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+        if !merged_tools.is_empty() {
+            body.insert("tools".to_string(), Value::Array(merged_tools));
+        }
+
+        // Legacy `function_call` maps to `tool_choice` unless `tool_choice` was given.
+        if body.get("tool_choice").is_none() {
+            if let Some(function_call) = request.extra.get("function_call") {
+                match function_call {
+                    Value::String(s) if s == "auto" || s == "none" => {
+                        body.insert("tool_choice".to_string(), json!(s));
+                    }
+                    Value::Object(_) => {
+                        if let Some(name) = function_call.get("name").and_then(|n| n.as_str()) {
+                            body.insert(
+                                "tool_choice".to_string(),
+                                json!({"type": "function", "function": {"name": name}}),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if let Some(effort) = request
             .extra
             .get("reasoning_effort")
@@ -757,13 +871,12 @@ impl OpenAiCompatBackend {
         let text = read_bounded_body(resp, MAX_SUCCESS_BODY_BYTES, UNARY_TIMEOUT).await;
         let mut val: Value = serde_json::from_str(&text).map_err(|e| {
             tracing::warn!(error = %e, "upstream unary response was not valid JSON");
-            ApiError::Upstream {
-                status: axum::http::StatusCode::BAD_GATEWAY,
-                message: "Upstream model backend returned an invalid response".to_string(),
-                code: None,
-                error_type: "server_error",
-            }
+            invalid_upstream_response_error()
         })?;
+        if !is_valid_chat_completion(&val) {
+            tracing::warn!("upstream unary JSON did not match ChatCompletion schema");
+            return Err(invalid_upstream_response_error());
+        }
         if let Some(obj) = val.as_object_mut() {
             obj.insert("model".to_string(), Value::String(request.model.clone()));
         }
@@ -907,6 +1020,38 @@ impl OpenAiCompatBackend {
     }
 }
 
+fn invalid_upstream_response_error() -> ApiError {
+    ApiError::Upstream {
+        status: axum::http::StatusCode::BAD_GATEWAY,
+        message: "Upstream model backend returned an invalid response".to_string(),
+        code: Some(json!("invalid_upstream_response")),
+        error_type: "server_error",
+    }
+}
+
+fn is_valid_chat_completion(val: &Value) -> bool {
+    if !val.is_object() {
+        return false;
+    }
+    let Some(choices) = val.get("choices").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    if choices.is_empty() {
+        return false;
+    }
+    choices.iter().all(|choice| {
+        choice.is_object()
+            && choice.get("message").is_some_and(|m| m.is_object())
+            && choice
+                .get("finish_reason")
+                .is_some_and(|r| r.is_null() || r.is_string())
+            && choice
+                .get("index")
+                .map(|i| i.is_i64() || i.is_u64())
+                .unwrap_or(true)
+    })
+}
+
 async fn probe_url(rb: &reqwest::RequestBuilder) -> bool {
     let fut = async {
         match rb.try_clone() {
@@ -997,20 +1142,41 @@ async fn emit_decoded_events(
                     return false;
                 }
 
-                let mut terminal_here = false;
-                if let Some(choices) = val.get_mut("choices") {
-                    if choices.is_null() {
-                        *choices = json!([]);
-                    } else if let Some(arr) = choices.as_array() {
-                        for choice in arr {
-                            if choice.get("finish_reason").is_some_and(|r| !r.is_null()) {
-                                terminal_here = true;
-                            }
-                        }
-                    }
-                } else {
-                    val["choices"] = json!([]);
+                // Validate stream shape before mutating or forwarding anything.
+                let Some(choices_arr) = val.get("choices").and_then(|c| c.as_array()) else {
+                    send_item(
+                        tx,
+                        Err(ApiError::stream_interrupted(
+                            "Upstream SSE chunk is missing a choices array",
+                        )),
+                    )
+                    .await;
+                    return false;
+                };
+                if choices_arr.is_empty() && !val.get("usage").is_some_and(|u| u.is_object()) {
+                    send_item(
+                        tx,
+                        Err(ApiError::stream_interrupted(
+                            "Upstream SSE chunk has empty choices without a usage object",
+                        )),
+                    )
+                    .await;
+                    return false;
                 }
+                if !choices_arr.iter().all(|c| c.is_object()) {
+                    send_item(
+                        tx,
+                        Err(ApiError::stream_interrupted(
+                            "Upstream SSE chunk contains a non-object choice",
+                        )),
+                    )
+                    .await;
+                    return false;
+                }
+
+                let terminal_here = choices_arr
+                    .iter()
+                    .any(|choice| choice.get("finish_reason").is_some_and(|r| !r.is_null()));
                 *saw_terminal_finish |= terminal_here;
 
                 if let Some(obj) = val.as_object_mut() {
@@ -1287,7 +1453,9 @@ mod tests {
             "presence_penalty": 0.25,
             "logprobs": true,
             "reasoning_effort": "off",
-            "n": 2,
+            "n": 1,
+            "user": "end-user-42",
+            "parallel_tool_calls": true,
             "messages": [
                 {"role": "user", "content": "weather?"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "w", "arguments": "{}"}}]},
@@ -1312,6 +1480,8 @@ mod tests {
         assert_eq!(body["logprobs"], true);
         assert_eq!(body["reasoning_effort"], "off");
         assert!(body.get("n").is_none());
+        assert_eq!(body["user"], "end-user-42");
+        assert_eq!(body["parallel_tool_calls"], true);
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
         assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
 
@@ -1320,6 +1490,41 @@ mod tests {
         assert!(b2.get("max_tokens").is_none());
         assert!(b2.get("temperature").is_none());
         assert!(b2.get("top_p").is_none());
+        assert!(
+            b2.get("tools").is_none(),
+            "tools omitted when no functions/tools given"
+        );
+
+        // Legacy functions map into canonical tools; existing tools win name conflicts.
+        let legacy = sample_request(json!({
+            "functions": [
+                {"name": "get_weather", "description": "legacy weather", "parameters": {"type": "object"}},
+                {"name": "get_time", "parameters": {"type": "object"}}
+            ],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "description": "modern weather"}}],
+            "function_call": {"name": "get_weather"}
+        }));
+        legacy.validate().expect("valid legacy functions request");
+        for stream in [false, true] {
+            let mapped = backend.build_body(&legacy, stream);
+            let tools_arr = mapped["tools"].as_array().expect("tools array");
+            assert_eq!(tools_arr.len(), 2);
+            assert_eq!(tools_arr[0]["function"]["description"], "modern weather");
+            assert_eq!(tools_arr[1]["type"], "function");
+            assert_eq!(tools_arr[1]["function"]["name"], "get_time");
+            assert_eq!(
+                mapped["tool_choice"],
+                json!({"type": "function", "function": {"name": "get_weather"}})
+            );
+            assert!(mapped.get("functions").is_none());
+            assert!(mapped.get("function_call").is_none());
+        }
+
+        let fc_none = sample_request(json!({"function_call": "none"}));
+        fc_none.validate().expect("valid function_call none");
+        assert_eq!(backend.build_body(&fc_none, false)["tool_choice"], "none");
+        let fc_auto = sample_request(json!({"function_call": "auto"}));
+        assert_eq!(backend.build_body(&fc_auto, false)["tool_choice"], "auto");
 
         let mut opts_req = omitted.clone();
         opts_req.stream_options = Some(StreamOptions {
@@ -1363,5 +1568,86 @@ mod tests {
         let mut cap_dec = SseDecoder::new();
         let huge = vec![b'a'; MAX_SSE_BUFFER_BYTES + 16];
         assert!(cap_dec.push(&huge).is_err());
+    }
+
+    #[test]
+    fn developer_role_maps_to_system_on_proto_and_passes_validation() {
+        assert_eq!(role_to_proto("developer"), ChatRole::System);
+        assert_eq!(role_to_proto("user"), ChatRole::User);
+        assert_eq!(role_to_proto("assistant"), ChatRole::Assistant);
+
+        let req = sample_request(json!({
+            "messages": [{"role": "developer", "content": "Be concise"}]
+        }));
+        req.validate().expect("developer role allowed");
+        let grpc_req = build_grpc_request(&req);
+        assert_eq!(grpc_req.chat_items[0].role, ChatRole::System as i32);
+
+        let func_req = sample_request(json!({
+            "messages": [{"role": "function", "content": "out"}]
+        }));
+        let err = func_req
+            .validate()
+            .expect_err("function role must be rejected");
+        assert!(err.to_string().contains("function"));
+    }
+
+    #[test]
+    fn validate_n_user_parallel_and_function_call_rules() {
+        for ok in [json!({}), json!({"n": null}), json!({"n": 1})] {
+            sample_request(ok).validate().expect("n no-op should pass");
+        }
+        for bad in [
+            json!(2),
+            json!(0),
+            json!(-1),
+            json!("2"),
+            json!(1.5),
+            json!(true),
+        ] {
+            let req = sample_request(json!({"n": bad}));
+            let err = req.validate().expect_err("n must fail");
+            assert!(err.to_string().contains('n'), "message must name n: {err}");
+        }
+
+        for bad in [json!(""), json!(123), json!(true), json!("a".repeat(300))] {
+            let req = sample_request(json!({"user": bad}));
+            assert!(req.validate().is_err(), "bad user must fail: {req:?}");
+        }
+        assert!(sample_request(json!({"user": null})).validate().is_ok());
+        assert!(sample_request(json!({"user": "u1"})).validate().is_ok());
+
+        assert!(
+            sample_request(json!({"parallel_tool_calls": false}))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            sample_request(json!({"parallel_tool_calls": true}))
+                .validate()
+                .is_ok()
+        );
+        for bad in [json!("true"), json!(1), json!([])] {
+            let req = sample_request(json!({"parallel_tool_calls": bad}));
+            assert!(req.validate().is_err());
+        }
+
+        for bad in [
+            json!("bogus"),
+            json!(1),
+            json!({"foo": "x"}),
+            json!({"name": ""}),
+        ] {
+            let req = sample_request(json!({"function_call": bad}));
+            assert!(
+                req.validate().is_err(),
+                "bad function_call must fail: {bad}"
+            );
+        }
+
+        let bad_functions = sample_request(json!({"functions": [{"description": "no name"}]}));
+        assert!(bad_functions.validate().is_err());
+        let empty_name = sample_request(json!({"functions": [{"name": ""}]}));
+        assert!(empty_name.validate().is_err());
     }
 }

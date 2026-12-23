@@ -19,11 +19,15 @@ variables:
   - name: MODEL
     default: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M"
     prompt: false
-    description: "Model ID registered by the API and requested from the OpenAI-compatible backend."
+    description: "Public client-facing model ID registered by the API (COWABUNGA_MODEL). For gRPC bundles must match a public name key in GRPC_MODELS and the UI MODEL value."
   - name: MODEL_BASE_URL
-    default: "http://openai-model-gateway.cowabungaai.svc.cluster.local:8080/v1"
+    default: ""
     prompt: false
-    description: "OpenAI-compatible HTTP base URL (/chat/completions) for OpenAiCompatBackend. Override to a reachable in-cluster HTTP model endpoint; bundled gRPC model Services on port 50051 are not OpenAI HTTP endpoints."
+    description: "Optional OpenAI-compatible HTTP base URL (/v1, e.g. http://host:port/v1) override for OpenAiCompatBackend (COWABUNGA_MODEL_BASE_URL). Default empty enables gRPC-only mode when GRPC_MODELS is set. Must be a real reachable HTTP endpoint when set, never a bare host:port or placeholder."
+  - name: GRPC_MODELS
+    default: ""
+    prompt: false
+    description: "Comma-separated gRPC model map name=http://host:port,... (COWABUNGA_GRPC_MODELS). Each value must be a full http:// or https:// URI. Each name is the public client-facing model ID registered in model_registry and looked up by GrpcBackend for chat model requests."
 
 components:
   - name: cowabunga-api

@@ -1,5 +1,7 @@
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -125,6 +127,11 @@ async fn mock_chat(State(shared): State<Arc<MockShared>>, req: Request) -> Respo
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let want_usage = val
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     lock(&shared.bodies).push(val);
 
     if model == "err-json-429" {
@@ -203,10 +210,13 @@ async fn mock_chat(State(shared): State<Arc<MockShared>>, req: Request) -> Respo
             .unwrap();
     }
 
-    let sse = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n"
+    let usage_part = if want_usage {
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+    } else {
+        ""
+    };
+    let sse = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hello\"}},\"finish_reason\":null}}]}}\n\n         data: {{\"choices\":[{{\"delta\":{{\"content\":\" world\"}},\"finish_reason\":\"stop\"}}]}}\n\n         {usage_part}data: [DONE]\n\n"
     );
     Response::builder()
         .status(StatusCode::OK)
@@ -659,6 +669,7 @@ async fn chat_validation_rejects_bad_inputs_and_clamps_and_strips_fields() {
         json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": -1}),
         json!({"messages": [{"role": "user", "content": "hi"}], "temperature": 5}),
         json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 1.5}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 0}),
         json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}),
         json!({"model": 42, "messages": [{"role": "user", "content": "hi"}]}),
         json!({"messages": [{"role": "root", "content": "hi"}]}),
@@ -784,7 +795,7 @@ async fn models_proxy_unreachable_and_timeout_return_502_without_leaks() {
         "tok-direct".to_string(),
         cowabunga_ui::server::Session {
             api_key: "user-a-key".to_string(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
         },
     );
     let router = build_router(Arc::clone(&cfg));
@@ -828,7 +839,7 @@ async fn models_proxy_unreachable_and_timeout_return_502_without_leaks() {
         "tok-slow".to_string(),
         cowabunga_ui::server::Session {
             api_key: "user-a-key".to_string(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
         },
     );
     let start = tokio::time::Instant::now();
@@ -857,7 +868,7 @@ async fn concurrency_cap_and_rate_limit_enforced() {
         "tok-conc".to_string(),
         cowabunga_ui::server::Session {
             api_key: "user-a-key".to_string(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
         },
     );
     let router = build_router(cfg);
@@ -902,7 +913,7 @@ async fn concurrency_cap_and_rate_limit_enforced() {
         "tok-rate".to_string(),
         cowabunga_ui::server::Session {
             api_key: "user-a-key".to_string(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
         },
     );
     let rate_router = build_router(rate_cfg);
@@ -936,7 +947,7 @@ async fn global_concurrency_semaphore_bounds_across_sessions() {
             tok.to_string(),
             cowabunga_ui::server::Session {
                 api_key: key.to_string(),
-                expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
             },
         );
     }
@@ -977,7 +988,7 @@ async fn real_server_stream_disconnect_closes_upstream_and_idle_timeout_ends_str
         "tok-stream".to_string(),
         cowabunga_ui::server::Session {
             api_key: "user-a-key".to_string(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(3600),
         },
     );
     let router = build_router(cfg_arc);
@@ -1065,4 +1076,600 @@ async fn model_proxy_passes_through_upstream_401_with_clean_json() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     let v = body_json(r).await;
     assert!(v["error"]["message"].is_string());
+}
+
+async fn spawn_server_connect_info(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    (format!("http://{}", addr), handle)
+}
+
+fn client_from_local_ip(local: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .local_address(IpAddr::from_str(local).unwrap())
+        .pool_max_idle_per_host(4)
+        .build()
+        .unwrap()
+}
+
+async fn post_login_http(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    xff: Option<&str>,
+) -> StatusCode {
+    let mut b = client
+        .post(format!("{base}/login"))
+        .json(&json!({"api_key": key}));
+    if let Some(h) = xff {
+        b = b.header("x-forwarded-for", h);
+    }
+    b.send().await.unwrap().status()
+}
+
+#[tokio::test]
+async fn real_tcp_login_rate_limits_peer_ip_ignores_spoofed_xff_and_honors_trusted_proxies() {
+    let shared = Arc::new(MockShared::new());
+    let mock_router = Router::new()
+        .route("/openai/v1/models", get(mock_models))
+        .with_state(shared.clone());
+    let (mock_base, mock_task) = spawn_server(mock_router).await;
+
+    // Scenario 1: rotating untrusted XFF from same peer shares one bucket -> 15x401 then 429; distinct peer B still 401.
+    let mut cfg1 = AppCfg::new(mock_base.clone(), "model-1".to_string());
+    cfg1.login_rate_limit = 15;
+    let router1 = build_router(Arc::new(cfg1));
+    let (base1, task1) = spawn_server_connect_info(router1).await;
+    let peer_a = client_from_local_ip("127.0.0.1");
+    let peer_b = client_from_local_ip("127.0.0.2");
+    for i in 0..15 {
+        let st =
+            post_login_http(&peer_a, &base1, "bad-key", Some(&format!("198.51.100.{i}"))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "attempt {i} must be 401");
+    }
+    let sixteenth = post_login_http(&peer_a, &base1, "bad-key", Some("198.51.100.200")).await;
+    assert_eq!(
+        sixteenth,
+        StatusCode::TOO_MANY_REQUESTS,
+        "16th from peer A is 429 despite rotating XFF"
+    );
+    assert_eq!(
+        post_login_http(&peer_b, &base1, "bad-key", None).await,
+        StatusCode::UNAUTHORIZED,
+        "peer B unaffected by peer A's limit"
+    );
+
+    // Scenario 2: spoofed XFF of victim from peer A cannot pre-fill or lock out victim's real peer bucket.
+    let mut cfg2 = AppCfg::new(mock_base.clone(), "model-1".to_string());
+    cfg2.login_rate_limit = 15;
+    let (base2, task2) = spawn_server_connect_info(build_router(Arc::new(cfg2))).await;
+    let peer_c = client_from_local_ip("127.0.0.4");
+    for _ in 0..15 {
+        assert_eq!(
+            post_login_http(&peer_c, &base2, "bad-key", Some("127.0.0.3")).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let victim = client_from_local_ip("127.0.0.3");
+    assert_eq!(
+        post_login_http(&victim, &base2, "bad-key", None).await,
+        StatusCode::UNAUTHORIZED,
+        "victim peer bucket was not pre-filled by spoofed XFF"
+    );
+
+    // Scenario 3: trusted proxy only honors XFF from configured proxy peer, using rightmost untrusted hop.
+    let mut cfg3 = AppCfg::new(mock_base.clone(), "model-1".to_string());
+    cfg3.login_rate_limit = 15;
+    cfg3.trusted_proxies = cowabunga_ui::server::parse_cidr_list("127.0.0.2/32");
+    let (base3, task3) = spawn_server_connect_info(build_router(Arc::new(cfg3))).await;
+    let proxy_client = client_from_local_ip("127.0.0.2");
+    // Leftmost spoof varies while rightmost untrusted client stays 203.0.113.10 -> same bucket.
+    for i in 0..15 {
+        let xff = format!("198.51.100.{i}, 203.0.113.10");
+        assert_eq!(
+            post_login_http(&proxy_client, &base3, "bad-key", Some(&xff)).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        post_login_http(
+            &proxy_client,
+            &base3,
+            "bad-key",
+            Some("198.51.100.250, 203.0.113.10")
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rightmost untrusted hop bucket exhausted despite changing leftmost spoof"
+    );
+    assert_eq!(
+        post_login_http(
+            &proxy_client,
+            &base3,
+            "bad-key",
+            Some("198.51.100.250, 203.0.113.11")
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "distinct rightmost untrusted forwarded client gets independent bucket"
+    );
+    // Untrusted peer spoofing XFF is ignored entirely.
+    let untrusted_peer = client_from_local_ip("127.0.0.5");
+    assert_eq!(
+        post_login_http(&untrusted_peer, &base3, "bad-key", Some("203.0.113.10")).await,
+        StatusCode::UNAUTHORIZED,
+        "untrusted peer cannot spoof already-throttled forwarded IP"
+    );
+
+    task1.abort();
+    task2.abort();
+    task3.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn real_tcp_rate_buckets_stay_under_hard_cap_over_20k_spoofed_xff() {
+    let shared = Arc::new(MockShared::new());
+    let mock_router = Router::new()
+        .route("/openai/v1/models", get(mock_models))
+        .with_state(shared);
+    let (mock_base, mock_task) = spawn_server(mock_router).await;
+    let mut cfg = AppCfg::new(mock_base, "model-1".to_string());
+    cfg.max_rate_buckets = 128;
+    cfg.trusted_proxies = cowabunga_ui::server::parse_cidr_list("127.0.0.1/32");
+    cfg.login_rate_limit = 15;
+    let cfg = Arc::new(cfg);
+    let (base, task) = spawn_server_connect_info(build_router(Arc::clone(&cfg))).await;
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(8)
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for i in 0..20_500usize {
+            let xff = format!("10.{}.{}.{i}", (i / 65025) % 250, (i / 255) % 250);
+            let _ = client
+                .post(format!("{base}/login"))
+                .header("x-forwarded-for", xff)
+                .json(&json!({"api_key": "bad"}))
+                .send()
+                .await
+                .unwrap()
+                .status();
+        }
+    })
+    .await
+    .expect("20,500 requests completed in time");
+    assert!(
+        lock(&cfg.rate_buckets).len() <= 128,
+        "rate_buckets length bounded by hard cap"
+    );
+    task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_login_burst_bounded_by_global_login_semaphore() {
+    struct LoginLoadState {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    async fn slow_models(State(st): State<Arc<LoginLoadState>>, headers: HeaderMap) -> Response {
+        let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        st.peak.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        st.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let _ = headers;
+        (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": {"message": "Invalid API key"}})),
+        )
+            .into_response()
+    }
+    let st = Arc::new(LoginLoadState {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let mock = Router::new()
+        .route("/openai/v1/models", get(slow_models))
+        .with_state(st.clone());
+    let (mock_base, mock_task) = spawn_server(mock).await;
+
+    let mut cfg = AppCfg::new(mock_base, "model-1".to_string());
+    cfg.login_sem = Arc::new(Semaphore::new(4));
+    cfg.login_queue_timeout = Duration::from_millis(100);
+    cfg.login_rate_limit = 10_000;
+    let cfg = Arc::new(cfg);
+    let (base, task) = spawn_server_connect_info(build_router(Arc::clone(&cfg))).await;
+
+    let client = reqwest::Client::new();
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let c = client.clone();
+        let b = base.clone();
+        handles.push(tokio::spawn(async move {
+            post_login_http(&c, &b, "bad-key", Some("1.2.3.4")).await
+        }));
+    }
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+    let peak = st.peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= 4,
+        "peak concurrent upstream /models checks {peak} <= 4"
+    );
+    assert!(peak >= 1);
+    assert!(
+        statuses.iter().any(|s| *s == StatusCode::TOO_MANY_REQUESTS),
+        "excess concurrent logins returned 429"
+    );
+    assert_eq!(
+        cfg.login_sem.available_permits(),
+        4,
+        "all login semaphore permits released"
+    );
+    task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn chat_limits_follow_api_key_across_sessions_and_bearer_tokens() {
+    let mock = start_default_mock().await;
+
+    // Concurrency: per_caller_concurrency = 2 shared across 2 sessions and Bearer of same key.
+    let mut cfg = AppCfg::new(mock.base.clone(), "model-1".to_string());
+    cfg.per_caller_concurrency = 2;
+    cfg.chat_rate_limit = 10_000;
+    let cfg = Arc::new(cfg);
+    let router = build_router(Arc::clone(&cfg));
+    let (_, cookie1, _) = login_and_cookie(&router, "user-a-key").await;
+    let (_, cookie2, _) = login_and_cookie(&router, "user-a-key").await;
+    assert_ne!(cookie1, cookie2);
+
+    let r1 = router
+        .clone()
+        .oneshot(chat_post(
+            Some(&cookie1),
+            json!({"model": "stall-stream", "messages": [{"role": "user", "content": "1"}]}),
+        ))
+        .await
+        .unwrap();
+    let r2 = router
+        .clone()
+        .oneshot(chat_post(
+            Some(&cookie2),
+            json!({"model": "stall-stream", "messages": [{"role": "user", "content": "2"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let third_other_session = router
+        .clone()
+        .oneshot(chat_post(
+            Some(&cookie2),
+            json!({"model": "stall-stream", "messages": [{"role": "user", "content": "3"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(third_other_session.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(third_other_session).await["error"]["code"],
+        "concurrency_limit"
+    );
+
+    let third_bearer = router.clone().oneshot(
+        req_builder("POST", "/ui-api/chat")
+            .header(header::AUTHORIZATION, "Bearer user-a-key")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model": "stall-stream", "messages": [{"role": "user", "content": "3b"}]}).to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(third_bearer.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let other_key = router.clone().oneshot(
+        req_builder("POST", "/ui-api/chat")
+            .header(header::AUTHORIZATION, "Bearer user-b-key")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model": "stall-stream", "messages": [{"role": "user", "content": "b"}]}).to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(
+        other_key.status(),
+        StatusCode::OK,
+        "distinct API key independent concurrency budget"
+    );
+    drop(r1);
+    drop(r2);
+    drop(other_key);
+
+    // Rate limit: chat_rate_limit = 3 shared across sessions and Bearer of same key; other key independent.
+    let mut rcfg = AppCfg::new(mock.base.clone(), "model-1".to_string());
+    rcfg.chat_rate_limit = 3;
+    let rcfg = Arc::new(rcfg);
+    let rrouter = build_router(rcfg);
+    let (_, c1, _) = login_and_cookie(&rrouter, "user-a-key").await;
+    let (_, c2, _) = login_and_cookie(&rrouter, "user-a-key").await;
+
+    assert_eq!(
+        rrouter
+            .clone()
+            .oneshot(chat_post(
+                Some(&c1),
+                json!({"messages": [{"role": "user", "content": "a1"}]})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        rrouter
+            .clone()
+            .oneshot(
+                req_builder("POST", "/ui-api/chat")
+                    .header(header::AUTHORIZATION, "Bearer user-a-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"messages": [{"role": "user", "content": "b1"}]}).to_string()
+                    ))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        rrouter
+            .clone()
+            .oneshot(chat_post(
+                Some(&c2),
+                json!({"messages": [{"role": "user", "content": "a2"}]})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let limited = rrouter
+        .clone()
+        .oneshot(chat_post(
+            Some(&c2),
+            json!({"messages": [{"role": "user", "content": "a3"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(limited).await["error"]["code"], "rate_limited");
+    assert_eq!(
+        rrouter
+            .clone()
+            .oneshot(
+                req_builder("POST", "/ui-api/chat")
+                    .header(header::AUTHORIZATION, "Bearer user-b-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"messages": [{"role": "user", "content": "other"}]}).to_string()
+                    ))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn session_map_global_cap_and_expiry_sweep_via_http_login() {
+    let mock = start_default_mock().await;
+    let mut cfg = AppCfg::new(mock.base.clone(), "model-1".to_string());
+    cfg.max_sessions = 20;
+    cfg.max_sessions_per_key = 500;
+    cfg.login_rate_limit = 500;
+    let cfg = Arc::new(cfg);
+    let router = build_router(Arc::clone(&cfg));
+
+    for _ in 0..60 {
+        let (st, _, _) = login_and_cookie(&router, "user-a-key").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(lock(&cfg.sessions).len() <= 20);
+    }
+    assert!(lock(&cfg.sessions).len() <= 20);
+
+    // Inject abandoned expired sessions and one active session, then a fresh login sweeps expired entries.
+    let now = tokio::time::Instant::now();
+    {
+        let mut map = lock(&cfg.sessions);
+        for i in 0..25 {
+            map.insert(
+                format!("expired-token-{i}"),
+                cowabunga_ui::server::Session {
+                    api_key: "old".to_string(),
+                    expires_at: now - Duration::from_secs(30),
+                },
+            );
+        }
+        map.insert(
+            "active-token-keep".to_string(),
+            cowabunga_ui::server::Session {
+                api_key: "user-b-key".to_string(),
+                expires_at: now + Duration::from_secs(cowabunga_ui::server::SESSION_TTL_SECS * 2),
+            },
+        );
+    }
+    let (st, _, _) = login_and_cookie(&router, "user-a-key").await;
+    assert_eq!(st, StatusCode::OK);
+    let map = lock(&cfg.sessions);
+    assert!(map.len() <= 20);
+    assert!(
+        map.keys().all(|k| !k.starts_with("expired-token-")),
+        "abandoned expired sessions swept on login insert"
+    );
+    assert!(map.contains_key("active-token-keep"));
+}
+
+#[tokio::test]
+async fn stream_options_usage_forwarding_and_top_p_validation() {
+    let mock = start_default_mock().await;
+    let router = build_router(make_cfg(&mock.base));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+
+    let r_true = router
+        .clone()
+        .oneshot(chat_post(
+            Some(&cookie),
+            json!({
+                "messages": [{"role": "user", "content": "usage please"}],
+                "stream_options": {"include_usage": true}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_true.status(), StatusCode::OK);
+    let sse_true =
+        String::from_utf8(to_bytes(r_true.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(
+        sse_true.contains("\"prompt_tokens\":10"),
+        "client SSE contains usage chunk: {sse_true}"
+    );
+    assert!(sse_true.contains("[DONE]"));
+    assert_eq!(
+        lock(&mock.shared.bodies).last().unwrap()["stream_options"]["include_usage"],
+        true
+    );
+
+    let r_false = router
+        .clone()
+        .oneshot(chat_post(
+            Some(&cookie),
+            json!({
+                "messages": [{"role": "user", "content": "no usage"}],
+                "stream_options": {"include_usage": false}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_false.status(), StatusCode::OK);
+    let sse_false =
+        String::from_utf8(to_bytes(r_false.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert_eq!(
+        lock(&mock.shared.bodies).last().unwrap()["stream_options"]["include_usage"],
+        false
+    );
+    assert!(
+        !sse_false.contains("prompt_tokens"),
+        "explicit include_usage false respected, no usage chunk forced"
+    );
+
+    let calls_before = mock.shared.calls.load(Ordering::SeqCst);
+    for bad_so in [
+        json!("not-an-object"),
+        json!(123),
+        json!({"include_usage": "true"}),
+        json!({"include_usage": null}),
+    ] {
+        let r = router
+            .clone()
+            .oneshot(chat_post(
+                Some(&cookie),
+                json!({
+                    "messages": [{"role": "user", "content": "bad stream_options"}],
+                    "stream_options": bad_so
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(r).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("stream_options")
+        );
+    }
+    for bad_top in [json!(0), json!(-0.5), json!(1.5)] {
+        let r = router
+            .clone()
+            .oneshot(chat_post(
+                Some(&cookie),
+                json!({
+                    "messages": [{"role": "user", "content": "bad top_p"}],
+                    "top_p": bad_top
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(r).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("greater than 0")
+        );
+    }
+    assert_eq!(
+        mock.shared.calls.load(Ordering::SeqCst),
+        calls_before,
+        "zero upstream calls for rejected stream_options/top_p"
+    );
+
+    for ok_top in [json!(0.01), json!(1)] {
+        let r = router
+            .clone()
+            .oneshot(chat_post(
+                Some(&cookie),
+                json!({
+                    "messages": [{"role": "user", "content": "valid top_p"}],
+                    "top_p": ok_top
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn authenticated_index_renders_context_window_data_attribute() {
+    let mock = start_default_mock().await;
+    let mut cfg = AppCfg::new(mock.base.clone(), "model-1".to_string());
+    cfg.context_window = 262_144;
+    let router = build_router(Arc::new(cfg));
+    let (_, cookie, _) = login_and_cookie(&router, "good-key").await;
+    let page = router
+        .oneshot(
+            req_builder("GET", "/")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("data-context-window=\"262144\""),
+        "SSR HTML carries data-context-window: {}",
+        &html[..html.len().min(500)]
+    );
 }

@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Redirect, Response},
@@ -27,6 +29,8 @@ use crate::app::App;
 
 pub const SESSION_COOKIE: &str = "cb_session";
 pub const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+pub const MAX_SESSIONS: usize = 50_000;
+pub const DEFAULT_CONTEXT_WINDOW: usize = 262_144;
 const MAX_LOGIN_BODY: usize = 16 * 1024;
 const MAX_CHAT_BODY: usize = 256 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
@@ -35,7 +39,7 @@ const MAX_MODELS_BODY: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Session {
     pub api_key: String,
-    pub expires_at: Instant,
+    pub expires_at: tokio::time::Instant,
 }
 
 pub struct AppCfg {
@@ -47,7 +51,7 @@ pub struct AppCfg {
     pub global_sem: Arc<Semaphore>,
     pub per_caller_concurrency: usize,
     pub allowed_hosts: Vec<String>,
-    pub rate_buckets: Mutex<HashMap<String, Vec<Instant>>>,
+    pub rate_buckets: Mutex<HashMap<String, Vec<tokio::time::Instant>>>,
     pub login_rate_limit: usize,
     pub chat_rate_limit: usize,
     pub rate_window: Duration,
@@ -61,6 +65,14 @@ pub struct AppCfg {
     pub max_total_chars: usize,
     pub max_tokens_cap: i64,
     pub default_max_tokens: i64,
+    pub max_sessions: usize,
+    pub max_sessions_per_key: usize,
+    pub max_rate_buckets: usize,
+    pub login_sem: Arc<Semaphore>,
+    pub login_queue_timeout: Duration,
+    pub trusted_proxies: Vec<CidrBlock>,
+    pub context_window: usize,
+    pub rate_ops: AtomicUsize,
 }
 
 impl AppCfg {
@@ -91,6 +103,14 @@ impl AppCfg {
             max_total_chars: 128_000,
             max_tokens_cap: 32_768,
             default_max_tokens: 4_096,
+            max_sessions: MAX_SESSIONS,
+            max_sessions_per_key: 32,
+            max_rate_buckets: 10_000,
+            login_sem: Arc::new(Semaphore::new(16)),
+            login_queue_timeout: Duration::from_secs(2),
+            trusted_proxies: Vec::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            rate_ops: AtomicUsize::new(0),
         }
     }
 
@@ -113,8 +133,306 @@ impl AppCfg {
             }
         }
         cfg.allowed_hosts = allowed;
+        if let Ok(tp) = env::var("COWABUNGA_UI_TRUSTED_PROXIES") {
+            cfg.trusted_proxies = parse_cidr_list(&tp);
+        }
+        if let Some(rl) = env::var("COWABUNGA_UI_CHAT_RATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+        {
+            cfg.chat_rate_limit = rl;
+        }
+        cfg.context_window = env::var("COWABUNGA_UI_CONTEXT_WINDOW")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v >= 4_096 && *v <= 2_000_000)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
         cfg
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CidrBlock {
+    network: u128,
+    prefix: u8,
+    is_v6: bool,
+}
+
+impl CidrBlock {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (ip_part, prefix_part) = match s.split_once('/') {
+            Some((ip, p)) => (ip, Some(p)),
+            None => (s, None),
+        };
+        let ip: IpAddr = ip_part.trim().parse().ok()?;
+        let (net_u128, max_prefix, is_v6) = match ip {
+            IpAddr::V4(v4) => (u32::from(v4) as u128, 32u8, false),
+            IpAddr::V6(v6) => (u128::from(v6), 128u8, true),
+        };
+        let prefix = match prefix_part {
+            None => max_prefix,
+            Some(p) => p.trim().parse::<u8>().ok()?,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        let network = if is_v6 {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                (!0u128) << (128 - prefix)
+            };
+            net_u128 & mask
+        } else {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                ((1u128 << 32) - 1) ^ ((1u128 << (32 - prefix)) - 1)
+            };
+            net_u128 & mask
+        };
+        Some(Self {
+            network,
+            prefix,
+            is_v6,
+        })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) if !self.is_v6 => {
+                let val = u32::from(v4);
+                let m = if self.prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - self.prefix)
+                };
+                (val & m) == u32::try_from(self.network).unwrap_or(0)
+            }
+            IpAddr::V6(v6) if self.is_v6 => {
+                let val = u128::from(v6);
+                let m = if self.prefix == 0 {
+                    0u128
+                } else {
+                    (!0u128) << (128 - self.prefix)
+                };
+                (val & m) == self.network
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_cidr_list(raw: &str) -> Vec<CidrBlock> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(CidrBlock::parse)
+        .collect()
+}
+
+pub fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}
+
+pub fn insert_session_bounded(
+    map: &mut HashMap<String, Session>,
+    token: String,
+    session: Session,
+    max_sessions: usize,
+) {
+    insert_session_bounded_at(
+        map,
+        token,
+        session,
+        max_sessions,
+        tokio::time::Instant::now(),
+    );
+}
+
+fn insert_session_bounded_at(
+    map: &mut HashMap<String, Session>,
+    token: String,
+    session: Session,
+    max_sessions: usize,
+    now: tokio::time::Instant,
+) {
+    let cap = max_sessions.max(1);
+    map.retain(|_, s| s.expires_at > now);
+    if map.len() >= cap {
+        let excess = map.len() + 1 - cap;
+        let mut entries: Vec<(String, tokio::time::Instant)> =
+            map.iter().map(|(k, s)| (k.clone(), s.expires_at)).collect();
+        entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (k, _) in entries.into_iter().take(excess) {
+            map.remove(&k);
+        }
+    }
+    map.insert(token, session);
+}
+
+pub fn prune_key_sessions(map: &mut HashMap<String, Session>, api_key: &str, max_per_key: usize) {
+    let keep = max_per_key.saturating_sub(1);
+    let mut matching: Vec<(String, tokio::time::Instant)> = map
+        .iter()
+        .filter(|(_, s)| s.api_key == api_key)
+        .map(|(k, s)| (k.clone(), s.expires_at))
+        .collect();
+    if matching.len() <= keep {
+        return;
+    }
+    // Keep newest-expiry sessions; remove oldest-expiry entries.
+    matching.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    for (k, _) in matching.into_iter().skip(keep) {
+        map.remove(&k);
+    }
+}
+
+fn is_trusted_peer(ip: IpAddr, trusted: &[CidrBlock]) -> bool {
+    trusted.iter().any(|c| c.contains(ip))
+}
+
+pub fn resolve_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[CidrBlock],
+) -> IpAddr {
+    if !is_trusted_peer(peer_ip, trusted_proxies) {
+        return peer_ip;
+    }
+    let mut chain: Vec<IpAddr> = Vec::new();
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff
+            .split(',')
+            .rev()
+            .take(32)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                chain.push(ip);
+            }
+        }
+    }
+    if chain.is_empty() {
+        if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+            for element in fwd
+                .split(',')
+                .rev()
+                .take(32)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                for param in element.split(';') {
+                    let kv: Vec<&str> = param.trim().splitn(2, '=').collect();
+                    if kv.len() == 2 && kv[0].eq_ignore_ascii_case("for") {
+                        let raw = kv[1].trim().trim_matches('"');
+                        let ip_str = if let Some(rest) = raw.strip_prefix('[') {
+                            rest.split(']').next().unwrap_or("")
+                        } else {
+                            raw.split(':').next().unwrap_or("")
+                        };
+                        if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                            chain.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidate = peer_ip;
+    for hop in chain.into_iter().rev() {
+        candidate = hop;
+        if !is_trusted_peer(candidate, trusted_proxies) {
+            break;
+        }
+    }
+    candidate
 }
 
 fn default_allowed_hosts(bind_host: &str) -> Vec<String> {
@@ -302,7 +620,7 @@ fn valid_session_for_key(cfg: &AppCfg, token: &str) -> Option<Session> {
     if token.is_empty() || token.len() > 128 {
         return None;
     }
-    let now = Instant::now();
+    let now = tokio::time::Instant::now();
     let mut map = lock_map(&cfg.sessions);
     if map.get(token).is_some_and(|s| s.expires_at <= now) {
         map.remove(token);
@@ -331,15 +649,15 @@ fn caller_identity(cfg: &AppCfg, headers: &HeaderMap) -> Option<CallerIdentity> 
             let token = bearer.trim();
             if !token.is_empty() && token.len() <= 512 {
                 return Some(CallerIdentity {
+                    sem_key: format!("keyhash:{}", sha256_hex(token.as_bytes())),
                     key: token.to_string(),
-                    sem_key: format!("bearer:{}", &token[..token.len().min(64)]),
                 });
             }
         }
     }
-    find_valid_session(cfg, headers).map(|(token, sess)| CallerIdentity {
+    find_valid_session(cfg, headers).map(|(_, sess)| CallerIdentity {
+        sem_key: format!("keyhash:{}", sha256_hex(sess.api_key.as_bytes())),
         key: sess.api_key,
-        sem_key: format!("session:{}", token),
     })
 }
 
@@ -354,33 +672,35 @@ fn caller_semaphore(cfg: &AppCfg, sem_key: &str) -> Arc<Semaphore> {
 }
 
 fn rate_limited(cfg: &AppCfg, bucket_key: &str, max_hits: usize) -> bool {
-    if max_hits == 0 {
-        return false;
-    }
-    let now = Instant::now();
+    let now = tokio::time::Instant::now();
     let window = cfg.rate_window;
+    let ops = cfg.rate_ops.fetch_add(1, Ordering::Relaxed);
     let mut buckets = lock_map(&cfg.rate_buckets);
-    if buckets.len() > 4096 {
-        buckets.retain(|_, times| times.iter().any(|t| now.duration_since(*t) < window));
+    if ops % 64 == 0 || buckets.len() >= cfg.max_rate_buckets {
+        buckets.retain(|_, times| {
+            times.retain(|t| now.duration_since(*t) < window);
+            !times.is_empty()
+        });
+    }
+    let cap = cfg.max_rate_buckets.max(1);
+    if buckets.len() >= cap && !buckets.contains_key(bucket_key) {
+        let mut last_seen: Vec<(String, tokio::time::Instant)> = buckets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last().copied().unwrap_or(now)))
+            .collect();
+        last_seen.sort_by_key(|(_, t)| *t);
+        let evict = (last_seen.len() / 8).max(1);
+        for (k, _) in last_seen.into_iter().take(evict) {
+            buckets.remove(&k);
+        }
     }
     let times = buckets.entry(bucket_key.to_string()).or_default();
     times.retain(|t| now.duration_since(*t) < window);
-    if times.len() >= max_hits {
+    if max_hits > 0 && times.len() >= max_hits {
         return true;
     }
     times.push(now);
     false
-}
-
-fn client_bucket_id(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() < 64)
-        .unwrap_or("local")
-        .to_string()
 }
 
 async fn healthz_handler() -> Response {
@@ -413,6 +733,7 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
         return Redirect::to("/login").into_response();
     }
     let default_model = cfg.default_model.clone();
+    let context_window = cfg.context_window;
     let html = view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -423,7 +744,7 @@ async fn index_handler(State(cfg): State<Arc<AppCfg>>, headers: HeaderMap) -> Re
                 <link rel="stylesheet" href="/style.css"/>
             </head>
             <body>
-                <App default_model=default_model/>
+                <App default_model=default_model context_window=context_window/>
             </body>
         </html>
     }
@@ -494,7 +815,13 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
-    let bucket = format!("login:{}", client_bucket_id(req.headers()));
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &cfg.trusted_proxies);
+    let bucket = format!("login:ip:{}", client_ip);
     if rate_limited(&cfg, &bucket, cfg.login_rate_limit) {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -532,6 +859,22 @@ async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
         );
     }
 
+    let _login_permit = match tokio::time::timeout(
+        cfg.login_queue_timeout,
+        cfg.login_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent login validations, try again shortly",
+                "login_concurrency_limit",
+            );
+        }
+    };
+
     let send_fut = cfg
         .client
         .get(format!("{}/openai/v1/models", cfg.api_base))
@@ -542,10 +885,14 @@ async fn login_post(State(cfg): State<Arc<AppCfg>>, req: Request) -> Response {
         Ok(Ok(resp)) if resp.status() == StatusCode::OK => {
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             let session = Session {
-                api_key: key,
-                expires_at: Instant::now() + Duration::from_secs(SESSION_TTL_SECS),
+                api_key: key.clone(),
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(SESSION_TTL_SECS),
             };
-            lock_map(&cfg.sessions).insert(token.clone(), session);
+            {
+                let mut map = lock_map(&cfg.sessions);
+                prune_key_sessions(&mut map, &key, cfg.max_sessions_per_key);
+                insert_session_bounded(&mut map, token.clone(), session, cfg.max_sessions);
+            }
             let cookie = format!(
                 "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
                 SESSION_COOKIE, token, SESSION_TTL_SECS
@@ -874,8 +1221,8 @@ pub fn build_allowlisted_payload(
     if let Some(v) = obj.get("top_p").filter(|v| !v.is_null()) {
         let f = v
             .as_f64()
-            .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
-            .ok_or_else(|| "top_p must be a number between 0 and 1".to_string())?;
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+            .ok_or_else(|| "top_p must be greater than 0 and at most 1".to_string())?;
         clean.insert("top_p".into(), Value::from(f));
     }
     if let Some(v) = obj.get("reasoning_effort").filter(|v| !v.is_null()) {
@@ -886,6 +1233,20 @@ pub fn build_allowlisted_payload(
                 "reasoning_effort must be one of low, high, xhigh, off, none".to_string()
             })?;
         clean.insert("reasoning_effort".into(), Value::String(s.to_string()));
+    }
+    if let Some(v) = obj.get("stream_options").filter(|v| !v.is_null()) {
+        let so = v
+            .as_object()
+            .ok_or_else(|| "stream_options must be an object".to_string())?;
+        let mut clean_so = Map::new();
+        if so.contains_key("include_usage") {
+            let b = so
+                .get("include_usage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "stream_options.include_usage must be a boolean".to_string())?;
+            clean_so.insert("include_usage".into(), Value::Bool(b));
+        }
+        clean.insert("stream_options".into(), Value::Object(clean_so));
     }
     if let Some(v) = obj.get("stream") {
         if !v.is_boolean() {
@@ -1129,7 +1490,12 @@ pub async fn serve_from_env() {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| bind_addr.clone());
     tracing::info!("CowabungaAI Rust WebUI listening on {}", local);
-    axum::serve(listener, app).await.expect("UI server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("UI server error");
 }
 
 const CSS: &str = include_str!("style.css");
@@ -1185,3 +1551,261 @@ const LOGIN_HTML: &str = r##"<!DOCTYPE html>
   </script>
 </body>
 </html>"##;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn session_with_key(key: &str, offset: Duration, past: bool) -> Session {
+        let now = tokio::time::Instant::now();
+        let exp = if past { now - offset } else { now + offset };
+        Session {
+            api_key: key.to_string(),
+            expires_at: exp,
+        }
+    }
+
+    #[test]
+    fn sha256_known_vectors_and_key_sem_key_format() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(sha256_hex(b"user-a-key"), sha256_hex(b"user-b-key"));
+        assert_eq!(sha256_hex(b"same-key"), sha256_hex(b"same-key"));
+    }
+
+    #[test]
+    fn cidr_parsing_and_rightmost_untrusted_xff_walk() {
+        assert_eq!(
+            parse_cidr_list("10.0.0.0/8, 192.168.1.0/24, ::1/128").len(),
+            3
+        );
+        assert!(CidrBlock::parse("10.0.0.0/33").is_none());
+        let c = CidrBlock::parse("10.0.0.0/8").unwrap();
+        assert!(c.contains("10.1.2.3".parse().unwrap()));
+        assert!(!c.contains("11.0.0.1".parse().unwrap()));
+
+        let trusted = parse_cidr_list("10.0.0.0/8");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.99, 203.0.113.7, 10.0.0.2"),
+        );
+        let resolved = resolve_client_ip("10.0.0.1".parse().unwrap(), &headers, &trusted);
+        assert_eq!(
+            resolved.to_string(),
+            "203.0.113.7",
+            "walk from rightmost untrusted hop skipping leftmost spoof"
+        );
+
+        // Untrusted direct peer never consults XFF even with trusted list non-empty.
+        let untrusted_headers = HeaderMap::new();
+        let mut h2 = untrusted_headers.clone();
+        h2.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        let direct = resolve_client_ip("203.0.113.200".parse().unwrap(), &h2, &trusted);
+        assert_eq!(direct.to_string(), "203.0.113.200");
+        assert_eq!(
+            resolve_client_ip("203.0.113.200".parse().unwrap(), &untrusted_headers, &[])
+                .to_string(),
+            "203.0.113.200"
+        );
+    }
+
+    #[test]
+    fn session_bounded_insert_cap_sweep_and_eviction_order() {
+        let cap = 20usize;
+        let mut map = HashMap::new();
+        for i in 0..(cap + 50) {
+            let s = session_with_key("k", Duration::from_secs(3600 + i as u64), false);
+            insert_session_bounded(&mut map, format!("tok-{i}"), s, cap);
+            assert!(map.len() <= cap);
+        }
+
+        // Abandoned expired sessions never presented are swept by insert.
+        let mut map2 = HashMap::new();
+        for i in 0..30 {
+            map2.insert(
+                format!("exp-{i}"),
+                session_with_key("old", Duration::from_secs(60), true),
+            );
+        }
+        for i in 0..5 {
+            map2.insert(
+                format!("live-{i}"),
+                session_with_key("active-key", Duration::from_secs(3600), false),
+            );
+        }
+        insert_session_bounded(
+            &mut map2,
+            "fresh".to_string(),
+            session_with_key("fresh-key", Duration::from_secs(3600), false),
+            100,
+        );
+        assert!(
+            !map2.keys().any(|k| k.starts_with("exp-")),
+            "all expired abandoned sessions removed by insert-time sweep"
+        );
+        assert!(map2.keys().all(|k| k.starts_with("live-") || k == "fresh"));
+
+        // When full of active sessions, oldest-expiry sessions are evicted first.
+        let mut map3 = HashMap::new();
+        for i in 0..5 {
+            let ttl = Duration::from_secs((i + 1) * 1000);
+            map3.insert(format!("sess-{i}"), session_with_key("k", ttl, false));
+        }
+        let shortest_exp = map3["sess-0"].expires_at;
+        insert_session_bounded(
+            &mut map3,
+            "new-sess".to_string(),
+            session_with_key("k", Duration::from_secs(99_000), false),
+            5,
+        );
+        assert_eq!(map3.len(), 5);
+        assert!(
+            !map3.contains_key("sess-0"),
+            "oldest-expiry session evicted first"
+        );
+        assert!(map3.contains_key("sess-4") && map3.contains_key("new-sess"));
+        let _ = shortest_exp;
+
+        // Per-key session pruning keeps newest sessions per API key.
+        let mut map4 = HashMap::new();
+        for i in 0..10 {
+            map4.insert(
+                format!("ka-{i}"),
+                session_with_key("keyA", Duration::from_secs(1000 + i * 100), false),
+            );
+        }
+        map4.insert(
+            "kb-0".to_string(),
+            session_with_key("keyB", Duration::from_secs(500), false),
+        );
+        prune_key_sessions(&mut map4, "keyA", 3);
+        assert_eq!(map4.keys().filter(|k| k.starts_with("ka-")).count(), 2);
+        assert!(map4.contains_key("ka-9") && map4.contains_key("ka-8"));
+        assert!(map4.contains_key("kb-0"));
+    }
+
+    #[test]
+    fn session_expiry_sweep_with_simulated_clock_without_presenting_tokens() {
+        let base_now = tokio::time::Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..40 {
+            map.insert(
+                format!("expired-{i}"),
+                Session {
+                    api_key: "abandoned".to_string(),
+                    expires_at: base_now + Duration::from_secs(SESSION_TTL_SECS),
+                },
+            );
+        }
+        map.insert(
+            "still-active".to_string(),
+            Session {
+                api_key: "active-user".to_string(),
+                expires_at: base_now + Duration::from_secs(SESSION_TTL_SECS * 3),
+            },
+        );
+        let later_now = base_now + Duration::from_secs(SESSION_TTL_SECS + 60);
+        insert_session_bounded_at(
+            &mut map,
+            "fresh-login".to_string(),
+            Session {
+                api_key: "new-user".to_string(),
+                expires_at: later_now + Duration::from_secs(3600),
+            },
+            1000,
+            later_now,
+        );
+        assert_eq!(
+            map.len(),
+            2,
+            "expired sessions removed by insert sweep without presenting their tokens"
+        );
+        assert!(!map.contains_key("expired-0") && !map.contains_key("expired-39"));
+        assert!(map.contains_key("still-active") && map.contains_key("fresh-login"));
+    }
+
+    #[tokio::test]
+    async fn session_short_ttl_lazy_validation_real_clock() {
+        let cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        lock_map(&cfg.sessions).insert(
+            "short-ttl".to_string(),
+            Session {
+                api_key: "k".to_string(),
+                expires_at: tokio::time::Instant::now() + Duration::from_millis(40),
+            },
+        );
+        assert!(valid_session_for_key(&cfg, "short-ttl").is_some());
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            valid_session_for_key(&cfg, "short-ttl").is_none(),
+            "expired token rejected and removed on lookup"
+        );
+        assert!(!lock_map(&cfg.sessions).contains_key("short-ttl"));
+    }
+
+    #[tokio::test]
+    async fn logout_removes_exact_token_only() {
+        let cfg = Arc::new(AppCfg::new(
+            "http://127.0.0.1:1".to_string(),
+            "m".to_string(),
+        ));
+        lock_map(&cfg.sessions).insert(
+            "tok-keep".to_string(),
+            session_with_key("k1", Duration::from_secs(3600), false),
+        );
+        lock_map(&cfg.sessions).insert(
+            "tok-remove".to_string(),
+            session_with_key("k2", Duration::from_secs(3600), false),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("cb_session=tok-remove"),
+        );
+        let resp = logout_handler(State(cfg.clone()), headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let map = lock_map(&cfg.sessions);
+        assert!(!map.contains_key("tok-remove"));
+        assert!(map.contains_key("tok-keep"));
+    }
+
+    #[tokio::test]
+    async fn rate_buckets_hard_cap_on_25000_distinct_keys_and_window_reset() {
+        let mut cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        cfg.max_rate_buckets = 64;
+        cfg.rate_window = Duration::from_secs(60);
+        for i in 0..25_000usize {
+            let _ = rate_limited(&cfg, &format!("bucket-{i}"), 5);
+            if i % 500 == 0 {
+                assert!(
+                    lock_map(&cfg.rate_buckets).len() <= 64,
+                    "rate_buckets capped mid-loop at i={i}"
+                );
+            }
+        }
+        assert!(lock_map(&cfg.rate_buckets).len() <= 64);
+
+        // Same key respects max_hits then resets after window expiry.
+        let mut cfg2 = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        cfg2.rate_window = Duration::from_secs(60);
+        assert!(!rate_limited(&cfg2, "same", 2));
+        assert!(!rate_limited(&cfg2, "same", 2));
+        assert!(rate_limited(&cfg2, "same", 2));
+    }
+
+    #[test]
+    fn default_limits_and_context_window_values() {
+        let cfg = AppCfg::new("http://127.0.0.1:1".to_string(), "m".to_string());
+        assert_eq!(cfg.login_rate_limit, 15, "login rate limit value preserved");
+        assert_eq!(cfg.max_sessions, MAX_SESSIONS);
+        assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
+        assert!(cfg.trusted_proxies.is_empty());
+    }
+}

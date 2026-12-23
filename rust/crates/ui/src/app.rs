@@ -3,11 +3,11 @@
 use leptos::prelude::*;
 
 #[component]
-pub fn App(default_model: String) -> impl IntoView {
+pub fn App(default_model: String, context_window: usize) -> impl IntoView {
     let model_default_attr = default_model.clone();
     let model_option_val = default_model.clone();
     view! {
-        <div class="app-layout">
+        <div class="app-layout" data-context-window=context_window.to_string()>
             <aside id="sidebar" class="sidebar" aria-label="Saved conversations">
                 <div class="sidebar-head">
                     <h2>"Chats"</h2>
@@ -37,7 +37,7 @@ pub fn App(default_model: String) -> impl IntoView {
                 </header>
                 <div id="model-status" class="model-status hidden" role="status"></div>
                 <div class="chat-area">
-                    <main id="messages" class="messages" role="log" aria-live="polite">
+                    <main id="messages" class="messages" role="log" aria-live="polite" data-context-window=context_window.to_string()>
                         <div class="empty" id="empty-state">
                             <h2>"Chat with your local model"</h2>
                             <p>"Streaming responses, reasoning view, and local conversation history."</p>
@@ -65,7 +65,7 @@ pub fn App(default_model: String) -> impl IntoView {
                                 </label>
                                 <label>
                                     <span>"Top P"</span>
-                                    <input id="top-p" type="number" min="0" max="1" step="any" placeholder="Default"/>
+                                    <input id="top-p" type="number" min="0.01" max="1" step="any" placeholder="Default"/>
                                 </label>
                                 <label>
                                     <span>"Reasoning effort"</span>
@@ -79,6 +79,7 @@ pub fn App(default_model: String) -> impl IntoView {
                                 </label>
                             </div>
                         </details>
+                        <div id="params-error" class="params-error hidden" role="alert"></div>
                         <div class="composer-row">
                             <div class="composer-input">
                                 <label r#for="prompt" class="composer-label">"Message"</label>

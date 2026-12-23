@@ -3,6 +3,12 @@ kind: PersistentVolumeClaim
 metadata:
   name: {{ include "chart.fullname" . }}-data
   namespace: {{ .Release.Namespace | default "cowabungaai" }}
+  annotations:
+    # Pre-install only: creates the PVC before pre-install migration Job (weight -5)
+    # on fresh install; never re-created or deleted by Helm on upgrades.
+    helm.sh/hook: pre-install
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
   labels:
     {{- include "chart.labels" . | nindent 4 }}
 spec:

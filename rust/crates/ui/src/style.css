@@ -118,6 +118,10 @@ textarea:focus, select:focus, input:focus { border-color: #3b82f6; }
 .run-status:empty { display: none; }
 .composer { display: flex; flex-direction: column; gap: 8px; }
 .params summary { cursor: pointer; font-size: 12px; color: #b6c4de; }
+.params-error { margin-top: 6px; padding: 6px 10px; background: #451a24; border: 1px solid #7f1d1d; border-radius: 8px; color: #fecaca; font-size: 12.5px; }
+.input-invalid { border-color: #f87171 !important; }
+.context-notice { align-self: flex-start; font-size: 12px; color: #fcd34d; background: #33270c; border: 1px solid #78590e; border-radius: 8px; padding: 6px 10px; }
+.preflight-error { align-self: flex-start; background: #451a24; border: 1px solid #7f1d1d; color: #fecaca; padding: 10px 14px; border-radius: 10px; font-size: 13px; max-width: 92%; }
 .params-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
 .params-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #b6c4de; min-width: 0; }
 .params-grid input, .params-grid select, .params-grid textarea { width: 100%; min-width: 0; font-size: 13px; }
