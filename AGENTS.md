@@ -158,7 +158,15 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   only touches `name = 'env-bootstrap'`). Current request key cannot be self-revoked.
   Rust WebUI proxies these at `/ui-api/keys` (cookie or Bearer auth) and exposes
   Preferences, API keys dialogs, Zen mode (`Alt+Z`), and footer copyright. Browser
-  user preferences persist in localStorage key `cowabunga:user-preferences:v1`.
+  user preferences persist in localStorage key `cowabunga:user-preferences:v1` and
+  set defaults for NEW chats. Per-chat sampling parameters live on each thread's
+  `params` (`maxTokens`, `temperature`, `topP`, `topK` 0..200 (0 disables),
+  `frequencyPenalty`/`presencePenalty` -2..2, `seed` uint32, `reasoningEffort`,
+  `stop` string) and persist with thread localStorage data. UI proxy allowlist and
+  API `ChatCompletionRequest::validate` both enforce `top_k` integer 0..200,
+  penalties -2..2, `seed` uint32, and `stop` 1..4 non-empty sequences (<=256 chars
+  at proxy, <=128 in UI validation). Chat panel also offers Markdown/JSON export,
+  sidebar search (`Ctrl+K`), and a context token estimate meter.
 - Model endpoints: bundles wire gRPC via Zarf var `GRPC_MODELS` (Helm
   `api.grpcModels`, env `COWABUNGA_GRPC_MODELS`) in format
   `name=http://host:port,...` (full `http://` or `https://` URIs required, never
