@@ -13,9 +13,16 @@ backends, and a GPU k3d cluster runtime.
   - `rust/crates/api/src/main.rs` - server startup. Wires `LibsqlStorage`
     for local file paths or `libsql://`/`https://` `TURSO_URL` values. Non-dev
     charts set `COWABUNGA_DEV_MODE=0` and pass `COWABUNGA_API_KEY` from the
-    `api-auth` secret (key `token`); `test-key` is seeded only in dev mode
-    (`COWABUNGA_DEV_MODE=1`) or unit tests. The chart uses local libSQL file
-    `/data/cowabunga.db` on a shared PVC mounted at `/data`.
+    `api-auth` secret (key `token`). Non-dev RAM `MemoryStorage` fallback
+    requires explicit `COWABUNGA_ALLOW_INMEMORY=1` PLUS non-empty
+    `COWABUNGA_API_KEY` (never automatic with `COWABUNGA_API_KEY` alone);
+    `test-key` is seeded ONLY in `COWABUNGA_DEV_MODE=1` dev mode (or tests).
+    libSQL env key seeding tags rows `name = 'env-bootstrap'`, revokes prior
+    `env-bootstrap` rows on key rotation, and never overwrites `is_active`
+    on conflict (`COWABUNGA_RESET_BOOTSTRAP_KEY=1` one-shot re-enables only
+    the current env key). Local connections use `busy_timeout` 5s and
+    transactional version-checked migrations. The chart uses local libSQL
+    file `/data/cowabunga.db` on a shared PVC mounted at `/data`.
   - `rust/crates/api/src/bin/migrate.rs` — schema migrations binary.
     Reads `TURSO_URL` and optionally `TURSO_DATABASE_PATH`.
   - `rust/crates/repeater/` — minimal gRPC model backend in Rust
@@ -101,7 +108,11 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
    local-file mode on `/data/cowabunga.db` backed by a persistent volume
    claim mounted at `/data` in both the migration Job and the API
    Deployment (never an emptyDir), with `replicaCount: 1` and `Recreate`
-   strategy for single-writer local file safety.
+   strategy for single-writer local file safety. The migration Job is a Helm
+   `pre-install,pre-upgrade` hook (weight `-5`) so it completes before the API
+   Deployment rolls out; the data PVC is a `pre-install` hook (weight `-10`)
+   so fresh installs bind it before the Job runs. Zarf `onDeploy.after` waits
+   on Deployment `cowabunga-api` `Available` (not on the hook Job).
 6. **Model package layout**: backends read `/data/.model/…`. For
    llama-cpp-python the gguf must be named `model.gguf`; for
    text-embeddings-tiny the ONNX must be `onnx/model.onnx` →
@@ -139,12 +150,32 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
   session behind the `cb_session` cookie and forwarded per user upstream).
   `COWABUNGA_UI_ALLOWED_HOSTS` sets extra allowed Host/Origin hostnames for
   the Host-header check.
-- Model endpoint: API `COWABUNGA_MODEL_BASE_URL` (Zarf var `MODEL_BASE_URL`)
-  must target an OpenAI-compatible HTTP `/v1` endpoint (for
-  `OpenAiCompatBackend` HTTP `/chat/completions`), never pod loopback or a
-  gRPC-only `:50051` model Service. Override `MODEL_BASE_URL` at deploy time
-  to a reachable HTTP endpoint serving `MODEL`
-  (`ThinkingCap-Qwen4-35B-A3B-Q4_K_M` by default).
+- Model endpoints: bundles wire gRPC via Zarf var `GRPC_MODELS` (Helm
+  `api.grpcModels`, env `COWABUNGA_GRPC_MODELS`) in format
+  `name=http://host:port,...` (full `http://` or `https://` URIs required, never
+  bare `host:port`). The `name` key is the public client-facing model ID in
+  `model_registry` and chat `model` requests (`GrpcBackend` channel lookup by
+  `request.model`); keep `MODEL` (`COWABUNGA_MODEL`) and UI `MODEL`
+  (`DEFAULT_MODEL`) equal to that public key. Bundles use public model
+  `ThinkingCap-Qwen4-35B-A3B-Q4_K_M` pointing to
+  `http://llama-cpp-python-model.cowabungaai.svc.cluster.local:50051` (CPU) or
+  `http://vllm-model.cowabunga.svc.cluster.local:50051` (GPU).
+- Optional HTTP model override: Zarf `MODEL_BASE_URL` (Helm `api.modelBaseUrl`,
+  env `COWABUNGA_MODEL_BASE_URL`) defaults to `""` (rendered only when non-empty)
+  for a reachable OpenAI-compatible HTTP `/v1` endpoint used by
+  `OpenAiCompatBackend` HTTP `/chat/completions`. Never point it at a gRPC
+  `:50051` Service or nonexistent placeholder; gRPC-only mode leaves it unset.
+  A name in `COWABUNGA_GRPC_MODELS` owns that model ID (no competing HTTP model
+  or `/ready` HTTP probe is registered for it, even if `MODEL_BASE_URL` is set).
+- Chat guard per-key limits on `/openai/v1/chat/completions`: non-streaming
+  concurrency `COWABUNGA_CHAT_CONCURRENCY_LIMIT` (default `8`), streaming
+  concurrency `COWABUNGA_STREAM_CONCURRENCY_LIMIT` (default `4`, permit held
+  for SSE body lifetime; `0` disables stream cap), sliding-window rate
+  `COWABUNGA_CHAT_RATE_LIMIT` (default `120` per `60`s), and non-streaming
+  timeout `COWABUNGA_NON_STREAM_TIMEOUT_SECS` (default `90`, `0` falls back to
+  `90`).
+- Pre-commit `js-syntax-check` uses the host `node` on `PATH` (`language:
+  system` ignores `default_language_version`) and requires Node.js >= 18.
 - NodePorts: UI on `30080/30081` (node-level; reach patterns documented
   in the podman-machine-k8s skill).
 - Model tooling venv for HF downloads: `.venv-modeltools/`

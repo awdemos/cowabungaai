@@ -1,23 +1,35 @@
 //! HTTP router and middleware wiring.
 //!
-//! Non-streaming chat abuse guard (`abuse-5`): wraps `/openai/v1/chat/completions`
-//! after `auth_middleware` with a per-key rate limit, per-key concurrent
-//! non-streaming limit, server `max_tokens` ceiling, and configurable
-//! non-streaming upstream timeout. Exceeding limits returns HTTP 429 with an
-//! OpenAI error envelope; exceeding the non-streaming timeout aborts the handler
-//! (dropping the upstream HTTP future/socket) and returns HTTP 504.
+//! Chat abuse guard (`abuse-5`, `abuse-new-4`, `sec-r2-2`, `corr-r2-3`, `corr-c-1`):
+//! wraps `/openai/v1/chat/completions` after `auth_middleware` with a per-key
+//! sliding-window rate limiter on all chat POSTs, a per-key non-streaming
+//! concurrency cap, a separate per-key streaming concurrency cap held for the
+//! whole SSE body lifetime, a server `max_tokens` ceiling, and a non-streaming
+//! upstream timeout. Exceeding limits returns HTTP 429 with an OpenAI error
+//! envelope; exceeding the non-streaming timeout aborts the handler (dropping
+//! the upstream HTTP future/socket) and returns HTTP 504.
 //!
-//! Env configuration (all optional):
-//! - `COWABUNGA_CHAT_MAX_TOKENS` (default `32768`, matching schema cap; values
-//!   above schema cap `32768` pass through to handler 400 validation before
-//!   reaching upstream)
-//! - `COWABUNGA_CHAT_CONCURRENCY_LIMIT` (default `8` concurrent non-streaming per key)
-//! - `COWABUNGA_CHAT_RATE_LIMIT` (default `120` requests per window per key; `0` disables)
-//! - `COWABUNGA_CHAT_RATE_WINDOW_SECS` (default `60`)
-//! - `COWABUNGA_NON_STREAM_TIMEOUT_SECS` (default `90`), with optional
-//!   `COWABUNGA_NON_STREAM_TIMEOUT_MS` taking precedence for sub-second settings.
+//! Key semantics:
+//! - `COWABUNGA_CHAT_CONCURRENCY_LIMIT` (default `8`): non-streaming concurrent
+//!   requests per API key. Setting `0` disables ONLY the non-streaming
+//!   concurrency cap and NEVER disables `non_stream_timeout`.
+//! - `COWABUNGA_STREAM_CONCURRENCY_LIMIT` (default `4`; alias
+//!   `COWABUNGA_CHAT_STREAM_CONCURRENCY_LIMIT`): concurrent `stream:true`
+//!   responses per API key. Setting `0` explicitly disables only the stream
+//!   concurrency cap. Permit is held until stream completion or response/body
+//!   drop (client disconnect), then released automatically via RAII.
+//! - `COWABUNGA_NON_STREAM_TIMEOUT_SECS` (default `90`) and optional
+//!   `COWABUNGA_NON_STREAM_TIMEOUT_MS` (takes precedence when > 0): values `0`
+//!   or negative fall back to the default 90s (or valid positive seconds value)
+//!   so `SECS=0` never constructs a zero-duration timeout. `non_stream_timeout`
+//!   applies to non-stream requests only, never to long SSE streams.
+//! - Other env settings: `COWABUNGA_CHAT_MAX_TOKENS` (default `32768`, matching
+//!   schema cap; values above schema cap pass to handler 400 validation before
+//!   upstream), `COWABUNGA_CHAT_RATE_LIMIT` (default `120` per key per sliding
+//!   window on all chat POSTs; `0` disables rate limiter),
+//!   `COWABUNGA_CHAT_RATE_WINDOW_SECS` (default `60`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,14 +37,15 @@ use std::time::{Duration, Instant};
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::auth::{AuthUser, auth_middleware};
@@ -40,12 +53,22 @@ use crate::error::error_response;
 use crate::routes;
 use crate::state::AppState;
 
-const GUARD_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Middleware body byte budget aligned with schema `MAX_PROMPT_CHARS` in
+/// `types/chat.rs` (4 Mi characters). Worst-case JSON string escaping is 6 bytes
+/// per char (`\uXXXX` for control characters): 4,194,304 * 6 = 25,165,824 bytes
+/// (24 MiB) plus message/role/field envelope overhead, which stays comfortably
+/// below 32 MiB. Every prompt accepted by `ChatCompletionRequest::validate()`
+/// fits within this byte budget, and both stream and non-stream paths share
+/// this cap (and axum `DefaultBodyLimit` on the chat route matches it).
+pub const GUARD_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_TRACKED_RATE_KEYS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ChatGuardConfig {
     pub max_tokens_ceiling: i64,
     pub concurrency_limit: usize,
+    pub stream_concurrency_limit: usize,
     pub rate_limit: u32,
     pub rate_window: Duration,
     pub non_stream_timeout: Duration,
@@ -56,6 +79,7 @@ impl Default for ChatGuardConfig {
         Self {
             max_tokens_ceiling: 32768,
             concurrency_limit: 8,
+            stream_concurrency_limit: 4,
             rate_limit: 120,
             rate_window: Duration::from_secs(60),
             non_stream_timeout: Duration::from_secs(90),
@@ -65,30 +89,43 @@ impl Default for ChatGuardConfig {
 
 impl ChatGuardConfig {
     pub fn from_env() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Pure parser used by `from_env` and tests without mutating process env.
+    pub fn from_lookup<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let defaults = Self::default();
+        let default_secs = u32::try_from(defaults.non_stream_timeout.as_secs()).unwrap_or(90);
         let env_i64 = |name: &str, fallback: i64| {
-            env::var(name)
-                .ok()
+            get(name)
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(fallback)
         };
         let env_u32 = |name: &str, fallback: u32| {
-            env::var(name)
-                .ok()
+            get(name)
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .unwrap_or(fallback)
         };
-        let timeout_secs = env_u32(
-            "COWABUNGA_NON_STREAM_TIMEOUT_SECS",
-            u32::try_from(defaults.non_stream_timeout.as_secs()).unwrap_or(90),
-        );
-        let non_stream_timeout = match env::var("COWABUNGA_NON_STREAM_TIMEOUT_MS") {
-            Ok(v) => match v.trim().parse::<u64>() {
-                Ok(ms) if ms > 0 => Duration::from_millis(ms),
-                _ => Duration::from_secs(u64::from(timeout_secs)),
-            },
-            Err(_) => Duration::from_secs(u64::from(timeout_secs)),
+        let timeout_secs = env_u32("COWABUNGA_NON_STREAM_TIMEOUT_SECS", default_secs);
+        let positive_secs = if timeout_secs > 0 {
+            timeout_secs
+        } else {
+            default_secs
         };
+        let non_stream_timeout = match get("COWABUNGA_NON_STREAM_TIMEOUT_MS") {
+            Some(v) => match v.trim().parse::<u64>() {
+                Ok(ms) if ms > 0 => Duration::from_millis(ms),
+                _ => Duration::from_secs(u64::from(positive_secs)),
+            },
+            None => Duration::from_secs(u64::from(positive_secs)),
+        };
+
+        let stream_concurrency_raw = get("COWABUNGA_STREAM_CONCURRENCY_LIMIT")
+            .or_else(|| get("COWABUNGA_CHAT_STREAM_CONCURRENCY_LIMIT"));
+
         Self {
             max_tokens_ceiling: env_i64("COWABUNGA_CHAT_MAX_TOKENS", defaults.max_tokens_ceiling)
                 .max(1),
@@ -97,6 +134,10 @@ impl ChatGuardConfig {
                 i64::try_from(defaults.concurrency_limit).unwrap_or(8),
             )
             .max(0) as usize,
+            stream_concurrency_limit: stream_concurrency_raw
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(i64::try_from(defaults.stream_concurrency_limit).unwrap_or(4))
+                .max(0) as usize,
             rate_limit: env_u32("COWABUNGA_CHAT_RATE_LIMIT", defaults.rate_limit),
             rate_window: Duration::from_secs(u64::from(env_u32(
                 "COWABUNGA_CHAT_RATE_WINDOW_SECS",
@@ -114,8 +155,9 @@ pub struct ChatGuard {
 
 struct ChatGuardInner {
     config: ChatGuardConfig,
-    windows: Mutex<HashMap<String, (Instant, u32)>>,
-    semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    non_stream_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    stream_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl ChatGuard {
@@ -124,7 +166,8 @@ impl ChatGuard {
             inner: Arc::new(ChatGuardInner {
                 config,
                 windows: Mutex::new(HashMap::new()),
-                semaphores: Mutex::new(HashMap::new()),
+                non_stream_semaphores: Mutex::new(HashMap::new()),
+                stream_semaphores: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -136,22 +179,41 @@ impl ChatGuard {
         }
         let now = Instant::now();
         let mut windows = self.inner.windows.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = windows.entry(key.to_string()).or_insert((now, 0));
-        if now.saturating_duration_since(entry.0) >= cfg.rate_window {
-            *entry = (now, 1);
-            return true;
+        if windows.len() > MAX_TRACKED_RATE_KEYS {
+            windows.retain(|_, dq| {
+                dq.iter()
+                    .any(|t| now.saturating_duration_since(*t) < cfg.rate_window)
+            });
         }
-        if entry.1 >= cfg.rate_limit {
+        let dq = windows.entry(key.to_string()).or_default();
+        while dq
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= cfg.rate_window)
+        {
+            dq.pop_front();
+        }
+        if dq.len() >= cfg.rate_limit as usize {
             return false;
         }
-        entry.1 += 1;
+        dq.push_back(now);
         true
     }
 
-    fn semaphore_for(&self, key: &str, limit: usize) -> Arc<Semaphore> {
+    fn non_stream_semaphore_for(&self, key: &str, limit: usize) -> Arc<Semaphore> {
         let mut sems = self
             .inner
-            .semaphores
+            .non_stream_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sems.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(limit)))
+            .clone()
+    }
+
+    fn stream_semaphore_for(&self, key: &str, limit: usize) -> Arc<Semaphore> {
+        let mut sems = self
+            .inner
+            .stream_semaphores
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         sems.entry(key.to_string())
@@ -167,6 +229,15 @@ fn guard_limit_error(message: &str, code: &str) -> Response {
         message,
         Some(json!(code)),
     )
+}
+
+fn wrap_stream_with_permit(resp: &mut Response, permit: OwnedSemaphorePermit) {
+    let old_body = std::mem::replace(resp.body_mut(), Body::empty());
+    let stream = old_body.into_data_stream().map(move |item| {
+        let _permit_guard = &permit;
+        item
+    });
+    *resp.body_mut() = Body::from_stream(stream);
 }
 
 async fn chat_guard_middleware(
@@ -222,40 +293,67 @@ async fn chat_guard_middleware(
         return guard_limit_error("Per-key chat rate limit exceeded", "rate_limit_exceeded");
     }
 
-    let request = Request::from_parts(parts, Body::from(bytes));
+    let mut request = Request::from_parts(parts, Body::from(bytes));
+    DefaultBodyLimit::max(GUARD_BODY_LIMIT_BYTES).apply(&mut request);
 
-    if is_stream || cfg.concurrency_limit == 0 {
-        return next.run(request).await;
+    if is_stream {
+        if cfg.stream_concurrency_limit == 0 {
+            return next.run(request).await;
+        }
+        let semaphore = guard.stream_semaphore_for(&principal, cfg.stream_concurrency_limit);
+        let permit = match semaphore.try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                return guard_limit_error(
+                    "Per-key streaming concurrency limit exceeded",
+                    "stream_concurrency_limit_exceeded",
+                );
+            }
+        };
+        let mut resp = next.run(request).await;
+        if !resp.status().is_success() {
+            return resp;
+        }
+        wrap_stream_with_permit(&mut resp, permit);
+        return resp;
     }
 
-    let semaphore = guard.semaphore_for(&principal, cfg.concurrency_limit);
-    let permit = match semaphore.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return guard_limit_error(
-                "Per-key non-streaming concurrency limit exceeded",
-                "concurrency_limit_exceeded",
-            );
+    let permit = if cfg.concurrency_limit > 0 {
+        let semaphore = guard.non_stream_semaphore_for(&principal, cfg.concurrency_limit);
+        match semaphore.try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return guard_limit_error(
+                    "Per-key non-streaming concurrency limit exceeded",
+                    "concurrency_limit_exceeded",
+                );
+            }
         }
+    } else {
+        None
     };
 
-    let timeout_dur = cfg.non_stream_timeout;
-    let outcome = tokio::time::timeout(timeout_dur, next.run(request)).await;
-    drop(permit);
-    match outcome {
-        Ok(resp) => resp,
-        Err(_) => {
-            tracing::warn!(
-                timeout_ms = timeout_dur.as_millis(),
-                "non-streaming chat completion timed out"
-            );
-            error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "server_error",
-                "Non-streaming completion timed out waiting for upstream",
-                Some(json!("upstream_timeout")),
-            )
+    if cfg.non_stream_timeout > Duration::ZERO {
+        let timeout_dur = cfg.non_stream_timeout;
+        let outcome = tokio::time::timeout(timeout_dur, next.run(request)).await;
+        drop(permit);
+        match outcome {
+            Ok(resp) => resp,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = timeout_dur.as_millis(),
+                    "non-streaming chat completion timed out"
+                );
+                error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "Non-streaming completion timed out waiting for upstream",
+                    Some(json!("upstream_timeout")),
+                )
+            }
         }
+    } else {
+        next.run(request).await
     }
 }
 
@@ -324,4 +422,47 @@ pub fn router_with_chat_config(state: Arc<AppState>, chat_config: ChatGuardConfi
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(pairs: &[(&str, &str)]) -> ChatGuardConfig {
+        ChatGuardConfig::from_lookup(|key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        })
+    }
+
+    #[test]
+    fn non_stream_timeout_zero_falls_back_to_default_90s() {
+        assert_eq!(
+            parse(&[("COWABUNGA_NON_STREAM_TIMEOUT_SECS", "0")]).non_stream_timeout,
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse(&[
+                ("COWABUNGA_NON_STREAM_TIMEOUT_SECS", "0"),
+                ("COWABUNGA_NON_STREAM_TIMEOUT_MS", "0")
+            ])
+            .non_stream_timeout,
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse(&[
+                ("COWABUNGA_NON_STREAM_TIMEOUT_SECS", "0"),
+                ("COWABUNGA_NON_STREAM_TIMEOUT_MS", "250")
+            ])
+            .non_stream_timeout,
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            parse(&[("COWABUNGA_NON_STREAM_TIMEOUT_SECS", "15")]).non_stream_timeout,
+            Duration::from_secs(15)
+        );
+        assert_eq!(parse(&[]).non_stream_timeout, Duration::from_secs(90));
+    }
 }

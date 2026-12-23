@@ -9,5 +9,10 @@ variables:
     gpu_limit: 0
 
 
+  cowabunga-api:
+    model: ThinkingCap-Qwen4-35B-A3B-Q4_K_M
+    model_base_url: ""
+    grpc_models: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M=http://llama-cpp-python-model.cowabungaai.svc.cluster.local:50051"
+
   cowabunga-ui:
     model: ThinkingCap-Qwen4-35B-A3B-Q4_K_M

@@ -1,6 +1,3 @@
-default_language_version:
-  node: "22.14.0"
-
 repos:
   ################
   # GENERAL CHECKS
@@ -185,6 +182,9 @@ repos:
 
   - repo: local
     hooks:
+      # Uses the host node from PATH because language: system ignores
+      # default_language_version. Requires Node.js >= 18 (documented and checked
+      # on CI ubuntu-latest runners and dev workstations).
       - id: js-syntax-check
         name: JS Syntax Check
         language: system
@@ -192,21 +192,24 @@ repos:
         files: \.(js|mjs)$
         pass_filenames: true
 
-      # Workspace-wide cargo fmt --all -- --check currently fails on pre-existing
-      # HEAD formatting diffs; scope to each changed .rs file passed by pre-commit
-      # without recursing into child modules.
+      # Per-file rustfmt checks prost-generated include! stubs under
+      # crates/sdk/src/generated that cargo fmt intentionally skips. Workspace
+      # cargo fmt checks all handwritten Rust files across crates and passes.
       - id: rust-fmt-check
         name: Rust Format Check
         language: system
-        entry: bash -c 'for f in "$@"; do rustfmt --check --edition 2024 --config skip_children=true "$f" || exit 1; done' _
+        entry: bash -c 'cd rust && cargo fmt --all -- --check' _
         files: ^rust/.*\.rs$
-        pass_filenames: true
+        pass_filenames: false
 
       - id: uds-config-vars
         name: UDS Config Variable Override Check
         language: system
         files: 'uds-config\.yaml$'
         pass_filenames: true
+        # .github/config/uds-config.yaml overrides external UDS Core slim-dev
+        # package names, not packages/*/zarf.yaml in this repository.
+        exclude: '^\.github/config/uds-config\.yaml$'
         entry: |
           python3 -c '
           import glob, os, subprocess, sys, yaml
@@ -237,13 +240,30 @@ repos:
                           if os.path.exists(zp):
                               vs, _ = zvars(zp)
                               mapping[item["name"]] = vs
+              mapping_ci = {str(k).lower(): v for k, v in mapping.items()}
               variables = doc.get("variables") or {}
+              if not isinstance(variables, dict):
+                  errors.append(f"{f}: variables must be a mapping")
+                  continue
               for pname, overrides in variables.items():
-                  if pname in mapping and isinstance(overrides, dict):
-                      bad = sorted(str(k) for k in overrides if str(k).lower() not in mapping[pname])
-                      if bad:
-                          errors.append(f"{f}: unknown variable override(s) for {pname}: {chr(44).join(bad)}")
+                  mkey = str(pname).lower()
+                  if mkey not in mapping_ci:
+                      errors.append(f"{f}: unknown package in variables: {pname}")
+                      continue
+                  if not isinstance(overrides, dict):
+                      errors.append(f"{f}: variable overrides for {pname} must be a mapping")
+                      continue
+                  bad = sorted(str(k) for k in overrides if str(k).lower() not in mapping_ci[mkey])
+                  if bad:
+                      errors.append(f"{f}: unknown variable override(s) for {pname}: {chr(44).join(bad)}")
           if errors:
               print("\n".join(errors))
               sys.exit(1)
           '
+
+      - id: chart-config-render-check
+        name: Chart Model and Packaging Render Check
+        language: system
+        entry: python3 .github/scripts/check_model_and_chart_config.py
+        files: ^(packages/(api|ui)/|bundles/|\.github/scripts/check_model_and_chart_config\.py)
+        pass_filenames: false

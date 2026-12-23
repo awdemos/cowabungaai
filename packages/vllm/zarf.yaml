@@ -112,7 +112,7 @@ components:
       # location where locally downloaded model files are located
       - source: ".model/"
         target:
-          namespace: "cowabungaai"
+          namespace: "cowabunga"
           selector: "app=lfai-###ZARF_PKG_TMPL_NAME_OVERRIDE###"
           container: "data-loader"
           # location in the container for injection of the model files

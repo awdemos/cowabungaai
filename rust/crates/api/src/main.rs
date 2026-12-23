@@ -15,27 +15,52 @@
 //!   - Dev mode (`COWABUNGA_DEV_MODE=1`): uses `MemoryStorage` seeded with
 //!     `test-key` plus `COWABUNGA_API_KEY` if also set, with a distinct
 //!     `user_id` principal per key.
-//!   - Non-dev mode with non-empty `COWABUNGA_API_KEY`: uses `MemoryStorage`
-//!     seeded ONLY with `COWABUNGA_API_KEY` (`test-key` returns 401). Ephemeral
-//!     in-memory storage is used for keys/threads; set `TURSO_URL` for durable
-//!     API keys. `COWABUNGA_ALLOW_INMEMORY=1` (or
-//!     `COWABUNGA_ALLOW_MEMORY_STORAGE=1`) is accepted as an explicit opt-in
-//!     marker but never substitutes for a key or dev mode.
-//!   - Non-dev mode without `COWABUNGA_API_KEY`: fails closed with `Err` at
-//!     startup.
+//!   - Non-dev mode requires explicit opt-in `COWABUNGA_ALLOW_INMEMORY=1` (or
+//!     alias `COWABUNGA_ALLOW_MEMORY_STORAGE=1`, `1`/`true` case-insensitive)
+//!     AND non-empty `COWABUNGA_API_KEY` to start ephemeral `MemoryStorage`
+//!     seeded ONLY with `COWABUNGA_API_KEY` (`test-key` returns 401). Never
+//!     automatic with `COWABUNGA_API_KEY` alone.
+//!   - All other non-dev cases fail closed with `Err` at startup naming
+//!     `TURSO_URL` (local file path, `libsql://`, or `https://`), the
+//!     `COWABUNGA_API_KEY` requirement, and `COWABUNGA_ALLOW_INMEMORY=1` or
+//!     `COWABUNGA_DEV_MODE=1` escape hatches.
+//! - libSQL env-bootstrap rows use `name = 'env-bootstrap'`: conflict updates
+//!   never overwrite `is_active` (revocations survive restart). Seeding a new
+//!   `COWABUNGA_API_KEY` revokes prior `env-bootstrap` rows with a different
+//!   `key_hash` (operator-created keys with other names are never revoked).
+//!   Omitting `COWABUNGA_API_KEY` on restart leaves stored keys untouched.
+//!   One-shot operator recovery: `COWABUNGA_RESET_BOOTSTRAP_KEY=1` re-enables
+//!   only the currently configured `COWABUNGA_API_KEY` bootstrap row; unset
+//!   after recovery.
 //!
 //! Model and bind rules:
-//! - Registers `COWABUNGA_MODEL` (default `ThinkingCap-Qwen4-35B-A3B-Q4_K_M`)
-//!   backed by `OpenAiCompatBackend` at `COWABUNGA_MODEL_BASE_URL` (default
-//!   `http://127.0.0.1:8330/v1`), sending `COWABUNGA_UPSTREAM_MODEL` (defaults to
-//!   `COWABUNGA_MODEL`) upstream via model mapping, with `COWABUNGA_MODEL_API_KEY`
-//!   (default `qwen4`).
+//! - `COWABUNGA_MODEL` (default `ThinkingCap-Qwen4-35B-A3B-Q4_K_M`) can be backed
+//!   by an OpenAI-compatible HTTP server at `COWABUNGA_MODEL_BASE_URL` using
+//!   `COWABUNGA_UPSTREAM_MODEL` (defaults to `COWABUNGA_MODEL`) as upstream model
+//!   ID and `COWABUNGA_MODEL_API_KEY` (default `qwen4`), OR by gRPC.
+//! - gRPC endpoints: `COWABUNGA_GRPC_MODELS` in exact format
+//!   `name=http://host:port,...` (comma-separated `name=URI` pairs; URIs must
+//!   start with `http://` or `https://`; bare `host:port` entries are rejected
+//!   with a WARN and skipped) and/or `COWABUNGA_GRPC_MODEL_ENDPOINT` with
+//!   `COWABUNGA_GRPC_MODEL` (default name `llama-cpp-python`). Each `name` is the
+//!   public client-facing model ID registered in `model_registry` and looked up
+//!   in `GrpcBackend` channels by `request.model`.
+//! - Model ownership and HTTP interaction:
+//!   - A name present in valid gRPC config owns that model ID: no competing
+//!     `openai-compat` registry entry, `model_backends` mapping, or `/ready` HTTP
+//!     probe is created for that name (even if `COWABUNGA_MODEL_BASE_URL` is set).
+//!   - If `COWABUNGA_MODEL_BASE_URL` is unset/empty AND valid gRPC models exist,
+//!     pure gRPC-only mode runs with NO loopback HTTP default model or probe.
+//!   - If `COWABUNGA_MODEL_BASE_URL` is unset/empty and no valid gRPC models are
+//!     configured, HTTP model falls back to local default
+//!     `http://127.0.0.1:8330/v1` so local default runs still work.
+//!   - If `COWABUNGA_MODEL_BASE_URL` is explicitly set non-empty and `COWABUNGA_MODEL`
+//!     is not gRPC-owned, HTTP model registers under `COWABUNGA_MODEL` alongside
+//!     any differently named gRPC models.
+//!   - gRPC channels register via bounded non-fatal startup connect and are
+//!     health-probed by `/ready` (`GrpcBackend::health_check`).
 //! - `stub-model` is registered only in dev mode or when `COWABUNGA_ENABLE_STUB`
 //!   is `1`/`true`.
-//! - Optional gRPC models: `COWABUNGA_GRPC_MODELS` (`name=endpoint,...`) and/or
-//!   `COWABUNGA_GRPC_MODEL_ENDPOINT` with `COWABUNGA_GRPC_MODEL` (default model
-//!   name `llama-cpp-python`) register `GrpcBackend` channels with a bounded
-//!   non-fatal startup connect and per-model dispatch through `model_backends`.
 //! - Bind address: `COWABUNGA_BIND` if non-empty, else `0.0.0.0:$PORT` if `PORT`
 //!   is set non-empty, else `0.0.0.0:8080`.
 
@@ -130,6 +155,7 @@ pub(crate) struct StorageEnv {
     pub api_key: Option<String>,
     pub dev_mode: bool,
     pub allow_inmemory: bool,
+    pub reset_bootstrap_key: bool,
 }
 
 impl StorageEnv {
@@ -141,6 +167,9 @@ impl StorageEnv {
             dev_mode,
             allow_inmemory: flag_value(env::var("COWABUNGA_ALLOW_INMEMORY").ok().as_deref())
                 || flag_value(env::var("COWABUNGA_ALLOW_MEMORY_STORAGE").ok().as_deref()),
+            reset_bootstrap_key: flag_value(
+                env::var("COWABUNGA_RESET_BOOTSTRAP_KEY").ok().as_deref(),
+            ),
         }
     }
 }
@@ -185,6 +214,7 @@ async fn seed_libsql_api_key(
     auth_token: Option<&str>,
     remote: bool,
     raw_key: &str,
+    reset_bootstrap: bool,
 ) -> anyhow::Result<()> {
     let db = if remote {
         libsql::Builder::new_remote(url.to_string(), auth_token.unwrap_or("").to_string())
@@ -197,30 +227,57 @@ async fn seed_libsql_api_key(
             .await
             .context("failed to open local libSQL database for API key seeding")?
     };
-    let mut conn = db.connect()?;
-    cowabunga_db::migrations::run_migrations(&mut conn)
-        .await
-        .context("failed to ensure libSQL schema before API key seeding")?;
+    // Schema migrations must already have run (LibsqlStorage::new for local files,
+    // or explicit remote migration init before seeding). Seed only in one tx.
+    let conn = if remote {
+        db.connect()?
+    } else {
+        cowabunga_db::libsql::connect_local(&db)?
+    };
+    let tx = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await?;
 
     let (key_id, user_id, key_hash) = key_material(raw_key);
     let email = format!("{key_id}@api-keys.cowabungaai.local");
-    conn.execute(
-        "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE) ON CONFLICT(id) DO NOTHING",
-        libsql::params![user_id.clone(), email],
-    )
-    .await
-    .context("failed to upsert API key user row")?;
-    conn.execute(
-        "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) \
-         VALUES (?1, ?2, ?3, 'env', TRUE) \
-         ON CONFLICT(id) DO UPDATE SET \
-             user_id = excluded.user_id, key_hash = excluded.key_hash, \
-             name = excluded.name, is_active = TRUE",
-        libsql::params![key_id, user_id, key_hash],
-    )
-    .await
-    .context("failed to upsert hashed API key")?;
-    Ok(())
+    let step: Result<(), libsql::Error> = async {
+        tx.execute(
+            "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE) ON CONFLICT(id) DO NOTHING",
+            libsql::params![user_id.clone(), email],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) \
+             VALUES (?1, ?2, ?3, 'env-bootstrap', TRUE) \
+             ON CONFLICT(id) DO UPDATE SET \
+                 user_id = excluded.user_id, key_hash = excluded.key_hash, \
+                 name = excluded.name",
+            libsql::params![key_id.clone(), user_id, key_hash.clone()],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE api_keys SET is_active = FALSE WHERE name = 'env-bootstrap' AND key_hash != ?1",
+            libsql::params![key_hash],
+        )
+        .await?;
+        if reset_bootstrap {
+            tx.execute(
+                "UPDATE api_keys SET is_active = TRUE WHERE id = ?1 AND name = 'env-bootstrap'",
+                libsql::params![key_id],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    match step {
+        Ok(()) => tx.commit().await.map_err(anyhow::Error::from),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(anyhow::Error::from(e)).context("failed to seed libSQL bootstrap API key")
+        }
+    }
 }
 
 pub(crate) async fn build_storage(cfg: &StorageEnv) -> anyhow::Result<Arc<dyn Storage>> {
@@ -234,7 +291,31 @@ pub(crate) async fn build_storage(cfg: &StorageEnv) -> anyhow::Result<Arc<dyn St
             })
             .await?;
             if let Some(key) = non_empty(cfg.api_key.clone()) {
-                seed_libsql_api_key(url, cfg.turso_auth_token.as_deref(), true, &key).await?;
+                if cfg.reset_bootstrap_key {
+                    tracing::warn!(
+                        "COWABUNGA_RESET_BOOTSTRAP_KEY active: re-enabling current env bootstrap key"
+                    );
+                }
+                // LibsqlStorage::new does not run migrations on remote URLs; run
+                // migration init once here so seeding finds migrated tables.
+                let rdb = libsql::Builder::new_remote(
+                    url.to_string(),
+                    cfg.turso_auth_token.clone().unwrap_or_default(),
+                )
+                .build()
+                .await?;
+                let mut rconn = rdb.connect()?;
+                cowabunga_db::migrations::run_migrations(&mut rconn)
+                    .await
+                    .context("failed to initialize remote libSQL schema before seeding")?;
+                seed_libsql_api_key(
+                    url,
+                    cfg.turso_auth_token.as_deref(),
+                    true,
+                    &key,
+                    cfg.reset_bootstrap_key,
+                )
+                .await?;
             }
             Ok(Arc::new(storage))
         }
@@ -246,7 +327,12 @@ pub(crate) async fn build_storage(cfg: &StorageEnv) -> anyhow::Result<Arc<dyn St
             })
             .await?;
             if let Some(key) = non_empty(cfg.api_key.clone()) {
-                seed_libsql_api_key(url, None, false, &key).await?;
+                if cfg.reset_bootstrap_key {
+                    tracing::warn!(
+                        "COWABUNGA_RESET_BOOTSTRAP_KEY active: re-enabling current env bootstrap key"
+                    );
+                }
+                seed_libsql_api_key(url, None, false, &key, cfg.reset_bootstrap_key).await?;
             }
             Ok(Arc::new(storage))
         }
@@ -265,29 +351,43 @@ pub(crate) async fn build_storage(cfg: &StorageEnv) -> anyhow::Result<Arc<dyn St
                 let storage = build_memory_storage(key.as_deref(), true).await;
                 return Ok(Arc::new(storage));
             }
-            if let Some(key) = non_empty(cfg.api_key.clone()) {
+            let key = non_empty(cfg.api_key.clone());
+            if cfg.allow_inmemory && key.is_some() {
                 tracing::warn!(
-                    "using ephemeral non-dev in-memory storage seeded only with COWABUNGA_API_KEY"
+                    "explicit COWABUNGA_ALLOW_INMEMORY opt-in: using ephemeral non-dev in-memory storage seeded only with COWABUNGA_API_KEY"
                 );
-                let storage = build_memory_storage(Some(&key), false).await;
+                let storage = build_memory_storage(key.as_deref(), false).await;
                 return Ok(Arc::new(storage));
             }
-            if cfg.allow_inmemory {
-                anyhow::bail!(
-                    "fail-closed startup: COWABUNGA_ALLOW_INMEMORY requires a non-empty COWABUNGA_API_KEY outside COWABUNGA_DEV_MODE=1"
-                );
-            }
             anyhow::bail!(
-                "fail-closed startup: no usable TURSO_URL (expected local file path, libsql://, or https://) and COWABUNGA_API_KEY is not set; set COWABUNGA_API_KEY or explicitly enable COWABUNGA_DEV_MODE=1"
+                "fail-closed startup: TURSO_URL is unset or unsupported (expected local file path, libsql://, or https://) and non-dev ephemeral MemoryStorage requires non-empty COWABUNGA_API_KEY plus explicit COWABUNGA_ALLOW_INMEMORY=1; configure TURSO_URL, set COWABUNGA_ALLOW_INMEMORY=1 with COWABUNGA_API_KEY, or set COWABUNGA_DEV_MODE=1 for development"
             )
         }
+    }
+}
+
+pub(crate) fn is_valid_grpc_uri(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn push_grpc_entry(list: &mut Vec<(String, String)>, name: String, url: String) {
+    if !is_valid_grpc_uri(&url) {
+        tracing::warn!(
+            model = %name,
+            url = %url,
+            "rejecting gRPC model URI without http:// or https:// scheme (expected name=http://host:port)"
+        );
+        return;
+    }
+    if !list.iter().any(|(existing, _)| existing == &name) {
+        list.push((name, url));
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModelEnv {
     pub model: String,
-    pub base_url: String,
+    pub base_url: Option<String>,
     pub upstream_model: String,
     pub api_key: Option<String>,
     pub dev_mode: bool,
@@ -297,39 +397,50 @@ pub(crate) struct ModelEnv {
 
 impl ModelEnv {
     pub fn from_env(dev_mode: bool) -> Self {
-        let model = non_empty(env::var("COWABUNGA_MODEL").ok())
+        Self::from_lookup(dev_mode, |key| env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(dev_mode: bool, get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let model = non_empty(get("COWABUNGA_MODEL"))
             .unwrap_or_else(|| "ThinkingCap-Qwen4-35B-A3B-Q4_K_M".to_string());
         let upstream_model =
-            non_empty(env::var("COWABUNGA_UPSTREAM_MODEL").ok()).unwrap_or_else(|| model.clone());
-        let base_url = non_empty(env::var("COWABUNGA_MODEL_BASE_URL").ok())
-            .unwrap_or_else(|| "http://127.0.0.1:8330/v1".to_string());
-        let api_key = Some(
-            non_empty(env::var("COWABUNGA_MODEL_API_KEY").ok())
-                .unwrap_or_else(|| "qwen4".to_string()),
-        );
-        let enable_stub = flag_value(env::var("COWABUNGA_ENABLE_STUB").ok().as_deref());
+            non_empty(get("COWABUNGA_UPSTREAM_MODEL")).unwrap_or_else(|| model.clone());
+        let base_url = non_empty(get("COWABUNGA_MODEL_BASE_URL"));
+        let api_key =
+            Some(non_empty(get("COWABUNGA_MODEL_API_KEY")).unwrap_or_else(|| "qwen4".to_string()));
+        let enable_stub = flag_value(get("COWABUNGA_ENABLE_STUB").as_deref());
 
         let mut grpc_endpoints: Vec<(String, String)> = Vec::new();
-        if let Some(list) = non_empty(env::var("COWABUNGA_GRPC_MODELS").ok()) {
+        if let Some(list) = non_empty(get("COWABUNGA_GRPC_MODELS")) {
             for pair in list.split(',') {
-                if let Some((name, url)) = pair.split_once('=') {
-                    if let (Some(name), Some(url)) = (
-                        non_empty(Some(name.to_string())),
-                        non_empty(Some(url.to_string())),
-                    ) {
-                        if !grpc_endpoints.iter().any(|(existing, _)| existing == &name) {
-                            grpc_endpoints.push((name, url));
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    continue;
+                }
+                match pair.split_once('=') {
+                    Some((name, url)) => {
+                        if let (Some(name), Some(url)) = (
+                            non_empty(Some(name.to_string())),
+                            non_empty(Some(url.to_string())),
+                        ) {
+                            push_grpc_entry(&mut grpc_endpoints, name, url);
+                        } else {
+                            tracing::warn!(entry = %pair, "ignoring gRPC model entry with empty name or URI");
                         }
+                    }
+                    None => {
+                        tracing::warn!(entry = %pair, "ignoring malformed COWABUNGA_GRPC_MODELS entry (expected name=http://host:port)");
                     }
                 }
             }
         }
-        if let Some(url) = non_empty(env::var("COWABUNGA_GRPC_MODEL_ENDPOINT").ok()) {
-            let name = non_empty(env::var("COWABUNGA_GRPC_MODEL").ok())
+        if let Some(url) = non_empty(get("COWABUNGA_GRPC_MODEL_ENDPOINT")) {
+            let name = non_empty(get("COWABUNGA_GRPC_MODEL"))
                 .unwrap_or_else(|| "llama-cpp-python".to_string());
-            if !grpc_endpoints.iter().any(|(existing, _)| existing == &name) {
-                grpc_endpoints.push((name, url));
-            }
+            push_grpc_entry(&mut grpc_endpoints, name, url);
         }
 
         Self {
@@ -346,18 +457,39 @@ impl ModelEnv {
 
 pub(crate) struct ModelSetup {
     pub registry: ModelRegistry,
-    pub default_backend: Arc<OpenAiCompatBackend>,
+    pub default_backend: Option<Arc<OpenAiCompatBackend>>,
     pub per_model: Vec<(String, Arc<dyn Backend>)>,
 }
 
 impl ModelSetup {
     pub fn into_state(self, storage: Arc<dyn Storage>) -> AppState {
-        let mut state =
-            AppState::new(storage, Arc::new(self.registry)).with_backend(self.default_backend);
+        let mut state = AppState::new(storage, Arc::new(self.registry));
+        if let Some(http) = self.default_backend {
+            state = state.with_backend(http);
+        }
         for (model, backend) in self.per_model {
             state = state.with_model_backend(model, backend);
         }
         state
+    }
+}
+
+fn http_base_url_to_register(cfg: &ModelEnv, valid_grpc_names: &[String]) -> Option<String> {
+    match non_empty(cfg.base_url.clone()) {
+        Some(url) => {
+            if valid_grpc_names.iter().any(|n| n == &cfg.model) {
+                None
+            } else {
+                Some(url)
+            }
+        }
+        None => {
+            if valid_grpc_names.is_empty() {
+                Some("http://127.0.0.1:8330/v1".to_string())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -370,24 +502,35 @@ pub(crate) async fn build_model_setup(cfg: &ModelEnv) -> ModelSetup {
         });
     }
 
-    let http_backend = OpenAiCompatBackend::new(
-        cfg.base_url.clone(),
-        cfg.upstream_model.clone(),
-        cfg.api_key.clone(),
-    )
-    .with_model_mapping(cfg.model.clone(), cfg.upstream_model.clone());
-    let http_arc = Arc::new(http_backend);
-    registry.add(Model {
-        name: cfg.model.clone(),
-        backend: "openai-compat".to_string(),
-    });
-    let mut per_model: Vec<(String, Arc<dyn Backend>)> =
-        vec![(cfg.model.clone(), http_arc.clone() as Arc<dyn Backend>)];
+    // Validate gRPC URIs here as well so direct ModelEnv construction cannot
+    // register bare host:port entries or claim model ownership for invalid URIs.
+    let mut valid_grpc: Vec<(String, String)> = Vec::new();
+    for (name, url) in &cfg.grpc_endpoints {
+        push_grpc_entry(&mut valid_grpc, name.clone(), url.clone());
+    }
+    let valid_grpc_names: Vec<String> = valid_grpc.iter().map(|(n, _)| n.clone()).collect();
 
-    if !cfg.grpc_endpoints.is_empty() {
+    let http_base = http_base_url_to_register(cfg, &valid_grpc_names);
+    let http_arc: Option<Arc<OpenAiCompatBackend>> = http_base.map(|base_url| {
+        Arc::new(
+            OpenAiCompatBackend::new(base_url, cfg.upstream_model.clone(), cfg.api_key.clone())
+                .with_model_mapping(cfg.model.clone(), cfg.upstream_model.clone()),
+        )
+    });
+    let mut per_model: Vec<(String, Arc<dyn Backend>)> = Vec::new();
+    if let Some(http) = &http_arc {
+        registry.add(Model {
+            name: cfg.model.clone(),
+            backend: "openai-compat".to_string(),
+        });
+        per_model.push((cfg.model.clone(), http.clone() as Arc<dyn Backend>));
+        tracing::info!(model = %cfg.model, base_url = %http.base_url(), "registered HTTP OpenAI-compatible model");
+    }
+
+    if !valid_grpc.is_empty() {
         let mut grpc = GrpcBackend::new();
         let mut registered_names: Vec<String> = Vec::new();
-        for (name, dst) in &cfg.grpc_endpoints {
+        for (name, dst) in &valid_grpc {
             let endpoint = match dst.parse::<tonic::transport::Endpoint>() {
                 Ok(ep) => ep.connect_timeout(Duration::from_secs(5)),
                 Err(err) => {
@@ -492,6 +635,7 @@ mod tests {
             api_key: api_key.map(str::to_string),
             dev_mode,
             allow_inmemory: false,
+            reset_bootstrap_key: false,
         }
     }
 
@@ -528,10 +672,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_dev_memory_with_custom_key_accepts_custom_and_rejects_test_key() {
-        let storage = build_storage(&storage_env(None, Some("custom-secret"), false))
-            .await
-            .expect("memory fallback with env key must succeed");
+    async fn non_dev_memory_with_custom_key_requires_allow_inmemory_opt_in() {
+        let mut cfg = storage_env(None, Some("custom-secret"), false);
+        let err = match build_storage(&cfg).await {
+            Ok(_) => panic!("non-dev memory fallback must fail closed without opt-in"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("TURSO_URL") && msg.contains("COWABUNGA_ALLOW_INMEMORY"));
+
+        cfg.allow_inmemory = true;
+        let storage = build_storage(&cfg).await.unwrap_or_else(|e| {
+            panic!("explicit allow_inmemory opt-in with key must succeed: {e}")
+        });
         let app = memory_test_router(storage);
         assert_eq!(
             get_status(&app, "/openai/v1/models", Some("custom-secret")).await,
@@ -548,11 +701,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_dev_http_turso_url_never_becomes_local_file_and_rejects_test_key() {
+    async fn non_dev_http_turso_url_fails_closed_unless_opted_in_and_never_local_file() {
         let url = "http://turso.cowabungaai.svc.cluster.local:8080";
-        let storage = build_storage(&storage_env(Some(url), Some("custom-only"), false))
+        let mut cfg = storage_env(Some(url), Some("custom-only"), false);
+        assert!(build_storage(&cfg).await.is_err());
+
+        cfg.allow_inmemory = true;
+        let storage = build_storage(&cfg)
             .await
-            .expect("http TURSO_URL with env key uses memory fallback");
+            .unwrap_or_else(|e| panic!("http TURSO_URL with opt-in uses memory storage: {e}"));
         let app = memory_test_router(storage);
         assert_eq!(
             get_status(&app, "/openai/v1/models", Some("custom-only")).await,
@@ -564,29 +721,50 @@ mod tests {
         );
         assert!(!std::path::Path::new(url).exists());
         assert!(!std::path::Path::new("http:").exists());
-
-        let err = build_storage(&storage_env(Some(url), None, false)).await;
-        assert!(
-            err.is_err(),
-            "http TURSO_URL without env key must fail closed"
-        );
     }
 
     #[tokio::test]
-    async fn non_dev_without_key_or_usable_storage_fails_closed() {
-        assert!(
-            build_storage(&storage_env(None, None, false))
-                .await
-                .is_err()
-        );
+    async fn non_dev_memory_opt_in_matrix_for_unset_and_http_turso_url() {
+        let http_url = Some("http://turso.cowabungaai.svc.cluster.local:8080");
+        for turso_url in [None, http_url] {
+            for allow_inmemory in [false, true] {
+                for api_key in [None, Some("matrix-key")] {
+                    let mut cfg = storage_env(turso_url, api_key, false);
+                    cfg.allow_inmemory = allow_inmemory;
+                    let result = build_storage(&cfg).await;
+                    if allow_inmemory && api_key.is_some() {
+                        let storage = result
+                            .unwrap_or_else(|e| panic!("only (true, Some(key)) may succeed: {e}"));
+                        let app = memory_test_router(storage);
+                        assert_eq!(
+                            get_status(&app, "/openai/v1/models", api_key).await,
+                            StatusCode::OK
+                        );
+                        assert_eq!(
+                            get_status(&app, "/openai/v1/models", Some("test-key")).await,
+                            StatusCode::UNAUTHORIZED
+                        );
+                    } else {
+                        let err = match result {
+                            Ok(_) => panic!("other combinations must fail closed"),
+                            Err(e) => e,
+                        };
+                        let msg = err.to_string();
+                        assert!(msg.contains("TURSO_URL"), "error: {msg}");
+                        assert!(msg.contains("COWABUNGA_ALLOW_INMEMORY"), "error: {msg}");
+                    }
+                }
+            }
+        }
+        assert!(flag_value(Some("1")));
+        assert!(flag_value(Some("TRUE")));
+        assert!(!flag_value(Some("0")));
+        assert!(!flag_value(None));
         assert!(
             build_storage(&storage_env(None, Some("   "), false))
                 .await
                 .is_err()
         );
-        let mut cfg = storage_env(None, None, false);
-        cfg.allow_inmemory = true;
-        assert!(build_storage(&cfg).await.is_err());
     }
 
     #[tokio::test]
@@ -652,13 +830,26 @@ mod tests {
     #[tokio::test]
     async fn libsql_two_seeded_keys_enforce_distinct_users_and_thread_bola() {
         let path = temp_db_path("bola");
-        let first = build_storage(&storage_env(Some(&path), Some("libsql-key-a"), false))
+        let storage = build_storage(&storage_env(Some(&path), Some("libsql-key-a"), false))
             .await
             .unwrap();
-        let storage = build_storage(&storage_env(Some(&path), Some("libsql-key-b"), false))
-            .await
-            .unwrap();
-        drop(first);
+
+        // Operator-created key B (not env-bootstrap tagged) coexists with A.
+        let (key_id_b, user_b, hash_b) = key_material("libsql-key-b");
+        let db = libsql::Builder::new_local(&path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE)",
+            libsql::params![user_b.clone(), format!("{key_id_b}@operator.local")],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) VALUES (?1, ?2, ?3, 'operator-key', TRUE)",
+            libsql::params![key_id_b, user_b, hash_b],
+        )
+        .await
+        .unwrap();
 
         let rec_a = storage.get_api_key("libsql-key-a").await.unwrap();
         let rec_b = storage.get_api_key("libsql-key-b").await.unwrap();
@@ -704,11 +895,132 @@ mod tests {
         remove_db_files(&path);
     }
 
+    async fn query_is_active(path: &str, raw_key: &str) -> i64 {
+        let (_, _, hash) = key_material(raw_key);
+        let db = libsql::Builder::new_local(path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT is_active FROM api_keys WHERE key_hash = ?1",
+                libsql::params![hash],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("key row exists");
+        {
+            let active: i64 = row.get(0).unwrap();
+            active
+        }
+    }
+
+    async fn insert_operator_key(path: &str, raw_key: &str) {
+        let (key_id, user_id, hash) = key_material(raw_key);
+        let db = libsql::Builder::new_local(path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, email, is_active) VALUES (?1, ?2, TRUE)",
+            libsql::params![user_id.clone(), format!("{key_id}@operator.local")],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_keys (id, user_id, key_hash, name, is_active) VALUES (?1, ?2, ?3, 'operator-key', TRUE)",
+            libsql::params![key_id, user_id, hash],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn libsql_bootstrap_rotation_revocation_persistence_and_reset() {
+        let path = temp_db_path("rotation");
+        let k1 = "bootstrap-key-K1";
+        let k2 = "bootstrap-key-K2";
+
+        // Step 1: boot with K1 -> K1 200.
+        let s1 = build_storage(&storage_env(Some(&path), Some(k1), false))
+            .await
+            .unwrap();
+        let app1 = memory_test_router(s1);
+        assert_eq!(
+            get_status(&app1, "/openai/v1/models", Some(k1)).await,
+            StatusCode::OK
+        );
+        drop(app1);
+
+        insert_operator_key(&path, "operator-owned-key").await;
+
+        // Step 2: restart with K2 -> K2 200, rotated-out K1 401 and is_active=0.
+        let s2 = build_storage(&storage_env(Some(&path), Some(k2), false))
+            .await
+            .unwrap();
+        let app2 = memory_test_router(s2);
+        assert_eq!(
+            get_status(&app2, "/openai/v1/models", Some(k2)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_status(&app2, "/openai/v1/models", Some(k1)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // Operator-owned key never deactivated by stale bootstrap revocation.
+        assert_eq!(
+            get_status(&app2, "/openai/v1/models", Some("operator-owned-key")).await,
+            StatusCode::OK
+        );
+        drop(app2);
+        assert_eq!(query_is_active(&path, k1).await, 0);
+
+        // Step 3: revoke K2 manually -> restart with same env K2 stays 401 / is_active 0.
+        {
+            let (_, _, k2_hash) = key_material(k2);
+            let db = libsql::Builder::new_local(&path).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE api_keys SET is_active = FALSE WHERE key_hash = ?1",
+                libsql::params![k2_hash],
+            )
+            .await
+            .unwrap();
+        }
+        let s3 = build_storage(&storage_env(Some(&path), Some(k2), false))
+            .await
+            .unwrap();
+        let app3 = memory_test_router(s3);
+        assert_eq!(
+            get_status(&app3, "/openai/v1/models", Some(k2)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(query_is_active(&path, k2).await, 0);
+        drop(app3);
+
+        // Documented one-shot reset override re-enables ONLY current K2.
+        let mut reset_cfg = storage_env(Some(&path), Some(k2), false);
+        reset_cfg.reset_bootstrap_key = true;
+        let s4 = build_storage(&reset_cfg).await.unwrap();
+        let app4 = memory_test_router(s4);
+        assert_eq!(
+            get_status(&app4, "/openai/v1/models", Some(k2)).await,
+            StatusCode::OK
+        );
+        assert_eq!(query_is_active(&path, k2).await, 1);
+        assert_eq!(
+            get_status(&app4, "/openai/v1/models", Some(k1)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get_status(&app4, "/openai/v1/models", Some("operator-owned-key")).await,
+            StatusCode::OK
+        );
+        drop(app4);
+        remove_db_files(&path);
+    }
+
     #[tokio::test]
     async fn model_setup_non_dev_excludes_stub_and_maps_upstream_model() {
         let cfg = ModelEnv {
             model: "public-alias".to_string(),
-            base_url: "http://127.0.0.1:59999/v1".to_string(),
+            base_url: Some("http://127.0.0.1:59999/v1".to_string()),
             upstream_model: "upstream-model-id".to_string(),
             api_key: Some("qwen4".to_string()),
             dev_mode: false,
@@ -740,12 +1052,15 @@ mod tests {
             stream_options: None,
             extra: Default::default(),
         };
-        let body = setup.default_backend.build_body(&request, false);
+        let body = setup
+            .default_backend
+            .as_ref()
+            .unwrap()
+            .build_body(&request, false);
         assert_eq!(body["model"], json!("upstream-model-id"));
 
-        let storage = build_storage(&storage_env(None, Some("env-only"), false))
-            .await
-            .unwrap();
+        let storage =
+            Arc::new(build_memory_storage(Some("env-only"), false).await) as Arc<dyn Storage>;
         let state = setup.into_state(storage);
         assert!(state.model_backends.contains_key("public-alias"));
         let app = router(Arc::new(state));
@@ -780,7 +1095,7 @@ mod tests {
 
         let cfg = ModelEnv {
             model: "http-model".to_string(),
-            base_url: "http://127.0.0.1:59999/v1".to_string(),
+            base_url: Some("http://127.0.0.1:59999/v1".to_string()),
             upstream_model: "http-model".to_string(),
             api_key: Some("qwen4".to_string()),
             dev_mode: false,
@@ -791,9 +1106,8 @@ mod tests {
         assert!(setup.registry.get("grpc-model").is_some());
         assert_eq!(setup.registry.get("grpc-model").unwrap().backend, "grpc");
 
-        let storage = build_storage(&storage_env(None, Some("grpc-key"), false))
-            .await
-            .unwrap();
+        let storage =
+            Arc::new(build_memory_storage(Some("grpc-key"), false).await) as Arc<dyn Storage>;
         let app = router(Arc::new(setup.into_state(storage)));
 
         let (st, body) = post_json(
@@ -829,5 +1143,264 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert!(err_body["error"]["message"].is_string());
+    }
+
+    async fn start_repeater_handle() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let handle = tokio::spawn(async move {
+            let _ = cowabunga_repeater::serve(addr).await;
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        (addr, handle)
+    }
+
+    async fn router_for_setup(setup: ModelSetup, bearer_key: &str) -> axum::Router {
+        let storage =
+            Arc::new(build_memory_storage(Some(bearer_key), false).await) as Arc<dyn Storage>;
+        router(std::sync::Arc::new(setup.into_state(storage)))
+    }
+
+    async fn http_get_status(app: &axum::Router, path: &str) -> (StatusCode, Value) {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = resp.status();
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn ops2_a_grpc_name_matching_cowabunga_model_owns_name_and_ready_200() {
+        let (addr, server) = start_repeater_handle().await;
+        let model_name = "ThinkingCap-Qwen4-35B-A3B-Q4_K_M";
+        let cfg = ModelEnv::from_lookup(false, |k| match k {
+            "COWABUNGA_MODEL" => Some(model_name.to_string()),
+            "COWABUNGA_MODEL_BASE_URL" => Some("http://127.0.0.1:1/v1".to_string()),
+            "COWABUNGA_GRPC_MODELS" => Some(format!("{model_name}=http://{addr}")),
+            _ => None,
+        });
+        let setup = build_model_setup(&cfg).await;
+        assert_eq!(
+            setup.registry.len(),
+            1,
+            "only one registry entry for gRPC-owned name"
+        );
+        assert_eq!(setup.registry.get(model_name).unwrap().backend, "grpc");
+        assert!(
+            setup.default_backend.is_none(),
+            "no HTTP default backend created for gRPC-owned name"
+        );
+        assert_eq!(setup.per_model.len(), 1);
+
+        let app = router_for_setup(setup, "grpc-bearer").await;
+        let (st, body) = http_get_status(&app, "/ready").await;
+        assert_eq!(st, StatusCode::OK, "ready body: {body}");
+        assert_eq!(body["checks"]["models"], json!(true));
+
+        let (st_chat, chat_body) = post_json(
+            &app,
+            "/openai/v1/chat/completions",
+            "grpc-bearer",
+            json!({
+                "model": model_name,
+                "messages": [{"role": "user", "content": "ping gRPC owner"}],
+                "stream": false,
+                "max_tokens": 16
+            }),
+        )
+        .await;
+        assert_eq!(st_chat, StatusCode::OK, "chat body: {chat_body}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ops2_b_pure_grpc_distinct_name_no_loopback_and_ready_503_when_stopped() {
+        let (addr, server) = start_repeater_handle().await;
+        // Distinct gRPC model name, COWABUNGA_MODEL_BASE_URL unset -> pure gRPC only.
+        let cfg = ModelEnv::from_lookup(false, |k| match k {
+            "COWABUNGA_GRPC_MODELS" => Some(format!("grpc-only-model=http://{addr}")),
+            _ => None,
+        });
+        assert!(cfg.base_url.is_none());
+        let setup = build_model_setup(&cfg).await;
+        assert_eq!(setup.registry.len(), 1);
+        assert_eq!(
+            setup.registry.get("grpc-only-model").unwrap().backend,
+            "grpc"
+        );
+        assert!(
+            setup
+                .registry
+                .get("ThinkingCap-Qwen4-35B-A3B-Q4_K_M")
+                .is_none()
+        );
+        assert!(setup.default_backend.is_none());
+
+        let app = router_for_setup(setup, "grpc-bearer").await;
+        let (st, _) = http_get_status(&app, "/ready").await;
+        assert_eq!(st, StatusCode::OK);
+        let (st_chat, _) = post_json(
+            &app,
+            "/openai/v1/chat/completions",
+            "grpc-bearer",
+            json!({
+                "model": "grpc-only-model",
+                "messages": [{"role": "user", "content": "hello repeater"}],
+                "stream": false
+            }),
+        )
+        .await;
+        assert_eq!(st_chat, StatusCode::OK);
+
+        // Also verify when COWABUNGA_MODEL itself is the gRPC name and MODEL_BASE_URL unset.
+        let (addr2, server2) = start_repeater_handle().await;
+        let cfg_default_model = ModelEnv::from_lookup(false, |k| match k {
+            "COWABUNGA_GRPC_MODELS" => Some(format!("default-grpc=http://{addr2}")),
+            "COWABUNGA_MODEL" => Some("default-grpc".to_string()),
+            _ => None,
+        });
+        let setup2 = build_model_setup(&cfg_default_model).await;
+        assert!(setup2.default_backend.is_none());
+        let app2 = router_for_setup(setup2, "grpc-bearer").await;
+        assert_eq!(http_get_status(&app2, "/ready").await.0, StatusCode::OK);
+        let (st_default_chat, _) = post_json(
+            &app2,
+            "/openai/v1/chat/completions",
+            "grpc-bearer",
+            json!({
+                "model": "default-grpc",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            }),
+        )
+        .await;
+        assert_eq!(st_default_chat, StatusCode::OK);
+        server2.abort();
+
+        // Stop gRPC server -> /ready flips to 503 on gRPC health check (not loopback HTTP).
+        server.abort();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let (st_down, body_down) = http_get_status(&app, "/ready").await;
+        assert_eq!(
+            st_down,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "body: {body_down}"
+        );
+        assert_eq!(body_down["checks"]["models"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn ops2_c_and_d_bare_host_port_rejected_http_unreachable_503_and_fallback() {
+        // (c) bare host:port without scheme rejected with no gRPC registration.
+        let parsed = ModelEnv::from_lookup(false, |k| {
+            match k {
+            "COWABUNGA_GRPC_MODELS" => Some(
+                "bare-model=127.0.0.1:15051,https-model=https://127.0.0.1:2,http-model=http://127.0.0.1:3,badentry"
+                    .to_string(),
+            ),
+            "COWABUNGA_GRPC_MODEL_ENDPOINT" => Some("10.0.0.1:50051".to_string()),
+            _ => None,
+        }
+        });
+        let names: Vec<&str> = parsed
+            .grpc_endpoints
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(names, vec!["https-model", "http-model"]);
+
+        // Direct ModelEnv with bare gRPC entry: build_model_setup also skips it.
+        let direct_bare = ModelEnv {
+            model: "http-main".to_string(),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            upstream_model: "http-main".to_string(),
+            api_key: None,
+            dev_mode: false,
+            enable_stub: false,
+            grpc_endpoints: vec![("bare-direct".to_string(), "127.0.0.1:15051".to_string())],
+        };
+        let setup_bare = build_model_setup(&direct_bare).await;
+        assert!(setup_bare.registry.get("bare-direct").is_none());
+        assert_eq!(
+            setup_bare.registry.get("http-main").unwrap().backend,
+            "openai-compat"
+        );
+
+        // (d) HTTP-only config with unreachable MODEL_BASE_URL yields /ready 503.
+        let app_http = router_for_setup(setup_bare, "http-bearer").await;
+        let (st_ready, body_ready) = http_get_status(&app_http, "/ready").await;
+        assert_eq!(st_ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_ready["checks"]["models"], json!(false));
+
+        // Unset base_url AND no valid gRPC -> loopback default preserved.
+        let local_default = ModelEnv {
+            model: "local-model".to_string(),
+            base_url: None,
+            upstream_model: "local-model".to_string(),
+            api_key: Some("qwen4".to_string()),
+            dev_mode: false,
+            enable_stub: false,
+            grpc_endpoints: Vec::new(),
+        };
+        let setup_local = build_model_setup(&local_default).await;
+        assert_eq!(
+            setup_local.default_backend.as_ref().unwrap().base_url(),
+            "http://127.0.0.1:8330/v1"
+        );
+        assert_eq!(
+            setup_local.registry.get("local-model").unwrap().backend,
+            "openai-compat"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_seed_libsql_api_key_after_migration_is_atomic_idempotent() {
+        let path = temp_db_path("seed-race");
+        let s = LibsqlStorage::new(LibsqlConfig {
+            url: path.clone(),
+            auth_token: None,
+        })
+        .await
+        .unwrap();
+        drop(s);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = path.clone();
+            handles.push(tokio::spawn(async move {
+                seed_libsql_api_key(&p, None, false, "shared-env-key", false).await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().expect("concurrent seeding must not fail");
+        }
+
+        let reopened = LibsqlStorage::new(LibsqlConfig {
+            url: path.clone(),
+            auth_token: None,
+        })
+        .await
+        .unwrap();
+        assert!(reopened.get_api_key("shared-env-key").await.is_ok());
+        drop(reopened);
+
+        let db = libsql::Builder::new_local(&path).build().await.unwrap();
+        let conn = cowabunga_db::libsql::connect_local(&db).unwrap();
+        let (_, _, hash) = key_material("shared-env-key");
+        let mut rows = conn
+            .query(
+                "SELECT count(*) FROM api_keys WHERE key_hash = ?1",
+                libsql::params![hash],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let count: i64 = row.get(0).unwrap();
+        assert_eq!(count, 1);
+        remove_db_files(&path);
     }
 }

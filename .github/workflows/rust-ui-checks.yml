@@ -23,21 +23,15 @@ jobs:
           rustup toolchain install 1.85 --profile minimal --component rustfmt,clippy
 
       - name: JS syntax check (ESM)
+        # Intentionally uses GitHub runner host node (>= 18), matching the pre-commit language: system hook.
         run: |
           while IFS= read -r f; do
             node --input-type=module --check < "$f"
           done < <(git ls-files '*.js' '*.mjs')
 
-      - name: Rust format check (changed .rs files)
-        run: |
-          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-          FILES=""
-          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            FILES=$(git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- 'rust/*.rs')
-          fi
-          for f in $FILES; do
-            rustfmt --check --edition 2024 --config skip_children=true "$f"
-          done
+      - name: Rust format check (workspace cargo fmt)
+        working-directory: rust
+        run: cargo +1.85 fmt --all -- --check
 
       - name: Rust clippy
         working-directory: rust
@@ -65,7 +59,9 @@ jobs:
       - name: Run local pre-commit gates
         run: |
           pre-commit run js-syntax-check --all-files
+          pre-commit run rust-fmt-check --all-files
           pre-commit run uds-config-vars --all-files
+          pre-commit run chart-config-render-check --all-files
           pre-commit run download-zarf-schema --all-files
           pre-commit run download-uds-schema --all-files
           pre-commit run download-tasks-schema --all-files
@@ -75,38 +71,4 @@ jobs:
         run: |
           helm lint packages/ui/chart
           helm lint packages/api/chart
-          python3 - <<'EOF'
-          import subprocess, yaml
-
-          def render(chart, extra=()):
-              out = subprocess.check_output(["helm", "template", "cowabunga", chart, "-n", "cowabungaai", *extra], text=True)
-              assert "<no value>" not in out
-              assert "test-key" not in out
-              return list(yaml.safe_load_all(out))
-
-          for extra, expected in [((), "Always"), (("--set", "image.pullPolicy=Never"), "Never")]:
-              docs = render("packages/ui/chart", extra)
-              dep = next(d for d in docs if d and d.get("kind") == "Deployment")
-              svc = next(d for d in docs if d and d.get("kind") == "Service")
-              c = next(x for x in dep["spec"]["template"]["spec"]["containers"] if x["name"].endswith("container"))
-              assert c["imagePullPolicy"] == expected
-              port = c["ports"][0]["containerPort"]
-              assert svc["spec"]["ports"][0]["port"] == port
-              assert svc["spec"]["ports"][0]["targetPort"] == port
-              env = {e["name"]: e for e in c["env"]}
-              assert env["COWABUNGA_UI_BIND"]["value"] == f"0.0.0.0:{port}"
-              assert "valueFrom" in env["OPENAI_API_KEY"] and "value" not in env["OPENAI_API_KEY"]
-              assert c["livenessProbe"]["httpGet"]["path"] == "/healthz"
-              assert c["readinessProbe"]["httpGet"]["path"] == "/healthz"
-              assert svc["metadata"]["annotations"]["zarf.dev/connect-url"] == "/"
-
-          docs = render("packages/api/chart")
-          dep = next(d for d in docs if d and d.get("kind") == "Deployment")
-          svc = next(d for d in docs if d and d.get("kind") == "Service")
-          c = next(x for x in dep["spec"]["template"]["spec"]["containers"] if x["name"].endswith("container"))
-          assert c["livenessProbe"]["httpGet"]["path"] == "/healthz"
-          assert c["readinessProbe"]["httpGet"]["path"] == "/ready"
-          env = {e["name"]: e for e in c["env"]}
-          assert "valueFrom" in env["COWABUNGA_API_KEY"] and "value" not in env["COWABUNGA_API_KEY"]
-          assert svc["metadata"]["annotations"]["zarf.dev/connect-url"] == "/healthz"
-          EOF
+          python3 .github/scripts/check_model_and_chart_config.py

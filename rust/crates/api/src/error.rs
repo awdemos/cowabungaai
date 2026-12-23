@@ -76,7 +76,7 @@ impl ApiError {
                 error_body(
                     format!("Model '{name}' is not available"),
                     "invalid_request_error",
-                    None,
+                    Some(json!("model_not_found")),
                 ),
             ),
             ApiError::InvalidRequest(msg) => (
@@ -160,7 +160,10 @@ fn clean_tonic_message(msg: &str) -> String {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, body) = self.status_and_body();
+        let (status, mut body) = self.status_and_body();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            body.error.r#type = "rate_limit_error";
+        }
         (status, Json(body)).into_response()
     }
 }
@@ -170,6 +173,7 @@ fn clean_error_type(error_type: &str) -> &'static str {
         "invalid_request_error" => "invalid_request_error",
         "authentication_error" => "authentication_error",
         "not_found_error" => "not_found_error",
+        "rate_limit_error" => "rate_limit_error",
         _ => "server_error",
     }
 }
@@ -219,7 +223,12 @@ pub fn error_response(
     message: impl Into<String>,
     code: Option<Value>,
 ) -> Response {
-    (status, Json(error_envelope(message, error_type, code))).into_response()
+    let resolved_type = if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else {
+        error_type
+    };
+    (status, Json(error_envelope(message, resolved_type, code))).into_response()
 }
 
 /// Public helper returning a 404 OpenAI error envelope response.
@@ -267,6 +276,20 @@ pub fn upstream_http_error(status: StatusCode, body_text: &str) -> ApiError {
             .and_then(|e| e.get("code"))
             .and_then(|c| if c.is_null() { None } else { Some(c.clone()) })
     });
+    let upstream_error_type = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("type"))
+        .and_then(|t| t.as_str())
+        .filter(|t| {
+            matches!(
+                *t,
+                "invalid_request_error"
+                    | "authentication_error"
+                    | "rate_limit_error"
+                    | "not_found_error"
+            )
+        });
 
     let message = match upstream_message {
         Some(msg) => msg.chars().take(1000).collect::<String>(),
@@ -289,16 +312,22 @@ pub fn upstream_http_error(status: StatusCode, body_text: &str) -> ApiError {
         }
     };
 
-    let (client_status, error_type) = match status.as_u16() {
+    let (client_status, fallback_type): (StatusCode, &'static str) = match status.as_u16() {
         400 => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        401 => (StatusCode::UNAUTHORIZED, "authentication_error"),
         404 => (StatusCode::NOT_FOUND, "invalid_request_error"),
         413 => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error"),
         422 => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        429 => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         s if (400..500).contains(&s) => (
             StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_REQUEST),
             "invalid_request_error",
         ),
         _ => (StatusCode::BAD_GATEWAY, "server_error"),
+    };
+    let error_type = match upstream_error_type {
+        Some(t) => clean_error_type(t),
+        None => fallback_type,
     };
 
     ApiError::Upstream {

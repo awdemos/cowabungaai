@@ -295,7 +295,7 @@ silent-deploy-turso-package:
 silent-deploy-api-package:
 	@echo "Starting API deployment..."
 	@mkdir -p .logs
-	@uds zarf package deploy packages/api/zarf-package-cowabunga-api-${ARCH}-${LOCAL_VERSION}.tar.zst ${ZARF_FLAGS} --confirm > .logs/deploy-api.log 2>&1
+	@uds zarf package deploy packages/api/zarf-package-cowabunga-api-${ARCH}-${LOCAL_VERSION}-*.tar.zst ${ZARF_FLAGS} --confirm > .logs/deploy-api.log 2>&1
 	@echo "API deployment completed"
 
 silent-deploy-ui-package:

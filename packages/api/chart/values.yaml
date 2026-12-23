@@ -20,8 +20,17 @@ api:
     existingSecret: "api-auth"
     secretKey: "token"
 
+  # Optional OpenAI-compatible HTTP base URL (/v1) override; empty means pure gRPC
+  # mode when grpcModels is set. Rendered explicitly in deployment.yaml when set.
+  modelBaseUrl: ""
+
+  # Comma-separated gRPC model map "name=http://host:port,...". Public key names
+  # must equal COWABUNGA_MODEL / client-facing chat model IDs. Rendered explicitly.
+  grpcModels: ""
+
   # COWABUNGA_BIND and PORT are rendered from api.service.port; COWABUNGA_API_KEY
   # is rendered from api.auth. Local libSQL file lives on the shared data PVC.
+  # Keep env names identical across values.yaml and values/*.yaml overrides.
   env:
     - name: COWABUNGA_LOG_LEVEL
       value: "INFO"
@@ -47,10 +56,6 @@ api:
           optional: true
     - name: COWABUNGA_MODEL
       value: "ThinkingCap-Qwen4-35B-A3B-Q4_K_M"
-    # OpenAiCompatBackend speaks OpenAI HTTP (POST {base}/chat/completions),
-    # not gRPC :50051. Point this at an OpenAI-compatible HTTP /v1 endpoint.
-    - name: COWABUNGA_MODEL_BASE_URL
-      value: "http://openai-model-gateway.cowabungaai.svc.cluster.local:8080/v1"
 
   service:
     port: 8080

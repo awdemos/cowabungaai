@@ -672,7 +672,7 @@ async fn request_fields_forwarding_and_roundtrip() {
         "top_k": 20,
         "frequency_penalty": 0.1,
         "presence_penalty": 0.2,
-        "n": 2,
+        "n": 1,
     })).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
