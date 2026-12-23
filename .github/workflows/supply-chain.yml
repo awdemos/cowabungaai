@@ -114,6 +114,40 @@ jobs:
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "image_ref=$IMG@$DIGEST" >> "$GITHUB_OUTPUT"
 
+      - name: Smoke test pushed API and UI images before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "${{ steps.build_api.outputs.image_ref }}"
+          docker run -d --name p6-api-smoke -p 127.0.0.1:18080:8080 -e COWABUNGA_DEV_MODE=1 -e COWABUNGA_BIND=0.0.0.0:8080 "${{ steps.build_api.outputs.image_ref }}"
+          ok_api=0
+          for i in $(seq 1 30); do
+            if curl -fsS -m 3 http://127.0.0.1:18080/healthz >/dev/null 2>&1; then ok_api=1; break; fi
+            sleep 1
+          done
+          if [ "$ok_api" != "1" ]; then
+            docker logs p6-api-smoke >&2 || true
+            docker rm -f p6-api-smoke >/dev/null 2>&1 || true
+            echo "API image failed smoke check before signing" >&2
+            exit 1
+          fi
+          docker rm -f p6-api-smoke >/dev/null 2>&1 || true
+
+          docker pull "${{ steps.build_ui.outputs.image_ref }}"
+          docker run -d --name p6-ui-smoke -p 127.0.0.1:13000:3000 -e COWABUNGA_UI_BIND=0.0.0.0:3000 -e COWABUNGA_API_BASE_URL=http://127.0.0.1:9 "${{ steps.build_ui.outputs.image_ref }}"
+          ok_ui=0
+          for i in $(seq 1 30); do
+            if curl -fsS -m 3 http://127.0.0.1:13000/healthz >/dev/null 2>&1; then ok_ui=1; break; fi
+            sleep 1
+          done
+          if [ "$ok_ui" != "1" ]; then
+            docker logs p6-ui-smoke >&2 || true
+            docker rm -f p6-ui-smoke >/dev/null 2>&1 || true
+            echo "UI image failed smoke check before signing" >&2
+            exit 1
+          fi
+          docker rm -f p6-ui-smoke >/dev/null 2>&1 || true
+
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
