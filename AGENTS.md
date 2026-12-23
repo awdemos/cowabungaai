@@ -67,8 +67,8 @@ copied pre-owned from builder because runtime has no shell). `packages/turso/Doc
 `cgr.dev/chainguard/python:latest` pinned by digest with stdlib-only `packages/turso/api.py` (`http.server` +
 `sqlite3`, no FastAPI/pip/bash/sqlite3 CLI; `scripts/init-db.sh` removed; handles SIGTERM via `os._exit(0)` as PID 1).
 Turso migration job and `zarf.yaml` use pinned `cgr.dev/chainguard/curl:latest-dev`; unused `alpine:3.19` was removed.
-`packages/ui/Dockerfile` also installs Wolfi `openssl-dev` in builder and copies `libssl.so.4`/`libcrypto.so.4`
-into runtime for `webauthn-rs` (`=0.4.8` with `default-features = false` and
+`packages/ui/Dockerfile` also installs Wolfi `openssl-dev` in builder and copies `libssl.so.4`/`libcrypto.so.4` plus brotli
+runtime deps (`libbrotlienc.so.1`, `libbrotlidec.so.1`, `libbrotlicommon.so.1`) into runtime for `webauthn-rs` (`=0.4.8` with `default-features = false` and
 `incompatible-rust-versions = "fallback"` in `rust/.cargo/config.toml` for Rust 1.85 MSRV).
 `packages/repeater/Dockerfile` builds the native Rust `cowabunga-repeater` binary on Chainguard Rust
 into `glibc-dynamic` with `serve_with_shutdown` graceful SIGTERM/SIGINT shutdown.

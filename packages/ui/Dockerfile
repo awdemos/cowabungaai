@@ -38,6 +38,9 @@ LABEL maintainer="CowabungaAI Team"
 
 COPY --from=builder /usr/lib/libssl.so.4 /usr/lib/libssl.so.4
 COPY --from=builder /usr/lib/libcrypto.so.4 /usr/lib/libcrypto.so.4
+COPY --from=builder /usr/lib/libbrotlienc.so.1 /usr/lib/libbrotlienc.so.1
+COPY --from=builder /usr/lib/libbrotlidec.so.1 /usr/lib/libbrotlidec.so.1
+COPY --from=builder /usr/lib/libbrotlicommon.so.1 /usr/lib/libbrotlicommon.so.1
 COPY --from=builder /build/target/release/cowabunga-ui /usr/local/bin/cowabunga-ui
 COPY --from=builder /build/Cargo.lock /usr/local/share/cowabunga/Cargo.lock
 
