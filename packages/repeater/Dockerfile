@@ -1,37 +1,32 @@
 ARG LOCAL_VERSION
-ARG SDK_REGISTRY=ghcr.io
-FROM ${SDK_REGISTRY}/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} AS sdk
 
-# hardened and slim python w/ developer tools image
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11-dev AS builder
+FROM cgr.dev/chainguard/rust:latest-dev@sha256:7452caa52b29b5594d20481ec9808b36bc2e7fc7c97b60e6d90dbead8811db73 AS builder
+USER 0:0
 
-ARG SDK_DEST=src/cowabunga_sdk/build
+# Wolfi protoc ships /usr/bin/protoc and protobuf-dev ships well-known .proto includes; build-base is preinstalled.
+RUN for _ in 1 2 3 4 5; do \
+      if apk add --no-cache --timeout 20 protoc protobuf-dev && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto; then break; fi; \
+      sleep 3; \
+    done && /usr/bin/protoc --version && test -f /usr/include/google/protobuf/empty.proto
 
-USER root
+WORKDIR /build
+COPY rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml ./
+COPY rust/crates ./crates
+COPY rust/proto ./proto
+COPY rust/migrations ./migrations
+COPY rust/.cargo ./.cargo
+COPY rust/deny.toml ./
 
-WORKDIR /cowabungaai
+# Release image builds should not fail on new lints from a newer pinned compiler; CI enforces -D warnings on 1.85.
+ENV RUSTFLAGS="" \
+    CARGO_HOME=/tmp/cargo-home
+RUN cargo build --release --locked -p cowabunga-repeater --bin cowabunga-repeater
 
-COPY --from=sdk /cowabungaai/${SDK_DEST} ${SDK_DEST}
-COPY packages/repeater packages/repeater
-
-# create virtual environment for light-weight portability and minimal libraries
-RUN python -m venv .venv
-ENV PATH="/cowabungaai/.venv/bin:$PATH"
-
-RUN rm -f packages/repeater/build/*.whl && \
-    python -m pip wheel packages/repeater -w packages/repeater/build --find-links=${SDK_DEST} && \
-    pip install packages/repeater/build/lfai_repeater*.whl --no-index --find-links=packages/repeater/build/
-
-# hardened and slim python image
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11 AS runtime
-
-ENV PATH="/cowabungaai/.venv/bin:$PATH"
-
-WORKDIR /cowabungaai
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:8d154854285799e1f29d173513103a977f92d5445dd67477cda6d81c63f6042d AS runtime
 
 # Add CowabungaAI labels
 LABEL org.opencontainers.image.title="CowabungaAI Repeater Backend"
-LABEL org.opencontainers.image.description="Testing/echo backend service for CowabungaAI"
+LABEL org.opencontainers.image.description="Rust echo/repeater gRPC backend service for CowabungaAI on Chainguard"
 LABEL org.opencontainers.image.vendor="CowabungaAI"
 LABEL org.opencontainers.image.authors="CowabungaAI Team"
 LABEL org.opencontainers.image.source="https://github.com/awdemos/cowabungaai"
@@ -40,17 +35,13 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
-# --chmod: build contexts with a restrictive umask (e.g. 0077 checkouts) would
-# otherwise preserve 0600 modes and the non-root runtime user couldn't read these.
-COPY --chmod=644 packages/repeater/main.py .
-COPY --chmod=644 packages/repeater/config.yaml .
+COPY --from=builder /build/target/release/cowabunga-repeater /usr/local/bin/cowabunga-repeater
+# Ship the lockfile so image SBOM scanners (syft) can attribute crate-level deps.
+COPY --from=builder /build/Cargo.lock /usr/local/share/cowabunga/Cargo.lock
 
-# Publish port
+ENV REPEATER_BIND=0.0.0.0:50051
+USER 65532:65532
+
 EXPOSE 50051
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:50051/health || exit 1
-
-# Run the repeater model
-ENTRYPOINT ["python", "-m", "cowabunga_sdk.cli", "--app-dir=.", "main:Model"]
+ENTRYPOINT ["/usr/local/bin/cowabunga-repeater"]

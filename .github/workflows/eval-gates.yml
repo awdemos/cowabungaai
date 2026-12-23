@@ -1,0 +1,102 @@
+name: eval-gates
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      live:
+        type: boolean
+        description: Run against live API KV eval_suite suites instead of only offline fixture
+        default: false
+      min_pass_rate:
+        type: string
+        description: Minimum pass rate fraction (0..1) or percentage (1..100) for live runs
+        default: "0.8"
+
+permissions:
+  contents: read
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run eval runner unit and parity tests
+        run: |
+          python3 -m py_compile scripts/run_eval_gates.py
+          python3 scripts/test_run_eval_gates.py
+
+      - name: Run offline eval gate on fixture suite
+        run: |
+          python3 scripts/run_eval_gates.py \
+            --suite-file scripts/fixtures/eval_suite_sample.json \
+            --offline-fixture scripts/fixtures/eval_fixture.json \
+            --min-pass-rate 1.0 \
+            --max-regressions 0 \
+            --output eval-report.json
+
+      - name: Upload offline eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-gate-report
+          path: eval-report.json
+          if-no-files-found: ignore
+
+      - name: Verify regression gate fails closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/eval-base.json <<'EOF'
+          {"passRate": 100, "avgScore": 1, "results": [{"prompt": "What is 12 * 13?", "passed": true, "score": 1}]}
+          EOF
+          cat > /tmp/eval-bad-fixture.json <<'EOF'
+          {"What is 12 * 13?": "wrong answer", "Capital of France?": "Paris", "JSON status": "{\"ok\": true}"}
+          EOF
+          rc=0
+          python3 scripts/run_eval_gates.py \
+            --suite-file scripts/fixtures/eval_suite_sample.json \
+            --offline-fixture /tmp/eval-bad-fixture.json \
+            --min-pass-rate 0.0 \
+            --max-regressions 0 \
+            --baseline /tmp/eval-base.json || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "Expected regression gate to exit 1, got exit $rc" >&2
+            exit 1
+          fi
+          echo "Regression gate failed closed with exit 1 as expected"
+
+      # Live mode uses --from-kv so saved WebUI eval suites (eval_suite KV) run against
+      # --model without checking secrets into repo files. Requires repo vars
+      # COWABUNGA_EVAL_BASE_URL and COWABUNGA_EVAL_MODEL and secret COWABUNGA_EVAL_API_KEY.
+      - name: Live eval gate (manual dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.live }}
+        env:
+          COWABUNGA_EVAL_API_KEY: ${{ secrets.COWABUNGA_EVAL_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${{ vars.COWABUNGA_EVAL_BASE_URL }}" ] || [ -z "${{ vars.COWABUNGA_EVAL_MODEL }}" ]; then
+            echo "::error::Set repository vars COWABUNGA_EVAL_BASE_URL and COWABUNGA_EVAL_MODEL for live runs"
+            exit 2
+          fi
+          python3 scripts/run_eval_gates.py \
+            --api-base "${{ vars.COWABUNGA_EVAL_BASE_URL }}" \
+            --api-key "$COWABUNGA_EVAL_API_KEY" \
+            --model "${{ vars.COWABUNGA_EVAL_MODEL }}" \
+            --from-kv \
+            --min-pass-rate "${{ inputs.min_pass_rate }}" \
+            --max-regressions 0 \
+            --output live-eval-report.json
+
+      - name: Upload live eval report
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.live }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-gate-report
+          path: live-eval-report.json
+          if-no-files-found: ignore
