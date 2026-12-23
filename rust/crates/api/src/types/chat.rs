@@ -87,7 +87,7 @@ impl ChatCompletionRequest {
             }
         }
         if let Some(v) = self.extra.get("seed").filter(|v| !v.is_null()) {
-            if !v.as_u64().is_some_and(|s| s <= u32::MAX as u64) {
+            if v.as_u64().is_none_or(|s| s > u32::MAX as u64) {
                 return Err(ApiError::InvalidRequest(
                     "seed must be a non-negative integer up to 4294967295".to_string(),
                 ));

@@ -10,6 +10,7 @@ use axum::response::sse::{Event, KeepAlive};
 use axum::{
     Json,
     extract::{Extension, State},
+    http::HeaderMap,
     response::{IntoResponse, Response, Sse},
 };
 use futures::StreamExt;
@@ -24,16 +25,29 @@ use crate::types::chat::ChatCompletionRequest;
 pub async fn create_chat_completion(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthUser>,
+    headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = payload.map_err(|rejection| ApiError::json_rejection(&rejection))?;
     body.validate()?;
+    let trace_ctx = crate::otel::TraceContext::from_traceparent(
+        headers.get("traceparent").and_then(|v| v.to_str().ok()),
+    );
+    let _ = &trace_ctx;
 
     let model = body.model.clone();
     let model_cfg = state
         .model_registry
         .get(&model)
         .ok_or_else(|| ApiError::ModelNotAvailable(model.clone()))?;
+    if !auth.allowed_models.is_empty() && !auth.allowed_models.contains(&model) {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Model is not allowed for this API key",
+            Some(json!("model_not_allowed")),
+        ));
+    }
 
     if let Ok(Some(quota)) = state.storage.get_api_key_quota(&auth.api_key_id).await {
         if quota.daily_requests > 0 || quota.daily_tokens > 0 {

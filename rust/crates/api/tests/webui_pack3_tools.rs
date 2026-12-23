@@ -45,6 +45,11 @@ fn build_test_router(state: Arc<AppState>, user_id: &str) -> Router {
         api_key_id: format!("key-{user_id}"),
         api_key_name: "test".to_string(),
         is_admin: false,
+        scopes: vec![],
+        allowed_models: vec![],
+        allowed_cidrs: vec![],
+        workspace_id: None,
+        client_ip: "127.0.0.1".to_string(),
     };
     Router::new()
         .route("/files", post(webui_files::upload_file))
@@ -760,10 +765,12 @@ async fn mcp_stdio_real_python_end_to_end_and_validation() {
 
 // ---------------- MCP HTTP (streamable HTTP with SSE & session header) ----------------
 
+type McpHttpCallsLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 #[derive(Clone)]
 struct HttpMcpMockState {
     sse_tools_list: bool,
-    calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    calls: McpHttpCallsLog,
 }
 
 async fn mock_mcp_http_handler(
@@ -1259,9 +1266,11 @@ async fn sandbox_proxy_validation_rate_limit_and_unavailable() {
 
 // ---------------- Audio ----------------
 
+type AudioCaptureLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 #[derive(Clone)]
 struct SttMockState {
-    captured: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    captured: AudioCaptureLog,
     fail_status: Arc<Mutex<Option<u16>>>,
 }
 
@@ -1337,7 +1346,7 @@ async fn audio_transcription_multipart_crlf_and_variants() {
     assert_eq!(inner_resp.status(), StatusCode::OK);
     assert_eq!(read_json(inner_resp).await["text"], "transcribed hello");
 
-    let captured_items = captured.lock().unwrap();
+    let captured_items = captured.lock().unwrap().clone();
     assert_eq!(captured_items.len(), 2);
 
     for (idx, expected_mime, expected_file, expect_lang) in [

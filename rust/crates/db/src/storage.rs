@@ -250,7 +250,7 @@ pub(crate) fn validate_key_policy(policy: &KeyPolicy) -> Result<(), StorageError
     let workspace_ok = policy
         .workspace_id
         .as_deref()
-        .map_or(true, |id| ascii_id_chars(id, 1, 64));
+        .is_none_or(|id| ascii_id_chars(id, 1, 64));
     if items_ok(&policy.scopes)
         && items_ok(&policy.allowed_models)
         && items_ok(&policy.allowed_cidrs)
@@ -367,13 +367,14 @@ pub(crate) fn validate_webauthn_row(row: &WebauthnCredentialRow) -> Result<(), S
 }
 
 pub(crate) fn validate_api_run_row(row: &ApiRunRow) -> Result<(), StorageError> {
-    let response_ok = row.response_json.as_deref().map_or(true, |json| {
-        json.len() <= 16 * 1024 * 1024 && is_valid_json(json)
-    });
+    let response_ok = row
+        .response_json
+        .as_deref()
+        .is_none_or(|json| json.len() <= 16 * 1024 * 1024 && is_valid_json(json));
     let error_ok = row
         .error
         .as_deref()
-        .map_or(true, |err| err.chars().count() <= 4096);
+        .is_none_or(|err| err.chars().count() <= 4096);
     if ascii_id_chars(&row.run_id, 6, 80)
         && valid_webui_user_id(&row.user_id)
         && non_control_len(&row.model, 1, 200)
@@ -394,7 +395,7 @@ pub(crate) fn validate_api_run_row(row: &ApiRunRow) -> Result<(), StorageError> 
 pub(crate) fn normalize_api_metric_row(
     mut row: ApiRequestMetricRow,
 ) -> Result<ApiRequestMetricRow, StorageError> {
-    let opt_nonneg = |v: Option<f64>| v.map_or(true, |x| x.is_finite() && x >= 0.0);
+    let opt_nonneg = |v: Option<f64>| v.is_none_or(|x| x.is_finite() && x >= 0.0);
     if row.trace_id.len() == 32
         && row.trace_id.bytes().all(|b| b.is_ascii_hexdigit())
         && row.span_id.len() == 16
@@ -426,7 +427,7 @@ struct JsonReader<'a> {
     depth: usize,
 }
 
-impl<'a> JsonReader<'a> {
+impl JsonReader<'_> {
     fn skip_ws(&mut self) {
         while let Some(b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
@@ -754,6 +755,7 @@ pub trait Storage: Send + Sync {
     }
 
     /// Insert a share row storing only `token_hash`.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share(
         &self,
         _user_id: &str,
@@ -878,6 +880,7 @@ pub trait Storage: Send + Sync {
     }
 
     /// Insert a share row including `live` and `thread_id` fields.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_share_full(
         &self,
         user_id: &str,

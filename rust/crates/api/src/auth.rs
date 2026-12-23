@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use axum::{
+    Extension, Json,
     extract::{FromRequestParts, Request},
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
+use serde_json::{Value, json};
 
 use crate::error::error_response;
 use crate::state::AppState;
@@ -18,6 +20,11 @@ pub struct AuthUser {
     pub api_key_id: String,
     pub api_key_name: String,
     pub is_admin: bool,
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
+    pub workspace_id: Option<String>,
+    pub client_ip: String,
 }
 
 /// Extract an Authorization header of the form `Bearer <api-key>` and validate
@@ -48,11 +55,21 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                     .is_admin_user(&record.user_id)
                     .await
                     .unwrap_or(false);
+                let client_ip = parts
+                    .extensions
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|c| c.0.ip().to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
                 Ok(AuthUser {
                     user_id: record.user_id,
                     api_key_id: record.id,
                     api_key_name: record.name,
                     is_admin,
+                    scopes: record.scopes,
+                    allowed_models: record.allowed_models,
+                    allowed_cidrs: record.allowed_cidrs,
+                    workspace_id: record.workspace_id,
+                    client_ip,
                 })
             }
             Err(cowabunga_db::StorageError::NotFound) => Err(AuthError::Invalid),
@@ -113,4 +130,17 @@ pub async fn auth_middleware(
     };
     let request = Request::from_parts(parts, body);
     next.run(request).await
+}
+
+pub async fn me(Extension(auth): Extension<AuthUser>) -> Json<Value> {
+    Json(json!({
+        "userId": auth.user_id,
+        "keyId": auth.api_key_id,
+        "keyName": auth.api_key_name,
+        "isAdmin": auth.is_admin,
+        "scopes": auth.scopes,
+        "allowedModels": auth.allowed_models,
+        "allowedCidrs": auth.allowed_cidrs,
+        "workspaceId": auth.workspace_id,
+    }))
 }

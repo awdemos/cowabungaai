@@ -887,7 +887,7 @@ impl Storage for MinimalStorage {
 #[tokio::test]
 async fn default_trait_bodies_fail_closed_for_custom_storage_impls() {
     let store = MinimalStorage;
-    assert_eq!(store.is_admin_user("anyone").await.unwrap(), false);
+    assert!(!store.is_admin_user("anyone").await.unwrap());
 
     let err = store
         .put_webui_session(session(&hash_hex(5), "u", NOW, NOW + 1000), NOW)

@@ -56,6 +56,10 @@ async fn app_for_base_url_with_guard(
                     id: (*id).to_string(),
                     user_id: (*user).to_string(),
                     name: "test".to_string(),
+                    scopes: Vec::new(),
+                    allowed_models: Vec::new(),
+                    allowed_cidrs: Vec::new(),
+                    workspace_id: None,
                 },
             )
             .await;
@@ -963,6 +967,10 @@ async fn threads_memory_router(num_users: usize) -> Router {
                     id: format!("key-{i}"),
                     user_id: format!("user-{i}"),
                     name: "test".to_string(),
+                    scopes: Vec::new(),
+                    allowed_models: Vec::new(),
+                    allowed_cidrs: Vec::new(),
+                    workspace_id: None,
                 },
             )
             .await;
