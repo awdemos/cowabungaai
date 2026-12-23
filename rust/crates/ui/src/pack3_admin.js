@@ -283,6 +283,105 @@
     };
   }
 
+  function formatCostUsd(n) {
+    if (n === null || n === undefined || n === '') return '-';
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '-';
+    return '$' + v.toFixed(4);
+  }
+
+  function formatMs(n) {
+    if (n === null || n === undefined || n === '') return '-';
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '-';
+    return Number.isInteger(v) ? String(v) : v.toFixed(1);
+  }
+
+  function circuitBadgeClass(state) {
+    const s = String(state == null ? '' : state).trim().toLowerCase();
+    if (s === 'open') return 'circuit-badge circuit-open';
+    if (s === 'closed') return 'circuit-badge circuit-closed';
+    if (s === 'half_open' || s === 'half-open') return 'circuit-badge circuit-half-open';
+    return 'circuit-badge circuit-unknown';
+  }
+
+  function itemPassedFlag(r) {
+    if (!r || typeof r !== 'object') return false;
+    if (r.passed !== undefined) return r.passed === true;
+    return (Number(r.score) || 0) >= 0.6;
+  }
+
+  function evalGateVerdict(run, options) {
+    const r = run && typeof run === 'object' ? run : {};
+    const opts = options && typeof options === 'object' ? options : {};
+    const minPassRate = typeof opts.minPassRate === 'number' && Number.isFinite(opts.minPassRate) ? opts.minPassRate : 0.8;
+    const maxRegressions = typeof opts.maxRegressions === 'number' && Number.isFinite(opts.maxRegressions) ? opts.maxRegressions : 0;
+    const results = Array.isArray(r.results) ? r.results : [];
+    let pr = 0;
+    if (typeof r.passRate === 'number' && Number.isFinite(r.passRate)) {
+      pr = r.passRate / 100;
+    } else if (typeof r.passRateFraction === 'number' && Number.isFinite(r.passRateFraction)) {
+      pr = r.passRateFraction;
+    } else if (results.length) {
+      pr = results.filter(itemPassedFlag).length / results.length;
+    }
+    pr = Math.max(0, Math.min(1, pr));
+
+    let regressions = 0;
+    const base = opts.baseline && typeof opts.baseline === 'object' ? opts.baseline : null;
+    if (base && Array.isArray(base.results)) {
+      const curByPrompt = new Map();
+      for (const row of results) {
+        if (row && typeof row.prompt === 'string' && !curByPrompt.has(row.prompt)) curByPrompt.set(row.prompt, row);
+      }
+      for (const b of base.results) {
+        if (!b || typeof b.prompt !== 'string' || !itemPassedFlag(b)) continue;
+        const cur = curByPrompt.get(b.prompt);
+        if (!cur || !itemPassedFlag(cur)) regressions += 1;
+      }
+    }
+
+    const passRateRounded = Math.round(pr * 10000) / 10000;
+    const reasons = [];
+    if (pr + 1e-9 < minPassRate) {
+      reasons.push('Pass rate ' + (pr * 100).toFixed(1) + '% below minimum ' + (minPassRate * 100).toFixed(1) + '%');
+    }
+    if (regressions > maxRegressions) {
+      reasons.push(regressions + ' regressions above allowed maximum ' + maxRegressions);
+    }
+    return { pass: reasons.length === 0, passRate: passRateRounded, regressions, reasons };
+  }
+
+  function summarizeObservability(data) {
+    const d = data && typeof data === 'object' ? data : {};
+    const s = d.summary && typeof d.summary === 'object' ? d.summary : {};
+    const num = (v, def) => (typeof v === 'number' && Number.isFinite(v) ? v : def);
+    const objArr = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
+    const routingModels = d.routing && d.routing.models && typeof d.routing.models === 'object' && !Array.isArray(d.routing.models)
+      ? d.routing.models
+      : {};
+    return {
+      summary: {
+        requests: num(s.requests, 0),
+        errors: num(s.errors, 0),
+        errorRate: num(s.errorRate, 0),
+        avgTtftMs: s.avgTtftMs == null ? null : num(s.avgTtftMs, null),
+        p50TtftMs: s.p50TtftMs == null ? null : num(s.p50TtftMs, null),
+        p95TtftMs: s.p95TtftMs == null ? null : num(s.p95TtftMs, null),
+        avgTotalMs: s.avgTotalMs == null ? null : num(s.avgTotalMs, null),
+        avgTokensPerSec: s.avgTokensPerSec == null ? null : num(s.avgTokensPerSec, null),
+        totalTokens: num(s.totalTokens, 0),
+        totalCostUsd: num(s.totalCostUsd, 0),
+      },
+      byModel: objArr(d.byModel),
+      byKey: objArr(d.byKey),
+      recentRequests: objArr(d.recentRequests),
+      routingModels,
+      activeRuns: num(d.activeRuns, 0),
+      otlpEnabled: d.otlpEnabled === true,
+    };
+  }
+
   globalThis.Pack3AdminPure = {
     parseArgsString,
     parseEnvLines,
@@ -292,6 +391,11 @@
     parseEvalItems,
     compareEvalRuns,
     esc,
+    evalGateVerdict,
+    formatCostUsd,
+    formatMs,
+    circuitBadgeClass,
+    summarizeObservability,
     KOKORO_VOICES: KOKORO_VOICES.slice(),
   };
 
@@ -2089,6 +2193,142 @@
     }
   }
 
+  async function loadAdminObservability() {
+    const box = byId('admin-obs-body');
+    if (!box) return;
+    const hoursRaw = Number(byId('admin-obs-hours')?.value || 24);
+    const hours = Number.isFinite(hoursRaw) ? Math.min(720, Math.max(1, Math.floor(hoursRaw))) : 24;
+    try {
+      const data = await apiFetch('/ui-api/admin/observability?hours=' + encodeURIComponent(String(hours)), 'GET');
+      renderAdminObservability(data);
+    } catch (e) {
+      if (e && e.status === 403) {
+        box.innerHTML = '<p class="hint">Admin role required to view observability and cost metrics.</p>';
+      } else {
+        box.innerHTML = '<p class="hint">Failed to load observability metrics: ' + esc(e && e.message ? e.message : e) + '</p>';
+      }
+    }
+  }
+
+  function renderAdminObservability(data) {
+    const box = byId('admin-obs-body');
+    if (!box) return;
+    const d = data && typeof data === 'object' ? data : {};
+    const n = summarizeObservability(d);
+    const s = n.summary;
+    const numText = (v) => esc(String(typeof v === 'number' && Number.isFinite(v) ? v : 0));
+    const kpis = [
+      ['Requests', String(s.requests)],
+      ['Error rate', (s.errorRate * 100).toFixed(1) + '%'],
+      ['Avg TTFT (ms)', formatMs(s.avgTtftMs)],
+      ['P95 TTFT (ms)', formatMs(s.p95TtftMs)],
+      ['Avg tokens/s', s.avgTokensPerSec == null ? '-' : s.avgTokensPerSec.toFixed(1)],
+      ['Total tokens', String(s.totalTokens)],
+      ['Estimated cost USD', formatCostUsd(s.totalCostUsd)],
+      ['Active background runs', String(Number(d.activeRuns) || 0)],
+    ];
+    let html = '<div class="obs-kpi-grid">' + kpis.map(([label, val]) =>
+      '<div class="obs-kpi"><div class="obs-kpi-label">' + esc(label) + '</div><div class="obs-kpi-value">' + esc(val) + '</div></div>'
+    ).join('') + '</div>';
+
+    html += '<div class="obs-tables-row"><div><h4>Cost by model</h4><div class="obs-table-wrap"><table class="admin-table obs-table"><thead><tr>' +
+      '<th>Model</th><th>Req</th><th>Err</th><th>Tokens</th><th>Cost USD</th><th>Avg TTFT ms</th><th>Tok/s</th>' +
+      '</tr></thead><tbody>';
+    if (!n.byModel.length) html += '<tr><td colspan="7" class="hint">No model metrics in window</td></tr>';
+    for (const m of n.byModel) {
+      html += '<tr><td>' + esc(m.model || '-') + '</td><td>' + numText(m.requests) + '</td><td>' + numText(m.errors) +
+        '</td><td>' + numText((Number(m.promptTokens) || 0) + (Number(m.completionTokens) || 0)) +
+        '</td><td>' + esc(formatCostUsd(m.costUsd)) + '</td><td>' + esc(formatMs(m.avgTtftMs)) +
+        '</td><td>' + esc(m.avgTokensPerSec != null && Number.isFinite(Number(m.avgTokensPerSec)) ? Number(m.avgTokensPerSec).toFixed(1) : '-') + '</td></tr>';
+    }
+    html += '</tbody></table></div></div><div><h4>Cost by API key</h4><div class="obs-table-wrap"><table class="admin-table obs-table"><thead><tr>' +
+      '<th>Key ID</th><th>Req</th><th>Err</th><th>Tokens</th><th>Cost USD</th></tr></thead><tbody>';
+    if (!n.byKey.length) html += '<tr><td colspan="5" class="hint">No key metrics in window</td></tr>';
+    for (const k of n.byKey) {
+      html += '<tr><td>' + esc(k.keyId || '-') + '</td><td>' + numText(k.requests) + '</td><td>' + numText(k.errors) +
+        '</td><td>' + numText(k.totalTokens) + '</td><td>' + esc(formatCostUsd(k.costUsd)) + '</td></tr>';
+    }
+    html += '</tbody></table></div></div></div>';
+
+    html += '<h4>Routing &amp; circuit breakers</h4>';
+    const modelNames = Object.keys(n.routingModels);
+    if (!modelNames.length) {
+      html += '<p class="hint">No routing samples yet.</p>';
+    } else {
+      html += '<div class="obs-table-wrap"><table class="admin-table obs-table"><thead><tr>' +
+        '<th>Model</th><th>Circuit</th><th>Queue active/waiting</th><th>Limit</th><th>Failures</th></tr></thead><tbody>';
+      for (const name of modelNames) {
+        const rm = n.routingModels[name] && typeof n.routingModels[name] === 'object' ? n.routingModels[name] : {};
+        const stateStr = String(rm.circuit || rm.circuitState || rm.state || 'closed');
+        const active = Number(rm.queueActive) || 0;
+        const waiting = Number(rm.queueWaiting) || 0;
+        const limit = Number(rm.limit != null ? rm.limit : rm.maxConcurrent) || 0;
+        const failures = Number(rm.consecutiveFailures) || 0;
+        html += '<tr><td>' + esc(name) + '</td><td><span class="' + esc(circuitBadgeClass(stateStr)) + '">' + esc(stateStr) + '</span></td>' +
+          '<td>' + active + ' / ' + waiting + '</td><td>' + limit + '</td><td>' + failures + '</td></tr>';
+      }
+      html += '</tbody></table></div>';
+    }
+
+    html += '<h4>Recent requests</h4>';
+    if (!n.recentRequests.length) {
+      html += '<p class="hint">No requests recorded in this window.</p>';
+    } else {
+      html += '<div class="obs-table-wrap"><table class="admin-table obs-table"><thead><tr>' +
+        '<th>Trace</th><th>Model</th><th>Status</th><th>Total ms</th><th>TTFT ms</th><th>Cost USD</th></tr></thead><tbody>';
+      for (const r of n.recentRequests.slice(0, 25)) {
+        const tid = String(r.traceId || '');
+        html += '<tr><td><button type="button" class="link-btn obs-trace-btn" data-trace-id="' + esc(tid) + '">' +
+          esc(tid.slice(0, 12) || '-') + '</button></td><td>' + esc(r.model || '-') + '</td><td>' + numText(r.statusCode) +
+          '</td><td>' + esc(formatMs(r.totalMs)) + '</td><td>' + esc(formatMs(r.ttftMs)) + '</td><td>' +
+          esc(formatCostUsd(r.costUsd)) + '</td></tr>';
+      }
+      html += '</tbody></table></div>';
+    }
+    html += '<div id="admin-trace-detail" class="obs-trace-detail"><p class="hint">Click a trace ID to inspect its spans.</p></div>';
+
+    box.innerHTML = html;
+    box.querySelectorAll('.obs-trace-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        loadAdminTraceSpans(btn.dataset.traceId || '').catch(() => {});
+      });
+    });
+  }
+
+  async function loadAdminTraceSpans(traceId) {
+    const detail = byId('admin-trace-detail');
+    if (!detail) return;
+    const cleanId = String(traceId || '').trim();
+    if (!cleanId) return;
+    detail.innerHTML = '<p class="hint">Loading trace spans...</p>';
+    try {
+      const data = await apiFetch('/ui-api/admin/traces/' + encodeURIComponent(cleanId), 'GET');
+      const spans = Array.isArray(data && data.spans) ? data.spans : [];
+      let html = '<h4>Trace ' + esc(cleanId.slice(0, 16)) + ' spans (' + spans.length + ')</h4>';
+      if (!spans.length) {
+        html += '<p class="hint">No spans recorded for this trace.</p>';
+      } else {
+        html += '<div class="obs-table-wrap"><table class="admin-table obs-table"><thead><tr>' +
+          '<th>Name</th><th>Span ID</th><th>Parent</th><th>Duration ms</th><th>Status</th><th>Cost USD</th></tr></thead><tbody>';
+        for (const sp of spans) {
+          const s = sp && typeof sp === 'object' ? sp : {};
+          const attrs = s.attributes && typeof s.attributes === 'object' ? s.attributes : {};
+          const sid = String(s.spanId || '');
+          const pid = s.parentSpanId ? String(s.parentSpanId) : '-';
+          html += '<tr><td>' + esc(s.name || '-') + '</td><td>' + esc(sid.slice(0, 16) || '-') + '</td><td>' +
+            esc(pid === '-' ? '-' : pid.slice(0, 16)) + '</td><td>' +
+            esc(s.durationMs != null && Number.isFinite(Number(s.durationMs)) ? Number(s.durationMs).toFixed(1) : '-') +
+            '</td><td>' + esc(String(attrs.statusCode != null ? attrs.statusCode : '-')) + '</td><td>' +
+            esc(formatCostUsd(attrs.costUsd)) + '</td></tr>';
+        }
+        html += '</tbody></table></div>';
+      }
+      detail.innerHTML = html;
+    } catch (e) {
+      detail.innerHTML = '<p class="hint">Failed to load trace spans: ' + esc(e && e.message ? e.message : e) + '</p>';
+    }
+  }
+
   function buildAdminDialog() {
     const { dlg, body } = ensureDialog('admin-dialog', 'Admin dashboard', true);
     if (dlg.dataset.p3Built === '1') {
@@ -2109,8 +2349,19 @@
       '<section class="admin-section"><h3>Backend slots</h3><div id="admin-slots-grid" class="admin-grid"></div></section>' +
       '<section class="admin-section"><h3>API key usage &amp; daily quotas (0 = unlimited)</h3><div class="table-wrap"><table id="admin-keys-table" class="admin-table"></table></div></section>' +
       '<section class="admin-section"><h3>Guard configuration</h3><div id="admin-guard-info" class="hint"></div></section>' +
-      '<section class="admin-section"><h3>Recent upstream errors</h3><div id="admin-errors-list"></div></section>';
+      '<section class="admin-section"><h3>Recent upstream errors</h3><div id="admin-errors-list"></div></section>' +
+      '<section class="admin-section admin-obs-section">' +
+      '<h3>Observability &amp; cost</h3>' +
+      '<div class="modal-actions" style="margin-top:0;justify-content:flex-start;align-items:center;flex-wrap:wrap">' +
+      '<label for="admin-obs-hours"><span>Window</span></label>' +
+      '<select id="admin-obs-hours"><option value="1">Last hour</option><option value="24" selected>Last 24h</option><option value="168">7 days</option></select>' +
+      '<button id="admin-obs-refresh" type="button" class="secondary-btn">Refresh observability</button>' +
+      '</div>' +
+      '<div id="admin-obs-body"><p class="hint">Loading observability metrics...</p></div>' +
+      '</section>';
     byId('admin-refresh-btn').addEventListener('click', () => { loadAdminOverview().catch(() => {}); });
+    byId('admin-obs-refresh').addEventListener('click', () => { loadAdminObservability().catch(() => {}); });
+    byId('admin-obs-hours').addEventListener('change', () => { loadAdminObservability().catch(() => {}); });
     return dlg;
   }
 
@@ -2118,6 +2369,7 @@
     const dlg = buildAdminDialog();
     openDlg(dlg);
     loadAdminOverview().catch(() => {});
+    loadAdminObservability().catch(() => {});
   }
 
   function renderEvalSuitesList() {
@@ -2310,6 +2562,38 @@
     table.appendChild(tbody);
     wrap.appendChild(table);
     box.appendChild(wrap);
+
+    const gateBar = el('div', 'modal-actions eval-gate-bar');
+    gateBar.style.cssText = 'margin-top:10px;justify-content:flex-start;align-items:center;flex-wrap:wrap';
+    const gateLabel = el('label', '', 'Min pass %');
+    const gateInput = el('input', '');
+    gateInput.id = 'eval-gate-min-pass';
+    gateInput.type = 'number';
+    gateInput.min = '0';
+    gateInput.max = '100';
+    gateInput.step = '1';
+    gateInput.value = '80';
+    gateLabel.appendChild(gateInput);
+    gateBar.appendChild(gateLabel);
+    const gateBtn = el('button', 'secondary-btn', 'Check eval gate');
+    gateBtn.type = 'button';
+    gateBtn.id = 'eval-gate-check-btn';
+    gateBar.appendChild(gateBtn);
+    const gateVerdict = el('p', 'hint', 'Gate not checked yet');
+    gateVerdict.id = 'eval-gate-verdict';
+    gateBar.appendChild(gateVerdict);
+    box.appendChild(gateBar);
+
+    gateBtn.addEventListener('click', () => {
+      const pctRaw = Number(gateInput.value);
+      const minPassRate = Number.isFinite(pctRaw) ? Math.min(100, Math.max(0, pctRaw)) / 100 : 0.8;
+      const aId = byId('eval-run-a')?.value || '';
+      const candidate = aId ? (evalRuns.find((r) => r && r.id === aId) || null) : null;
+      const baseline = candidate && candidate.id !== run.id ? candidate : null;
+      const verdict = evalGateVerdict(run, { minPassRate, maxRegressions: 0, baseline });
+      gateVerdict.className = verdict.pass ? 'eval-gate-pass' : 'eval-gate-fail';
+      gateVerdict.textContent = verdict.pass ? 'Gate PASS' : 'Gate FAIL: ' + verdict.reasons.join('; ');
+    });
   }
 
   function renderEvalComparison() {
