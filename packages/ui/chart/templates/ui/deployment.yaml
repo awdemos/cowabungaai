@@ -29,13 +29,39 @@ spec:
       containers:
         - name: {{ include "chart.fullname" . }}-container
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.imagePullPolicy }}
-          {{- with .Values.env }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | default "Always" | quote }}
           env:
+            {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
+            - name: COWABUNGA_UI_BIND
+              value: {{ printf "0.0.0.0:%v" .Values.service.port | quote }}
+            - name: COWABUNGA_UI_ALLOWED_HOSTS
+              value: {{ printf "%s,%s.%s.svc.cluster.local" (include "chart.fullname" .) (include "chart.fullname" .) (.Release.Namespace | default "cowabungaai") | quote }}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "api-auth" | quote }}
+                  key: {{ .Values.auth.secretKey | default "token" | quote }}
+                  optional: false
           ports:
             - containerPort: {{ .Values.service.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.service.port }}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.service.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
       {{- with .Values.nodeSelector }}

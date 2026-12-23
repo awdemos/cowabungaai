@@ -1,9 +1,16 @@
 //! Health/readiness/liveness endpoints.
 
-use axum::{extract::State, response::Json};
-use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
+use serde::Serialize;
+
+use crate::backend::Backend;
 use crate::state::AppState;
 
 /// Response for `GET /healthz`.
@@ -37,25 +44,65 @@ pub struct LivenessResponse {
     pub timestamp: String,
 }
 
+/// Cheap liveness endpoint; `models_loaded` counts non-stub model entries.
 pub async fn healthz(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let models_loaded = state
+        .model_registry
+        .iter()
+        .filter(|m| m.backend != "stub")
+        .count();
     Json(HealthResponse {
         status: "healthy",
         timestamp: chrono::Utc::now().to_rfc3339(),
         version: env!("CARGO_PKG_VERSION"),
-        models_loaded: state.model_registry.len(),
+        models_loaded,
     })
 }
 
-pub async fn ready(State(state): State<Arc<AppState>>) -> Json<ReadinessResponse> {
-    let database = state.storage.health_check().await.is_ok();
-    let models = state.model_registry.len() > 0;
-    let ready = database && models;
+pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
+    let database = matches!(
+        tokio::time::timeout(Duration::from_secs(3), state.storage.health_check()).await,
+        Ok(Ok(()))
+    );
 
-    Json(ReadinessResponse {
-        ready,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        checks: ReadinessChecks { database, models },
-    })
+    let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+    for entry in state.model_registry.iter().filter(|m| m.backend != "stub") {
+        let backend = state.backend_for_model(&entry.name, &entry.backend);
+        if !backends.iter().any(|b| Arc::ptr_eq(b, &backend)) {
+            backends.push(backend);
+        }
+    }
+
+    let models = if backends.is_empty() {
+        true
+    } else {
+        let probes = backends.into_iter().map(|b| async move {
+            tokio::time::timeout(Duration::from_secs(4), b.health_check())
+                .await
+                .unwrap_or(false)
+        });
+        futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .all(|ok| ok)
+    };
+
+    let ready = database && models;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status,
+        Json(ReadinessResponse {
+            ready,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            checks: ReadinessChecks { database, models },
+        }),
+    )
+        .into_response()
 }
 
 pub async fn live() -> Json<LivenessResponse> {

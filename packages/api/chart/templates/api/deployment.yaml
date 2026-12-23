@@ -42,29 +42,53 @@ spec:
         - name: {{ include "chart.fullname" . }}-container
           image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.api.image.imagePullPolicy }}
-          {{- with .Values.api.env }}
           env:
+            {{- with .Values.api.env }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
+            - name: COWABUNGA_BIND
+              value: {{ printf "0.0.0.0:%v" .Values.api.service.port | quote }}
+            - name: PORT
+              value: {{ .Values.api.service.port | quote }}
+            {{- if .Values.api.modelBaseUrl }}
+            - name: COWABUNGA_MODEL_BASE_URL
+              value: {{ .Values.api.modelBaseUrl | quote }}
+            {{- end }}
+            {{- if .Values.api.grpcModels }}
+            - name: COWABUNGA_GRPC_MODELS
+              value: {{ .Values.api.grpcModels | quote }}
+            {{- end }}
+            - name: COWABUNGA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.auth.existingSecret | default "api-auth" | quote }}
+                  key: {{ .Values.api.auth.secretKey | default "token" | quote }}
+                  optional: false
           ports:
             - containerPort: {{ .Values.api.service.port }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: {{ .Values.api.service.port }}
-            initialDelaySeconds: 10
+            initialDelaySeconds: 20
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /ready
               port: {{ .Values.api.service.port }}
             initialDelaySeconds: 10
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             {{- toYaml .Values.api.securityContext | nindent 12 }}
           volumeMounts:
             - name: {{ include "chart.fullname" . }}-model
               mountPath: /config
+            - name: api-data
+              mountPath: /data
           {{- if .Values.storage.enabled }}
             - name: {{ include "chart.fullname" . }}-files
               mountPath: /tmp/cowabunga_files
@@ -72,6 +96,9 @@ spec:
       volumes:
         - name: {{ include "chart.fullname" . }}-model
           emptyDir: {}
+        - name: api-data
+          persistentVolumeClaim:
+            claimName: {{ include "chart.fullname" . }}-data
         {{- if .Values.storage.enabled }}
         - name: {{ include "chart.fullname" . }}-files
           persistentVolumeClaim:
