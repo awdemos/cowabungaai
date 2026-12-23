@@ -1,6 +1,6 @@
 [project]
 name = "cowabungaai"
-description = "OpenAI-like capabilities for secure, local, air-gapped systems."
+description = "Rust-native inference-as-a-service platform with an OpenAI-compatible API and WebUI."
 authors = [{ name = "CowabungaAI Team", email = "team@cowabungaai.com" }]
 
 # x-release-please-start-version
