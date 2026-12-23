@@ -4,7 +4,8 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -216,6 +217,41 @@ if errors:
 sys.exit(0)
 "#;
 
+fn tool_path_env() -> String {
+    format!(
+        "/opt/homebrew/bin:/usr/local/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+fn python_bin() -> String {
+    std::env::var("PYTHON_BIN").unwrap_or_else(|_| "python3".to_string())
+}
+
+fn helm_yaml_tooling_available() -> bool {
+    let helm_ok = std::process::Command::new(helm_bin())
+        .arg("version")
+        .env("PATH", tool_path_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !helm_ok {
+        return false;
+    }
+    std::process::Command::new(python_bin())
+        .args(["-c", "import yaml"])
+        .env("PATH", tool_path_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn helm_bin() -> PathBuf {
     if let Ok(h) = std::env::var("HELM_BIN") {
         return PathBuf::from(h);
@@ -231,6 +267,7 @@ fn run_helm_template(
 ) -> String {
     let mut cmd = Command::new(helm_bin());
     cmd.current_dir(repo)
+        .env("PATH", tool_path_env())
         .arg("template")
         .arg("release-check")
         .arg(chart);
@@ -251,7 +288,8 @@ fn run_helm_template(
 }
 
 fn validate_rendered_yaml(rendered: &str) -> Result<(), String> {
-    let out = Command::new("python3")
+    let out = Command::new(python_bin())
+        .env("PATH", tool_path_env())
         .arg("-c")
         .arg(CHART_CHECK_PYTHON)
         .stdin(std::process::Stdio::piped())
@@ -277,6 +315,10 @@ fn validate_rendered_yaml(rendered: &str) -> Result<(), String> {
 
 #[test]
 fn helm_chart_secret_and_storage_contract_and_negative_overrides() {
+    if !helm_yaml_tooling_available() {
+        eprintln!("helm or PyYAML unavailable; skipping external helm smoke check");
+        return;
+    }
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let api_chart = repo.join("packages/api/chart");
     let ui_chart = repo.join("packages/ui/chart");
@@ -1365,8 +1407,6 @@ fn ordered_ids_asc(content_to_id: &[(String, String)], _order: &str) -> Vec<Stri
     content_to_id.iter().map(|(_, id)| id.clone()).collect()
 }
 
-const OPENAI_4582_MODULE: &str = "/var/home/a/.npm/_npx/e07a9297242ba374/node_modules/openai";
-
 const SDK_PAGINATION_SCRIPT: &str = r#"
 const mod = require(process.env.CB_OPENAI_MOD);
 const OpenAI = mod.default || mod;
@@ -1458,14 +1498,12 @@ const lastId = (pg) => pg.body.last_id || (pg.data[pg.data.length - 1] && pg.dat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spec_5_openai_4_58_2_sdk_pagination_and_termination() {
-    let pkg_json = Path::new(OPENAI_4582_MODULE).join("package.json");
-    if !pkg_json.exists() {
-        eprintln!("openai@4.58.2 module not present locally; skipping live JS SDK test");
+    let Some(sdk_dir) = common::openai_sdk_4_58_module_dir().await else {
+        eprintln!(
+            "openai@4.58.2 npm SDK unavailable in this environment; skipping optional JS SDK pagination smoke check"
+        );
         return;
-    }
-    let pkg_meta: Value =
-        serde_json::from_str(&std::fs::read_to_string(&pkg_json).unwrap()).unwrap();
-    assert_eq!(pkg_meta["version"], json!("4.58.2"));
+    };
 
     let app = threads_memory_router(1).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1474,14 +1512,18 @@ async fn spec_5_openai_4_58_2_sdk_pagination_and_termination() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let script = tokio::process::Command::new("node")
+    let node_fut = tokio::process::Command::new("node")
         .arg("-e")
         .arg(SDK_PAGINATION_SCRIPT)
-        .env("CB_OPENAI_MOD", OPENAI_4582_MODULE)
+        .env("CB_OPENAI_MOD", &sdk_dir)
         .env("CB_BASE_URL", format!("http://{addr}/openai/v1"))
         .env("CB_API_KEY", "tk-0")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let script = tokio::time::timeout(Duration::from_secs(60), node_fut)
         .await
+        .expect("node pagination script timed out")
         .expect("node binary must run");
     server_handle.abort();
     assert!(
