@@ -69,7 +69,7 @@ LABEL org.opencontainers.image.authors="CowabungaAI Team"
 LABEL org.opencontainers.image.source="https://github.com/awdemos/cowabungaai"
 LABEL org.opencontainers.image.documentation="https://github.com/awdemos/cowabungaai"
 LABEL org.opencontainers.image.licenses="BSL-1.1"
-LABEL org.opencontainers.image.version="0.14.0"
+LABEL org.opencontainers.image.version="0.35.0"
 LABEL maintainer="CowabungaAI Team"
 
 COPY --chown=65532:65532 --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
