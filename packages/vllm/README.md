@@ -52,6 +52,12 @@ vLLM engine options are read from `VLLM_*` environment variables (set by `vllm-e
 
 Note: GGUF files belong on `llama-cpp-python`, not this backend. vLLM expects Hugging Face `safetensors` or supported quantized formats.
 
+Sampling defaults handle proto3 unset scalars from `cowabunga-sdk` (`repetition_penalty=0`, `top_p=0`, `seed=0`, `do_sample=False`): `temperature` is passed through directly (`0` is greedy), `top_p <= 0` or `> 1` becomes `1.0`, `top_k < 0` becomes `0` (disabled), `repetition_penalty <= 0` becomes `1.0` (required by vLLM 0.35), and `seed` is only set when nonzero.
+
+## Published Image
+
+Prebuilt Chainguard Python 3.14 images with vLLM 0.35.0 are published at `ghcr.io/awdemos/cowabungaai/vllm:0.35.0` (and `:latest`). The Helm `image.tag` and Zarf `image_version` defaults both point to `0.35.0`.
+
 ## Deployment
 
 Build and deploy the Zarf package into a GPU-enabled cluster from the repository root:

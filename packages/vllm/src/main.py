@@ -43,9 +43,17 @@ def build_sampling_params(
         if config.max_new_tokens and config.max_new_tokens > 0
         else 256
     )
-    temperature = (
-        float(config.temperature) if getattr(config, "do_sample", True) else 0.0
+    temperature = max(0.0, float(config.temperature or 0.0))
+
+    top_p = float(config.top_p) if config.top_p is not None else 1.0
+    if not 0.0 < top_p <= 1.0:
+        top_p = 1.0
+
+    repetition_penalty = (
+        float(config.repetition_penalty) if config.repetition_penalty else 1.0
     )
+    if repetition_penalty <= 0.0:
+        repetition_penalty = 1.0
 
     stops: list[str] = []
     for token in list(config.stop or []) + list(default_stop or []):
@@ -55,14 +63,10 @@ def build_sampling_params(
     params: dict[str, Any] = {
         "max_tokens": max_new_tokens,
         "temperature": temperature,
-        "top_p": float(config.top_p) if config.top_p is not None else 1.0,
-        "top_k": int(config.top_k) if config.top_k is not None else 0,
+        "top_p": top_p,
+        "top_k": max(0, int(config.top_k or 0)),
         "n": int(config.n) if config.n and config.n > 0 else 1,
-        "repetition_penalty": (
-            float(config.repetition_penalty)
-            if config.repetition_penalty is not None
-            else 1.0
-        ),
+        "repetition_penalty": repetition_penalty,
         "presence_penalty": (
             float(config.presence_penalty)
             if config.presence_penalty is not None
@@ -72,7 +76,7 @@ def build_sampling_params(
     }
     if config.frequency_penalty is not None:
         params["frequency_penalty"] = float(config.frequency_penalty)
-    if config.seed is not None:
+    if config.seed:
         params["seed"] = int(config.seed)
     if stops:
         params["stop"] = stops
