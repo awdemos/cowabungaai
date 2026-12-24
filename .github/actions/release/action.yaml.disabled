@@ -52,14 +52,14 @@ runs:
         cd packages/k3d-gpu
         docker build \
           --platform linux/amd64 \
-          -t ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:${{ inputs.releaseTag }} .
-        docker push ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:${{ inputs.releaseTag }}
+          -t ghcr.io/awdemos/cowabungaai/k3d-gpu:${{ inputs.releaseTag }} .
+        docker push ghcr.io/awdemos/cowabungaai/k3d-gpu:${{ inputs.releaseTag }}
         cd ../..
 
     - name: Download Python Wheels and Publish Builder Image
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 -t ghcr.io/defenseunicorns/leapfrogai/leapfrogai-sdk:${{ inputs.releaseTag }} --push -f src/leapfrogai_sdk/Dockerfile .
+        docker buildx build --platform amd64,arm64 -t ghcr.io/awdemos/cowabungaai/leapfrogai-sdk:${{ inputs.releaseTag }} --push -f src/leapfrogai_sdk/Dockerfile .
 
     - name: Install Zarf
       uses: defenseunicorns/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae #v1.0.1
@@ -67,14 +67,14 @@ runs:
     - name: Build and Publish API
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/leapfrogai-api:${{ inputs.releaseTag }} --push -f packages/api/Dockerfile .
-        docker buildx build --platform amd64,arm64 -t ghcr.io/defenseunicorns/leapfrogai/api-migrations:${{ inputs.releaseTag }} --push -f Dockerfile.migrations --build-arg="MIGRATIONS_DIR=packages/api/turso/migrations" .
+        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/leapfrogai-api:${{ inputs.releaseTag }} --push -f packages/api/Dockerfile .
+        docker buildx build --platform amd64,arm64 -t ghcr.io/awdemos/cowabungaai/api-migrations:${{ inputs.releaseTag }} --push -f Dockerfile.migrations --build-arg="MIGRATIONS_DIR=packages/api/turso/migrations" .
 
         zarf package create packages/api --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/api --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-leapfrogai-api-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-leapfrogai-api-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-leapfrogai-api-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-leapfrogai-api-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-leapfrogai-api-*.tar.zst
@@ -82,13 +82,13 @@ runs:
     - name: Build and Publish UI
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${{ inputs.releaseTag }} --push -f packages/ui/Dockerfile .
+        docker buildx build --platform amd64,arm64 -t ghcr.io/awdemos/cowabungaai/cowabunga-ui:${{ inputs.releaseTag }} --push -f packages/ui/Dockerfile .
 
         zarf package create packages/ui --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/ui --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-cowabunga-ui-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}cowabungaai
-        zarf package publish zarf-package-cowabunga-ui-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}cowabungaai
+        zarf package publish zarf-package-cowabunga-ui-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}cowabungaai
+        zarf package publish zarf-package-cowabunga-ui-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}cowabungaai
 
         docker image prune -af
         rm zarf-package-cowabunga-ui-*.tar.zst
@@ -96,24 +96,24 @@ runs:
     - name: Build and Publish Turso
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 -t ghcr.io/defenseunicorns/leapfrogai/turso-migrations:${{ inputs.releaseTag }} --push -f Dockerfile.migrations --build-arg="MIGRATIONS_DIR=packages/turso/migrations" .
+        docker buildx build --platform amd64,arm64 -t ghcr.io/awdemos/cowabungaai/turso-migrations:${{ inputs.releaseTag }} --push -f Dockerfile.migrations --build-arg="MIGRATIONS_DIR=packages/turso/migrations" .
 
         zarf package create packages/turso --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/turso --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-turso-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-turso-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-turso-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-turso-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
     - name: Build and Publish Repeater
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/repeater:${{ inputs.releaseTag }} --push -f packages/repeater/Dockerfile .
+        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/repeater:${{ inputs.releaseTag }} --push -f packages/repeater/Dockerfile .
 
         zarf package create packages/repeater --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/repeater --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-repeater-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-repeater-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-repeater-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-repeater-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-repeater-*.tar.zst
@@ -121,13 +121,13 @@ runs:
     - name: Build and Publish LLaMA-CPP-Python
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/llama-cpp-python:${{ inputs.releaseTag }} --push -f packages/llama-cpp-python/Dockerfile .
+        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/llama-cpp-python:${{ inputs.releaseTag }} --push -f packages/llama-cpp-python/Dockerfile .
 
         zarf package create packages/llama-cpp-python --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/llama-cpp-python --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-llama-cpp-python-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-llama-cpp-python-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-llama-cpp-python-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-llama-cpp-python-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-llama-*.tar.zst
@@ -135,11 +135,11 @@ runs:
     - name: Build and Publish vLLM
       shell: bash
       run: |
-        docker buildx build --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/vllm:${{ inputs.releaseTag }} --push -f packages/vllm/Dockerfile .
+        docker buildx build --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/vllm:${{ inputs.releaseTag }} --push -f packages/vllm/Dockerfile .
 
         ZARF_CONFIG=packages/vllm/zarf-config.yaml zarf package create packages/vllm --set=IMAGE_VERSION=${{ inputs.releaseTag }} --flavor upstream --confirm
 
-        zarf package publish zarf-package-vllm-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-vllm-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-vllm-*.tar.zst
@@ -147,13 +147,13 @@ runs:
     - name: Build and Publish Text-Embeddings
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/text-embeddings:${{ inputs.releaseTag }} --push -f packages/text-embeddings/Dockerfile .
+        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/text-embeddings:${{ inputs.releaseTag }} --push -f packages/text-embeddings/Dockerfile .
 
         zarf package create packages/text-embeddings --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/text-embeddings --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-text-embeddings-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-text-embeddings-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-text-embeddings-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-text-embeddings-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-text-embeddings-*.tar.zst
@@ -161,13 +161,13 @@ runs:
     - name: Build and Publish Whisper
       shell: bash
       run: |
-        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/defenseunicorns/leapfrogai/whisper:${{ inputs.releaseTag }} --push -f packages/whisper/Dockerfile .
+        docker buildx build --platform amd64,arm64 --build-arg LOCAL_VERSION=${{ inputs.releaseTag }} -t ghcr.io/awdemos/cowabungaai/whisper:${{ inputs.releaseTag }} --push -f packages/whisper/Dockerfile .
 
         zarf package create packages/whisper --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture amd64 --flavor upstream --confirm
         zarf package create packages/whisper --set=IMAGE_VERSION=${{ inputs.releaseTag }} --architecture arm64 --flavor upstream --confirm
 
-        zarf package publish zarf-package-whisper-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
-        zarf package publish zarf-package-whisper-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/defenseunicorns/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-whisper-amd64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
+        zarf package publish zarf-package-whisper-arm64-${{ inputs.releaseTag }}.tar.zst oci://ghcr.io/awdemos/packages${{ inputs.subRepository }}leapfrogai
 
         docker image prune -af
         rm zarf-package-whisper-*.tar.zst

@@ -35,6 +35,7 @@ All system requirements and pre-requisites from the [CowabungaAI documentation w
 
 > [!IMPORTANT]
 > **Rootless podman is NOT supported** for running Kubernetes clusters. Kubernetes requires capabilities that rootless containers cannot provide:
+>
 > - cgroup v2 controller delegation (cpuset, cpu, memory)
 > - iptables/netfilter rules (CAP_NET_ADMIN)
 > - /dev/kmsg access
@@ -113,7 +114,7 @@ make build-k3d-gpu
 # Create cluster with 1 server + 1 agent
 k3d cluster create uds \
   --gpus all \
-  --image ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:$(git rev-parse --short HEAD) \
+  --image ghcr.io/awdemos/cowabungaai/k3d-gpu:$(git rev-parse --short HEAD) \
   --servers 1 \
   --agents 1 \
   --servers-memory 4g \
@@ -132,7 +133,7 @@ export DOCKER_HOST=unix:///run/podman/podman.sock
 # Create cluster (uses root podman)
 k3d cluster create uds \
   --gpus all \
-  --image ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:$(git rev-parse --short HEAD) \
+  --image ghcr.io/awdemos/cowabungaai/k3d-gpu:$(git rev-parse --short HEAD) \
   --servers 1 \
   --agents 1 \
   --servers-memory 4g \
@@ -146,7 +147,7 @@ k3d cluster create uds \
 # Docker uses /var/run/docker.sock by default
 k3d cluster create uds \
   --gpus all \
-  --image ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:$(git rev-parse --short HEAD) \
+  --image ghcr.io/awdemos/cowabungaai/k3d-gpu:$(git rev-parse --short HEAD) \
   --servers 1 \
   --agents 1 \
   --servers-memory 4g \
@@ -166,7 +167,7 @@ export DOCKER_HOST=unix:///run/podman/podman.sock
 k3d node create gpu-worker-1 \
   --cluster uds \
   --role agent \
-  --image ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:$(git rev-parse --short HEAD) \
+  --image ghcr.io/awdemos/cowabungaai/k3d-gpu:$(git rev-parse --short HEAD) \
   --memory 8g \
   --gpus all \
   --wait
@@ -301,6 +302,7 @@ kubectl logs cuda-vector-add
 **Cause**: cgroup delegation missing cpuset controller
 
 **Fix**:
+
 ```bash
 sudo mkdir -p /etc/systemd/system/user@.service.d
 cat <<EOF | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
@@ -322,6 +324,7 @@ sudo systemctl daemon-reload
 **Cause**: DOCKER_HOST not set correctly for root podman
 
 **Fix**:
+
 ```bash
 export DOCKER_HOST=unix:///run/podman/podman.sock
 systemctl status podman.socket  # Verify root socket is running
@@ -348,6 +351,7 @@ Or use host networking from outside the container.
 **Cause**: No valid kubeconfig or cluster unreachable
 
 **Fix**:
+
 ```bash
 # Verify kubectl works first
 kubectl get nodes

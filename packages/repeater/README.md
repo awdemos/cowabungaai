@@ -38,7 +38,7 @@ Build from the repository root:
 
 ```bash
 docker build --platform linux/amd64 \
-  -t ghcr.io/defenseunicorns/cowabungaai/repeater:dev \
+  -t ghcr.io/awdemos/cowabungaai/repeater:dev \
   -f packages/repeater/Dockerfile .
 ```
 

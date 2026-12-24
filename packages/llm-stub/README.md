@@ -38,7 +38,7 @@ port `50051`. The build context is the repository root (`.`):
 
 ```bash
 docker build --platform linux/amd64 \
-  -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:$V \
+  -t ghcr.io/awdemos/cowabungaai/llm-stub:$V \
   -f packages/llm-stub/Dockerfile .
 ```
 
@@ -47,17 +47,22 @@ the build context. Because this Dockerfile copies `legacy/cowabunga_sdk`,
 it requires root context `.` (`make -f` overrides or direct `docker build`
 with context `.` as shown above).
 
-### Why not Chainguard Python for every ML backend?
+### Python versions for ML backends
 
-`llm-stub` and `repeater` use no compiled ML tensor libraries, so pure
-Python or Rust plus cp315 `grpcio` wheels suffice. Other ML model images
-(`text-embeddings`, `whisper`, `onnxruntime`-based, vLLM) still use
-Wolfi-based `ghcr.io/defenseunicorns/leapfrogai/python:3.11` or CUDA base
-images: `onnxruntime==1.18.1` and `torch` wheels are ABI-bound to Python
-3.11 (`cp311`), `onnxruntime` has no `cp315` wheels, and `numpy==1.26.4`
-is pinned to that ABI. Other non-Chainguard exceptions are CUDA base
-images, vendor `libsql-server`, `kiwigrid/k8s-sidecar`, and dev
-`registry:2`.
+`llm-stub` uses Chainguard Python 3.15 with cp315 `grpcio` wheels.
+ML model images (`llama-cpp-python`, `text-embeddings`,
+`text-embeddings-tiny`, `whisper`) also build on Chainguard Python
+(`python:latest-dev` builder and `python:latest` distroless runtime, both
+pinned by digest). Because `onnxruntime==1.18.1`, `torch==2.2.2`,
+`ctranslate2==4.4.0`, and `numpy==1.26.4` are pinned to CPython 3.11
+(`cp311`) wheels, their builders replace preinstalled Python 3.15 packages
+with Wolfi's prebuilt `python-3.11` apk packages on Chainguard's glibc 2.44 /
+OpenSSL 4 `python:latest-dev` image and build a Python 3.11 venv there.
+Runtimes copy `python3.11`, `libpython3.11.so.1.0`, its stdlib, `libgomp`, and
+the venv into the shell-free Chainguard `python:latest` image.
+GPU vLLM and k3d-gpu use vendor CUDA base images, and Turso/k3s
+sidecars use vendor `libsql-server`, `kiwigrid/k8s-sidecar`, and dev
+`registry:2` as documented exceptions.
 
 ## Deploy notes
 

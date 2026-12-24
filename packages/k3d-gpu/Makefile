@@ -10,13 +10,13 @@ build-k3d-gpu:
 	docker build \
 	${DOCKER_FLAGS} \
 	--platform linux/amd64 \
-	-t ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:${LOCAL_VERSION} .
+	-t ghcr.io/awdemos/cowabungaai/k3d-gpu:${LOCAL_VERSION} .
 
 create-uds-gpu-cluster: build-k3d-gpu
 	@uds deploy ${UDS_VERSION} \
 	${ZARF_FLAGS} \
 	--set K3D_EXTRA_ARGS="--gpus=all \
-	--image=ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:${LOCAL_VERSION}" --confirm
+	--image=ghcr.io/awdemos/cowabungaai/k3d-gpu:${LOCAL_VERSION}" --confirm
 
 create-uds-cpu-cluster:
 	@uds deploy ${UDS_VERSION} \

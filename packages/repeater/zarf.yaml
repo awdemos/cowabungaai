@@ -27,4 +27,4 @@ components:
         valuesFiles:
           - "values/upstream-values.yaml"
     images:
-      - ghcr.io/defenseunicorns/cowabungaai/repeater:###ZARF_PKG_TMPL_IMAGE_VERSION###
+      - ghcr.io/awdemos/cowabungaai/repeater:###ZARF_PKG_TMPL_IMAGE_VERSION###

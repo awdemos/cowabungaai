@@ -1,5 +1,5 @@
 image:
-  repository: "ghcr.io/defenseunicorns/cowabungaai/whisper"
+  repository: "ghcr.io/awdemos/cowabungaai/whisper"
   tag: "###ZARF_CONST_IMAGE_VERSION###"
 
 gpu:

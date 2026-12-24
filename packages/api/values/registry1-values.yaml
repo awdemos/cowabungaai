@@ -35,7 +35,7 @@ api:
   migration:
     image:
       # TODO: replace with Ironbank image once hardened: registry1.dso.mil/ironbank/opensource/defenseunicorns/cowabungaai/api/migrations
-      repository: "ghcr.io/defenseunicorns/cowabungaai/api-migrations"
+      repository: "ghcr.io/awdemos/cowabungaai/api-migrations"
       tag: "###ZARF_CONST_IMAGE_VERSION###"
 
 kiwigrid:

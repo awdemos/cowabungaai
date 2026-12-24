@@ -1,5 +1,5 @@
 image:
-  repository: "ghcr.io/defenseunicorns/cowabungaai/llama-cpp-python"
+  repository: "ghcr.io/awdemos/cowabungaai/llama-cpp-python"
   tag: "###ZARF_CONST_IMAGE_VERSION###"
 
 persistence:

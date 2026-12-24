@@ -17,11 +17,11 @@ docker: download
 		--platform=linux/${ARCH} \
 		--build-arg LOCAL_VERSION=${LOCAL_VERSION} \
 		--build-arg COMPONENT_DIRECTORY="./" \
-		-t ghcr.io/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION} \
+		-t ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION} \
 		-f ./Dockerfile .
 
 	docker run -it --rm \
 		--env-file ./.env \
 		-v $(PWD)/config.yaml:/home/cowabungaai/config.yaml \
 		-v $(PWD)/.model:/home/cowabungaai/.model \
-		ghcr.io/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION}
+		ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION}

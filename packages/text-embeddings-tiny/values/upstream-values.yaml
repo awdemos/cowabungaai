@@ -1,5 +1,5 @@
 image:
-  repository: "ghcr.io/defenseunicorns/cowabungaai/text-embeddings-tiny"
+  repository: "ghcr.io/awdemos/cowabungaai/text-embeddings-tiny"
   tag: "###ZARF_CONST_IMAGE_VERSION###"
 
 # Tiny backend is CPU-only (ONNX runtime) — no GPU runtime class, no GPU limit.

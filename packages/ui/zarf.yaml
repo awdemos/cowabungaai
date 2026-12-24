@@ -37,7 +37,7 @@ components:
         version: 0.14.0
         # x-release-please-end
     images:
-      - ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:###ZARF_PKG_TMPL_IMAGE_VERSION###
+      - ghcr.io/awdemos/cowabungaai/cowabunga-ui:###ZARF_PKG_TMPL_IMAGE_VERSION###
     actions:
       onDeploy:
         after:

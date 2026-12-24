@@ -26,6 +26,6 @@ spec:
     spec:
       containers:
         - name: proxy
-          image: ghcr.io/defenseunicorns/cowabungaai/llm-stub-tzbridge:latest
+          image: ghcr.io/awdemos/cowabungaai/llm-stub-tzbridge:latest
           ports:
             - containerPort: 3000

@@ -1,5 +1,5 @@
 image:
-  repository: "ghcr.io/defenseunicorns/cowabungaai/vllm"
+  repository: "ghcr.io/awdemos/cowabungaai/vllm"
   tag: "###ZARF_CONST_IMAGE_VERSION###"
 
 nameOverride: "###ZARF_CONST_NAME_OVERRIDE###"

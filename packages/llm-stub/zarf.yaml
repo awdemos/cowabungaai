@@ -17,5 +17,5 @@ components:
   - name: llm-stub
     required: true
     images:
-      - ghcr.io/defenseunicorns/cowabungaai/llm-stub:###ZARF_PKG_TMPL_IMAGE_VERSION###
-      - ghcr.io/defenseunicorns/cowabungaai/tz-bridge:###ZARF_PKG_TMPL_IMAGE_VERSION###
+      - ghcr.io/awdemos/cowabungaai/llm-stub:###ZARF_PKG_TMPL_IMAGE_VERSION###
+      - ghcr.io/awdemos/cowabungaai/tz-bridge:###ZARF_PKG_TMPL_IMAGE_VERSION###

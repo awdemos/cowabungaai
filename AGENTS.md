@@ -76,11 +76,20 @@ into `glibc-dynamic` with `serve_with_shutdown` graceful SIGTERM/SIGINT shutdown
 `python:latest` runtime pinned by digest, installing pinned cp315 wheels (`grpcio==1.86.1`,
 `protobuf==7.37.1`, etc.) and `legacy/cowabunga_sdk` via `--no-deps --no-build-isolation` from
 `/tmp/build/cowabunga_sdk` (context `.`, directory basename `cowabunga_sdk` matters for setuptools `where=["../"]`).
-Remaining ML Python gRPC backends keep Wolfi-based `ghcr.io/defenseunicorns/leapfrogai/python:3.11(-dev)` because pinned
-cp311 ML wheels (`torch`, `onnxruntime==1.18.1`, `numpy==1.26.4`) and `python3.11` paths are ABI-bound, `onnxruntime` has
-no `cp315` wheels, Wolfi `python-3.11` needs `GLIBC_2.44` vs `wolfi-base:latest` glibc `2.43`, and public
-Chainguard `python` tags are only `latest`/`latest-dev` (Python 3.15). Remaining non-Chainguard exceptions (CUDA vLLM,
-`kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
+ML Python gRPC backends (`llama-cpp-python`, `text-embeddings`, `text-embeddings-tiny`, `whisper`) and `cowabunga-sdk`
+also use Chainguard `python:latest-dev` builder and shell-free `python:latest` runtime pinned by digest (both glibc 2.44).
+Builders remove preinstalled `python-3.15*`/`py3.15*` apk packages (they conflict on virtual `python-3`/`python3-dev` and
+`cmd:pip`) and `apk add python-3.11 python-3.11-dev py3.11-pip` (3.11.18 on glibc 2.44 + OpenSSL 4.0.5; do NOT build CPython
+3.11 from source against Wolfi `openssl-4.0-dev`: `_ssl.c` fails on incomplete `ASN1_STRING` types, and `wolfi-base:latest`
+glibc is too old for Wolfi's `python-3.11`). Runtimes copy `/usr/bin/python3.11`, `/usr/lib/libpython3.11.so.1.0`,
+`/usr/lib/python3.11`, `libgomp.so.1` (`libgomp.so.1.0.0`), and `/cowabungaai/.venv` from builder (`python:latest` already
+ships `libffi`, `libexpat`, `libssl.so.4`/`libcrypto.so.4`, `libz`, `libstdc++`, `libgcc_s`, `libsqlite3`, `liblzma`, `libbz2`,
+but NOT `libgomp` or `libpython3.11`). Backend builders pull SDK wheels from
+`${SDK_REGISTRY}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}`. Runtime uses `USER 65532:65532` and exec-form
+`ENTRYPOINT`/`HEALTHCHECK` via `/cowabungaai/.venv/bin/python` (no shell or curl in `python:latest`).
+Upstream `ghcr.io/defenseunicorns` base and image namespaces are purged; project images use
+`ghcr.io/awdemos/cowabungaai/...` consistently in Makefile, Zarf manifests, and chart values. Remaining non-Chainguard
+exceptions (CUDA vLLM/k3d, `kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
 
 The build host runs docker = **podman 6.1.1 shim** over a rootful
 podman machine VM. Everything is non-root via the world-writable socket:
@@ -92,7 +101,7 @@ make local-registry                      # registry on localhost:5000
 # 2. Images (tag = git short SHA, e.g. 0bf35225)
 docker build --platform linux/amd64 \
   --build-arg LOCAL_VERSION=$V --build-arg SDK_REGISTRY=localhost:5000 \
-  -t ghcr.io/defenseunicorns/cowabungaai/<component>:$V \
+  -t ghcr.io/awdemos/cowabungaai/<component>:$V \
   -f packages/<component>/Dockerfile .
 docker push --tls-verify=false localhost:5000/...
 ```
@@ -109,7 +118,7 @@ zarf package deploy /tmp/<pkg>.tar.zst --confirm
 ```
 
 **Cluster** (one-time, see `packages/k3d-gpu/`): custom node image
-`ghcr.io/defenseunicorns/leapfrogai/k3d-gpu:<tag or :patched2>` with the
+`ghcr.io/awdemos/cowabungaai/k3d-gpu:<tag or :patched2>` with the
 k3d entrypoint fix; cluster created, then `zarf init` + package deploys
 for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 

@@ -90,16 +90,16 @@ clean-registry:
 	@docker rm ${REG_NAME}
 
 sdk-wheel: ## build wheel image for the legacy Python gRPC SDK used by model packages
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} -f legacy/cowabunga_sdk/Dockerfile .
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} -f legacy/cowabunga_sdk/Dockerfile .
 
 sdk-wheel-registry: sdk-wheel local-registry ## tag and push the SDK image to the local registry for docker-container builders
-	docker tag ghcr.io/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}
+	docker tag ghcr.io/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}
 
 docker-turso:
 	## Build the turso database image with API server
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION} -f packages/turso/Dockerfile packages/turso/.
-	docker tag ghcr.io/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/awdemos/cowabungaai/turso:${LOCAL_VERSION} -f packages/turso/Dockerfile packages/turso/.
+	docker tag ghcr.io/awdemos/cowabungaai/turso:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/turso:${LOCAL_VERSION}
 
 turso-upstream-images: local-registry ## pull/push upstream Turso and Chainguard curl dependency images to the local registry
 	# Digests pinned; keep in sync with packages/turso/zarf.yaml and
@@ -112,7 +112,7 @@ turso-upstream-images: local-registry ## pull/push upstream Turso and Chainguard
 	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/chainguard/curl:latest-dev
 
 build-turso: local-registry docker-turso turso-upstream-images
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/turso:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/turso --flavor ${FLAVOR} -a ${ARCH} -o packages/turso --registry-override=ghcr.io=localhost:${REG_PORT} --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
@@ -122,67 +122,67 @@ docker-api: local-registry
 	@echo $(ZARF_FLAGS)
 ifeq ($(FLAVOR),upstream)
 	## Build the Rust API image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-api:${LOCAL_VERSION} -f packages/api/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/cowabunga-api:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-api:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/awdemos/cowabungaai/cowabunga-api:${LOCAL_VERSION} -f packages/api/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/cowabunga-api:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-api:${LOCAL_VERSION}
 endif
 	## Build the migration container for this version of the API
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/api-migrations:${LOCAL_VERSION} -f Dockerfile.migrations .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/api-migrations:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/api-migrations:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/awdemos/cowabungaai/api-migrations:${LOCAL_VERSION} -f Dockerfile.migrations .
+	docker tag ghcr.io/awdemos/cowabungaai/api-migrations:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/api-migrations:${LOCAL_VERSION}
 
 build-api: local-registry docker-api ## Build the cowabunga-api Rust container and Zarf package
 ifeq ($(FLAVOR),upstream)
 	## Push the images to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-api:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-api:${LOCAL_VERSION}
 endif
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/api-migrations:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/api-migrations:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/api --flavor ${FLAVOR} -a ${ARCH} -o packages/api --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 docker-ui:
 	## Build the Rust UI image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION} -f packages/ui/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/awdemos/cowabungaai/cowabunga-ui:${LOCAL_VERSION} -f packages/ui/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/cowabunga-ui:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
 
 build-ui: local-registry docker-ui ## Build the cowabunga-ui Rust container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/ui --flavor ${FLAVOR} -a ${ARCH} -o packages/ui --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 docker-llama-cpp-python: sdk-wheel-registry
 	## Build the image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/defenseunicorns/cowabungaai/llama-cpp-python:${LOCAL_VERSION} -f packages/llama-cpp-python/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/llama-cpp-python:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llama-cpp-python:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/awdemos/cowabungaai/llama-cpp-python:${LOCAL_VERSION} -f packages/llama-cpp-python/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/llama-cpp-python:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/llama-cpp-python:${LOCAL_VERSION}
 
 build-llama-cpp-python: local-registry docker-llama-cpp-python $(call zarf_pkg_dir,packages/llama-cpp-python) ## Build the llama-cpp-python (cpu) container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llama-cpp-python:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/llama-cpp-python:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create $(call zarf_pkg_dir,packages/llama-cpp-python) --flavor ${FLAVOR} -a ${ARCH} -o $(call zarf_pkg_dir,packages/llama-cpp-python) --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 docker-vllm: sdk-wheel-registry
 	## Build the image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION} -f packages/vllm/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION} -f packages/vllm/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/vllm:${LOCAL_VERSION}
 
 build-vllm: local-registry docker-vllm $(call zarf_pkg_dir,packages/vllm) ## Build the vllm container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/vllm:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/vllm:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create $(call zarf_pkg_dir,packages/vllm) --flavor ${FLAVOR} -a ${ARCH} -o $(call zarf_pkg_dir,packages/vllm) --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 docker-text-embeddings: sdk-wheel-registry
 	## Build the image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/defenseunicorns/cowabungaai/text-embeddings:${LOCAL_VERSION} -f packages/text-embeddings/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/text-embeddings:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/text-embeddings:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/awdemos/cowabungaai/text-embeddings:${LOCAL_VERSION} -f packages/text-embeddings/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/text-embeddings:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/text-embeddings:${LOCAL_VERSION}
 
 build-text-embeddings: local-registry docker-text-embeddings $(call zarf_pkg_dir,packages/text-embeddings) ## Build the text-embeddings container and Zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/text-embeddings:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/text-embeddings:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create $(call zarf_pkg_dir,packages/text-embeddings) --flavor ${FLAVOR} -a ${ARCH} -o $(call zarf_pkg_dir,packages/text-embeddings) --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
@@ -190,24 +190,24 @@ build-text-embeddings: local-registry docker-text-embeddings $(call zarf_pkg_dir
 
 docker-whisper: sdk-wheel-registry
 	## Build the image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/defenseunicorns/cowabungaai/whisper:${LOCAL_VERSION} -f packages/whisper/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/whisper:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/whisper:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/awdemos/cowabungaai/whisper:${LOCAL_VERSION} -f packages/whisper/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/whisper:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/whisper:${LOCAL_VERSION}
 
 build-whisper: local-registry docker-whisper $(call zarf_pkg_dir,packages/whisper) ## Build the whisper container and zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/whisper:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/whisper:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create $(call zarf_pkg_dir,packages/whisper) --flavor ${FLAVOR} -a ${ARCH} -o $(call zarf_pkg_dir,packages/whisper) --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 docker-repeater: sdk-wheel-registry
 	## Build the image (and tag it for the local registry)
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/defenseunicorns/cowabungaai/repeater:${LOCAL_VERSION} -f packages/repeater/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/repeater:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/repeater:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} --build-arg SDK_REGISTRY=localhost:${REG_PORT} -t ghcr.io/awdemos/cowabungaai/repeater:${LOCAL_VERSION} -f packages/repeater/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/repeater:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/repeater:${LOCAL_VERSION}
 
 build-repeater: local-registry docker-repeater ## Build the repeater container and zarf package
 	## Push the image to the local registry (Zarf is super slow if the image is only in the local daemon)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/repeater:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/repeater:${LOCAL_VERSION}
 
 	## Build the Zarf package
 	uds zarf package create packages/repeater --flavor ${FLAVOR} -a ${ARCH} -o packages/repeater --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
@@ -218,24 +218,24 @@ build-repeater: local-registry docker-repeater ## Build the repeater container a
 
 docker-llm-stub:
 	## Build the TensorZero-backed LLM stub and the tz-bridge proxy images
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile .
-	docker tag ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION}
-	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile.tz-bridge packages/llm-stub
-	docker tag ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION} localhost:${REG_PORT}/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} --build-arg LOCAL_VERSION=${LOCAL_VERSION} -t ghcr.io/awdemos/cowabungaai/llm-stub:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile .
+	docker tag ghcr.io/awdemos/cowabungaai/llm-stub:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/llm-stub:${LOCAL_VERSION}
+	docker build --load --builder ${BUILDER} ${DOCKER_FLAGS} --platform=linux/${ARCH} -t ghcr.io/awdemos/cowabungaai/tz-bridge:${LOCAL_VERSION} -f packages/llm-stub/Dockerfile.tz-bridge packages/llm-stub
+	docker tag ghcr.io/awdemos/cowabungaai/tz-bridge:${LOCAL_VERSION} localhost:${REG_PORT}/awdemos/cowabungaai/tz-bridge:${LOCAL_VERSION}
 
 build-llm-stub: local-registry docker-llm-stub ## Build the llm-stub and tz-bridge images and Zarf package (images only; apply tz-bridge-k8s.yaml for the workload)
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION}
-	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/llm-stub:${LOCAL_VERSION}
+	docker push ${DOCKER_FLAGS} localhost:${REG_PORT}/awdemos/cowabungaai/tz-bridge:${LOCAL_VERSION}
 	uds zarf package create packages/llm-stub --flavor ${FLAVOR} -a ${ARCH} -o packages/llm-stub --registry-override=ghcr.io=localhost:${REG_PORT} --insecure-skip-tls-verify --set IMAGE_VERSION=${LOCAL_VERSION} ${ZARF_FLAGS} --confirm
 
 sbom: ## Generate SPDX SBOMs for the docker-path images (zarf packages embed their own SBOMs at package create)
 	@command -v syft >/dev/null 2>&1 || { echo "syft not found; install: https://anchore.com/syft (or: go install github.com/anchore/syft/cmd/syft@latest)"; exit 1; }
 	mkdir -p packages/turso/zarf-sbom packages/api/zarf-sbom
-	syft -o spdx-json=packages/turso/zarf-sbom/cowabungaai-turso-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/turso:${LOCAL_VERSION}
-	syft -o spdx-json=packages/api/zarf-sbom/cowabunga-api-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/cowabunga-api:${LOCAL_VERSION}
-	syft -o spdx-json=packages/api/zarf-sbom/cowabunga-ui-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
-	syft -o spdx-json=packages/api/zarf-sbom/llm-stub-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/llm-stub:${LOCAL_VERSION}
-	syft -o spdx-json=packages/api/zarf-sbom/tz-bridge-${LOCAL_VERSION}.spdx.json ghcr.io/defenseunicorns/cowabungaai/tz-bridge:${LOCAL_VERSION}
+	syft -o spdx-json=packages/turso/zarf-sbom/cowabungaai-turso-${LOCAL_VERSION}.spdx.json ghcr.io/awdemos/cowabungaai/turso:${LOCAL_VERSION}
+	syft -o spdx-json=packages/api/zarf-sbom/cowabunga-api-${LOCAL_VERSION}.spdx.json ghcr.io/awdemos/cowabungaai/cowabunga-api:${LOCAL_VERSION}
+	syft -o spdx-json=packages/api/zarf-sbom/cowabunga-ui-${LOCAL_VERSION}.spdx.json ghcr.io/awdemos/cowabungaai/cowabunga-ui:${LOCAL_VERSION}
+	syft -o spdx-json=packages/api/zarf-sbom/llm-stub-${LOCAL_VERSION}.spdx.json ghcr.io/awdemos/cowabungaai/llm-stub:${LOCAL_VERSION}
+	syft -o spdx-json=packages/api/zarf-sbom/tz-bridge-${LOCAL_VERSION}.spdx.json ghcr.io/awdemos/cowabungaai/tz-bridge:${LOCAL_VERSION}
 	@echo "SBOMs written to packages/*/zarf-sbom/ (gitignored; archive with your release artifacts)"
 
 build-cpu: build-api build-ui build-llama-cpp-python build-text-embeddings build-whisper ## Build all zarf packages for a cpu-enabled deployment of CowabungaAI (parallel: make -j$$(nproc) build-cpu)
