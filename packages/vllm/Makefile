@@ -13,15 +13,10 @@ dev: download
 	@env $$(cat .env | xargs) python -m cowabunga_sdk.cli --app-dir=src/ main:Model
 
 docker: download
-	docker build ${DOCKER_FLAGS} \
-		--platform=linux/${ARCH} \
-		--build-arg LOCAL_VERSION=${LOCAL_VERSION} \
-		--build-arg COMPONENT_DIRECTORY="./" \
-		-t ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION} \
-		-f ./Dockerfile .
+	$(MAKE) -C ../.. docker-vllm LOCAL_VERSION=$(LOCAL_VERSION)
 
 	docker run -it --rm \
 		--env-file ./.env \
-		-v $(PWD)/config.yaml:/home/cowabungaai/config.yaml \
-		-v $(PWD)/.model:/home/cowabungaai/.model \
+		-v $(PWD)/config.yaml:/cowabungaai/config.yaml \
+		-v $(PWD)/.model:/data/.model \
 		ghcr.io/awdemos/cowabungaai/vllm:${LOCAL_VERSION}

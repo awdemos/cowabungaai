@@ -1,24 +1,32 @@
-import asyncio
+import inspect
 import logging
 import os
-import queue
-import random
-import threading
-import time
-from typing import Any, Dict, AsyncGenerator
+import uuid
+from typing import Any, AsyncGenerator
 
 from dotenv import load_dotenv
-from vllm import SamplingParams
-from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.engine.async_llm_engine import AsyncLLMEngine
-from vllm.outputs import RequestOutput
-from vllm.utils import random_uuid
 
 from config import AppConfig
 from cowabunga_sdk import BackendConfig
 from cowabunga_sdk.llm import GenerationConfig, LLM
 
 load_dotenv()
+AppConfig()
+for _wrapper_env in (
+    "VLLM_TENSOR_PARALLEL_SIZE",
+    "VLLM_TRUST_REMOTE_CODE",
+    "VLLM_ENFORCE_EAGER",
+    "VLLM_QUANTIZATION",
+    "VLLM_GPU_MEMORY_UTILIZATION",
+    "VLLM_DISTRIBUTED_EXECUTOR_BACKEND",
+    "VLLM_LOAD_FORMAT",
+):
+    os.environ.pop(_wrapper_env, None)
+
+from vllm import SamplingParams  # noqa: E402
+from vllm.engine.arg_utils import AsyncEngineArgs  # noqa: E402
+from vllm.sampling_params import RequestOutputKind  # noqa: E402
+from vllm.v1.engine.async_llm import AsyncLLM  # noqa: E402
 
 logging.basicConfig(
     level=os.getenv("COWABUNGA_LOG_LEVEL", logging.INFO),
@@ -27,239 +35,99 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def clamp(n: float | int, smallest: float | int, largest: float | int):
-    return max(smallest, min(n, largest))
+def build_sampling_params(
+    config: GenerationConfig, default_stop: list[str] | None = None
+) -> SamplingParams:
+    max_new_tokens = (
+        config.max_new_tokens
+        if config.max_new_tokens and config.max_new_tokens > 0
+        else 256
+    )
+    temperature = (
+        float(config.temperature) if getattr(config, "do_sample", True) else 0.0
+    )
 
+    stops: list[str] = []
+    for token in list(config.stop or []) + list(default_stop or []):
+        if token and token not in stops:
+            stops.append(token)
 
-class RandomAsyncIterator:
-    """Manages multiple async iterables and allows iterating over them in a random order."""
+    params: dict[str, Any] = {
+        "max_tokens": max_new_tokens,
+        "temperature": temperature,
+        "top_p": float(config.top_p) if config.top_p is not None else 1.0,
+        "top_k": int(config.top_k) if config.top_k is not None else 0,
+        "n": int(config.n) if config.n and config.n > 0 else 1,
+        "repetition_penalty": (
+            float(config.repetition_penalty)
+            if config.repetition_penalty is not None
+            else 1.0
+        ),
+        "presence_penalty": (
+            float(config.presence_penalty)
+            if config.presence_penalty is not None
+            else 0.0
+        ),
+        "output_kind": RequestOutputKind.DELTA,
+    }
+    if config.frequency_penalty is not None:
+        params["frequency_penalty"] = float(config.frequency_penalty)
+    if config.seed is not None:
+        params["seed"] = int(config.seed)
+    if stops:
+        params["stop"] = stops
+    if config.logit_bias:
+        params["logit_bias"] = {int(k): float(v) for k, v in config.logit_bias.items()}
 
-    def __init__(self, async_iterables):
-        # Convert each iterable into an async iterator
-        self.async_iterators = [ai.__aiter__() for ai in async_iterables]
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        """Return the next item from a randomly chosen iterator. If all iterators are exhausted, stop iteration."""
-        if not self.async_iterators:  # Check if there are no iterators left
-            raise StopAsyncIteration
-
-        # Select a random iterator from the list
-        random_index = random.randint(0, len(self.async_iterators) - 1)
-        try:
-            # Attempt to get the next item from the randomly selected iterator
-            return await self.async_iterators[random_index].__anext__()
-        except StopAsyncIteration:
-            # If the selected iterator is exhausted, remove it from the list
-            del self.async_iterators[random_index]
-
-        # If all iterators are exhausted, raise StopAsyncIteration
-        raise StopAsyncIteration
-
-    def is_empty(self):
-        """Check if there are any iterators left."""
-        return len(self.async_iterators) <= 0
-
-    def add_iterator(self, async_iterable):
-        """Add a new async iterable to the pool of iterators."""
-        self.async_iterators.append(async_iterable.__aiter__())
-
-    def remove_iterator(self, async_iterable):
-        """Attempt to remove an async iterable from the pool if it exists."""
-        try:
-            self.async_iterators.remove(async_iterable.__aiter__())
-        except ValueError:
-            logger.debug("Iterator not found in pool, skipping removal")
+    return SamplingParams(**params)
 
 
 @LLM
 class Model:
-    """Implements an LLM model with concurrent output generation and management."""
-
-    done_by_id: Dict[str, bool] = {}
-    delta_queue_by_id: Dict[str, queue.Queue] = {}
-    result_by_id: Dict[str, RequestOutput] = {}
-    random_iterator: RandomAsyncIterator = RandomAsyncIterator([])
+    """vLLM inference backend running on the SDK's single grpc.aio event loop."""
 
     def __init__(self):
-        # Background thread for managing output iteration
-        _thread = threading.Thread(target=asyncio.run, args=(self.iterate_outputs(),))
-        _thread.start()
+        opts = AppConfig().backend_options
+        backend_cfg = BackendConfig()
 
-        quantization = (
-            None
-            if AppConfig().backend_options.quantization in ["", "None"]
-            else AppConfig().backend_options.quantization
-        )
+        quantization = opts.quantization
+        if quantization in ("", "None", "none"):
+            quantization = None
 
-        self.engine_args = AsyncEngineArgs(
-            # Taken from the LFAI SDK general LLM configuration
-            model=BackendConfig().model.source,
-            max_seq_len_to_capture=BackendConfig().max_context_length,
-            max_model_len=BackendConfig().max_context_length,
-            # Taken from the vLLM-specific configuration
-            enforce_eager=AppConfig().backend_options.enforce_eager,
-            quantization=quantization,
-            load_format=AppConfig().backend_options.load_format,
-            tensor_parallel_size=AppConfig().backend_options.tensor_parallel_size,
-            engine_use_ray=AppConfig().backend_options.engine_use_ray,
-            worker_use_ray=AppConfig().backend_options.worker_use_ray,
-            gpu_memory_utilization=AppConfig().backend_options.gpu_memory_utilization,
-            trust_remote_code=AppConfig().backend_options.trust_remote_code,
-        )
-        self.engine = AsyncLLMEngine.from_engine_args(self.engine_args)
-        print(self.engine_args)
-
-    async def iterate_outputs(self):
-        """Continuously processes outputs from the random iterator and manages state by request IDs."""
-
-        t0_by_id: dict[str, float] = {}
-        index_by_id: dict[str, int] = {}
-        num_tokens_by_id: dict[str, int] = {}
-
-        while True:
-            if not self.random_iterator.is_empty():
-                request_output: RequestOutput
-                async for request_output in self.random_iterator:
-                    request_id = request_output.request_id
-
-                    # At least one iteration must be done for each request_id
-                    if (
-                        self.delta_queue_by_id.get(request_id)
-                        and request_output.finished
-                    ):
-                        # Signal that the "generate" function can stop waiting for additional inputs
-                        logger.info(
-                            f"Generated {num_tokens_by_id[request_id]} tokens in {time.time() - t0_by_id[request_id]:.2f}s"
-                        )
-                        self.done_by_id[request_id] = True
-                    else:
-                        # Initialize dictionary entries
-                        if t0_by_id.get(request_id) is None:
-                            t0_by_id[request_id] = time.time()
-
-                        if index_by_id.get(request_id) is None:
-                            index_by_id[request_id] = 0
-
-                        if num_tokens_by_id.get(request_id) is None:
-                            num_tokens_by_id[request_id] = 0
-
-                    if (
-                        request_output.outputs[0].text
-                        and "\ufffd" == request_output.outputs[0].text[-1]
-                    ):
-                        continue
-
-                    # Update tracking information
-                    text_delta = request_output.outputs[0].text[
-                        index_by_id[request_id] :
-                    ]
-                    index_by_id[request_id] = len(request_output.outputs[0].text)
-                    num_tokens_by_id[request_id] = len(
-                        request_output.outputs[0].token_ids
-                    )
-
-                    # Add the result to the queue for this request
-                    self.delta_queue_by_id[request_id].put(text_delta)
-            time.sleep(0)
-
-    async def create_response(
-        self, request_id: str, prompt: str, config: GenerationConfig
-    ):
-        """Initiate a response generation for the given prompt and configuration, adding the result to the iterator
-        pool."""
-
-        # Collect LeapfrogAI SDK-defined parameters not aligned with vLLM SamplingParams
-        params = {
-            "max_tokens": getattr(config, "max_new_tokens"),
+        engine_kwargs: dict[str, Any] = {
+            "model": backend_cfg.model.source,
+            "enforce_eager": opts.enforce_eager,
+            "quantization": quantization,
+            "load_format": opts.load_format,
+            "tensor_parallel_size": opts.tensor_parallel_size,
+            "gpu_memory_utilization": opts.gpu_memory_utilization,
+            "trust_remote_code": opts.trust_remote_code,
+            "distributed_executor_backend": opts.distributed_executor_backend,
         }
+        if backend_cfg.max_context_length and backend_cfg.max_context_length > 0:
+            engine_kwargs["max_model_len"] = backend_cfg.max_context_length
 
-        # Collect LeapfrogAI SDK-defined parameters directly aligned with vLLM SamplingParams
-        aligned_params = [
-            "temperature",
-            "top_p",
-            "top_k",
-            "stop",
-            "n",
-            "repetition_penalty",
-            "presence_penalty",
-            "best_of",
-            "logit_bias",
-            "return_full_text",
-            "truncate",
-            "typical_p",
-            "seed",
-        ]
-
-        # Add only the parameters that exist in the request
-        # vLLM will provide defaults for the rest, if not specified
-        for param in aligned_params:
-            if param in config:
-                params[param] = config[param]
-
-        # Pass the collected params to vLLM SamplingParams
-        sampling_params = SamplingParams(**params)
-
-        logger.info(f"Begin generation for request {request_id}")
-        logger.debug(f"{request_id} sampling_params: {sampling_params}")
-
-        # Generate texts from the prompts. The output is a list of RequestOutput objects
-        # that contain the prompt, generated text, and other information.
-        gen_iter = self.engine.generate(prompt, sampling_params, request_id)
-        logger.info(f"Begin iteration for request {request_id}")
-        self.random_iterator.add_iterator(gen_iter)
-
-    async def generate_session(
-        self, session: str, prompt: str, config: GenerationConfig
-    ):
-        """Manage a session's lifecycle for generating output, including setting up necessary state and iterators."""
-
-        if self.delta_queue_by_id.get(session) is None:
-            self.delta_queue_by_id[session] = queue.Queue()
-
-        await self.create_response(session, prompt, config)
-
-    def is_queue_empty(self, request_id) -> bool:
-        """Check if the queue for a given request ID is empty or non-existent."""
-
-        cur_request_queue = self.delta_queue_by_id.get(request_id)
-        return cur_request_queue is None or cur_request_queue.empty()
+        self.default_stop = list(backend_cfg.stop_tokens or [])
+        self.engine_args = AsyncEngineArgs(**engine_kwargs)
+        self.engine = AsyncLLM.from_engine_args(self.engine_args)
+        logger.info("Initialized vLLM engine for model %s", backend_cfg.model.source)
 
     async def generate(
         self, prompt: str, config: GenerationConfig
     ) -> AsyncGenerator[str, Any]:
-        """Initiate and manage the generation process for a given prompt, yielding generated text segments."""
+        request_id = uuid.uuid4().hex
+        params = build_sampling_params(config, self.default_stop)
+        logger.info("Begin generation for request %s", request_id)
 
-        request_id = random_uuid()
-        self.done_by_id[request_id] = False
+        async for request_output in self.engine.generate(prompt, params, request_id):
+            for completion in request_output.outputs:
+                if completion.text:
+                    yield completion.text
 
-        # Spawns a thread to request a response for the prompt
-        _thread = threading.Thread(
-            target=asyncio.run,
-            args=(self.generate_session(request_id, prompt, config),),
-        )
-        _thread.start()
-
-        logger.info(f"Begin reading the output for request {request_id}")
-
-        while not self.done_by_id.get(request_id) or not self.is_queue_empty(
-            request_id
-        ):
-            result = ""
-
-            # Ensure that the queue is not None and contains items before calling .get()
-            cur_queue = self.delta_queue_by_id.get(request_id)
-            if cur_queue is not None and not cur_queue.empty():
-                result = cur_queue.get()
-
-            yield result
-
-        logger.info(f"Finished request {request_id}")
+        logger.info("Finished request %s", request_id)
 
     async def count_tokens(self, raw_text: str) -> int:
-        tokens: list[int] | list[str] = (await self.engine.get_tokenizer()).tokenize(
-            raw_text
-        )
-        return len(tokens)
+        tokenizer = self.engine.get_tokenizer()
+        if inspect.isawaitable(tokenizer):
+            tokenizer = await tokenizer
+        return len(tokenizer.encode(raw_text, add_special_tokens=False))

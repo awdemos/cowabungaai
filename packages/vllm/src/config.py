@@ -1,5 +1,3 @@
-from typing import Literal, Optional
-
 from confz import BaseConfig, EnvSource
 from pydantic import Field
 
@@ -7,86 +5,73 @@ from pydantic import Field
 class ConfigOptions(BaseConfig):
     tensor_parallel_size: int = Field(
         default=1,
+        ge=1,
         title="GPU Utilization Count",
-        description="The number of gpus to spread the tensor processing across."
-        "This must be divisible to the number of attention heads in the model",
-        examples=[1, 2, 3],
+        description="The number of GPUs to spread the tensor processing across.",
+        examples=[1, 2, 4],
     )
-    quantization: Literal[
-        "aqlm",
-        "bitsandbytes",
-        "awq",
-        "deepspeedfp",
-        "fp8",
-        "marlin",
-        "gptq_marlin_24",
-        "gptq_marlin",
-        "gptq",
-        "squeezellm",
-        "sparseml",
-        "None",
-        "",
-    ] = Field(
-        title="quantization",
-        description="Quantization type of the model"
-        "Force GPTQ instead of GPTQ_Marlin by explicitly providing `gptq` as value.",
-        examples=["awq", "fp8", "gptq_marlin", "gptq", "squeezellm", "None"],
+    quantization: str = Field(
+        default="None",
+        title="Quantization Method",
+        description=(
+            "Quantization method passed to vLLM (for example fp8, awq, gptq, "
+            "bitsandbytes, compressed-tensors). Use 'None' or '' for auto-detect."
+        ),
+        examples=["fp8", "awq", "gptq", "None"],
     )
-    load_format: Literal["auto", "safetensors", "npz", "pt", "bitsandbytes"] = Field(
-        title="quantization",
-        description="Load format for the type model and files",
-        examples=["auto", "safetensors", "npz", "pt", "bitsandbytes"],
+    load_format: str = Field(
+        default="auto",
+        title="Load Format",
+        description="Model weight load format passed to vLLM (auto, safetensors, pt, dummy, etc.).",
+        examples=["auto", "safetensors", "dummy"],
     )
     enforce_eager: bool = Field(
+        default=False,
         title="Enable Eager Mode",
-        description="Enable eager mode to start token generation immediately after prompt processing."
-        "Potentially reduces initial latency at the cost of slightly higher memory usage."
-        "Should be set to False in production environments with higher GPU memory.",
+        description=(
+            "Disable torch.compile and CUDA graphs when True. Avoids runtime "
+            "inductor compilation requirements in distroless containers."
+        ),
         examples=[True, False],
     )
     gpu_memory_utilization: float = Field(
+        default=0.90,
+        gt=0.0,
+        le=1.0,
         title="GPU Memory Limit",
-        description="Maximum amount of GPU vRAM allocated to the vLLM engine and worker(s)",
-        examples=[0.50, 0.80, 0.90],
+        description="Fraction of GPU memory allocated to the vLLM engine.",
+        examples=[0.80, 0.90],
     )
-    engine_use_ray: bool = Field(
-        title="Use Ray for Engine",
-        description="If True, uses Ray for managing the execution engine. Allows for distributed inferencing in multi-node situations.",
-        examples=[True, False],
-    )
-    worker_use_ray: bool = Field(
-        title="Use Ray for Worker",
-        description="If True, uses Ray for distributed worker management. Allows for distributed inferencing in multi-node situations.",
-        examples=[True, False],
+    distributed_executor_backend: str = Field(
+        default="mp",
+        title="Executor Backend",
+        description=(
+            "vLLM distributed executor backend (mp, uni, or ray when Ray is installed). "
+            "Replaces legacy engine_use_ray/worker_use_ray flags."
+        ),
+        examples=["mp", "ray"],
     )
     trust_remote_code: bool = Field(
+        default=False,
         title="Trust Downloaded Model Code",
-        description="Whether to trust inferencing code downloaded as part of the model download."
-        "Please review the Python code in the .model/ directory before trusting custom model code.",
+        description="Whether to execute custom modeling code from the model repository.",
         examples=[True, False],
     )
 
 
-class DownloadOptions(BaseConfig):
-    repo_id: str = Field(
-        description="The HuggingFace git repository ID",
-        examples=[
-            "defenseunicorns/Hermes-2-Pro-Mistral-7B-4bit-32g",
-            "justinthelaw/Phi-3-mini-128k-instruct-4bit-128g",
-        ],
-    )
-    revision: str = Field(
-        description="The HuggingFace repository git branch to use",
-        examples=["main", "gptq-4bit-64g-actorder_True"],
-    )
-
-
-# vLLM specific runtime configuration options
 class AppConfig(BaseConfig):
-    backend_options: ConfigOptions
+    backend_options: ConfigOptions = Field(default_factory=ConfigOptions)
     CONFIG_SOURCES = [
         EnvSource(
-            allow_all=True,
+            allow=[
+                "tensor_parallel_size",
+                "trust_remote_code",
+                "enforce_eager",
+                "quantization",
+                "gpu_memory_utilization",
+                "load_format",
+                "distributed_executor_backend",
+            ],
             prefix="VLLM_",
             remap={
                 "tensor_parallel_size": "backend_options.tensor_parallel_size",
@@ -94,23 +79,8 @@ class AppConfig(BaseConfig):
                 "enforce_eager": "backend_options.enforce_eager",
                 "quantization": "backend_options.quantization",
                 "gpu_memory_utilization": "backend_options.gpu_memory_utilization",
-                "worker_use_ray": "backend_options.worker_use_ray",
-                "engine_use_ray": "backend_options.engine_use_ray",
+                "distributed_executor_backend": "backend_options.distributed_executor_backend",
                 "load_format": "backend_options.load_format",
-            },
-        )
-    ]
-
-
-class DownloadConfig(BaseConfig):
-    download_options: Optional[DownloadOptions] = None
-    CONFIG_SOURCES = [
-        EnvSource(
-            allow_all=True,
-            prefix="COWABUNGA_",
-            remap={
-                "repo_id": "download_options.repo_id",
-                "revision": "download_options.revision",
             },
         )
     ]

@@ -43,6 +43,10 @@ spec:
           volumeMounts:
             {{- toYaml .Values.modelInjectionContainer.volumeMounts | nindent 12 }}
       volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.shmSize | default "2Gi" }}
         - name: cowabungaai-pv-storage
           persistentVolumeClaim:
             claimName: lfai-{{ .Values.nameOverride }}-pv-claim
@@ -70,11 +74,26 @@ spec:
               protocol: TCP
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: {{ .Values.service.port }}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.service.port }}
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: {{ .Values.service.port }}
+            periodSeconds: 20
           volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
             - name: cowabungaai-pv-storage
               mountPath: "/data"
             - name: cowabungaai-sdk-configmap
-              mountPath: "/home/cowabungaai/config.yaml"
+              mountPath: "/cowabungaai/config.yaml"
               subPath: "config.yaml"
               readOnly: true
       {{- with .Values.nodeSelector }}

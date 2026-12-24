@@ -95,11 +95,11 @@ and the ML backends run on modern Chainguard Python with NO Python 3.11:
 Backend builders pull SDK wheels from `${SDK_REGISTRY}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}`; `${SDK_DEST}`
 also holds SDK transitive wheels (pip ignores cross-Python-tag wheels in `--find-links` and fetches matching ones).
 `tokenizers` stays `0.23.3` (abi3) to satisfy both `transformers` (`>=0.23.1,<0.24`) and `faster-whisper` (`<1`).
-CUDA `packages/vllm` is a separate vendor stack (`nvidia/cuda` + pyenv 3.11.9 + `vllm==0.4.3`).
+`packages/vllm` uses Chainguard `python:latest-dev` pinned for BOTH builder and runtime (`vllm==0.35.0` declares `requires-python = ">=3.11,<3.15"` so Wolfi `python-3.14` + `python-3.14-dev` + `gcc` via apk in both stages; runtime needs `gcc` + `Python.h` because vLLM 0.35 compiles Triton C launchers at runtime) with PyPI CUDA 13 wheels (`torch==2.14.0`), no `nvidia/cuda` or pyenv. Runtime `ENV` sets `CUDA_HOME` to bundled `nvidia/cu13`, puts its `bin` on `PATH`, sets `VLLM_USE_FLASHINFER_SAMPLER=0` (FlashAttention 2 still selected for attention). Wrapper `VLLM_*` vars are popped from `os.environ` after `AppConfig()` load and before importing `vllm` (avoids vLLM unknown-env warnings). Local manual GPU runs without nvidia-container-toolkit must pass `-e TRITON_LIBCUDA_PATH=/usr/lib` when bind-mounting host `libcuda.so.1*` into `/usr/lib` and `--shm-size=4g`. Dockerfile installs pinned deps from pyproject before `COPY packages/vllm` so source edits rebuild in seconds. Verified on RTX 4060 Ti (sm89) with Qwen2.5-0.5B-Instruct on vLLM 0.35.0 (`torch==2.14.0+cu130`, Python 3.14.11): unit tests plus live gRPC health, `CountTokens`, unary `ChatComplete`, 20-chunk `ChatCompleteStream`, and 3-way concurrent requests (`['4','6','8']` no cross-talk) passed for both `enforce_eager=True` and `False` (torch.compile 21s + piecewise/FULL CUDA graphs); SIGTERM stop exit 0 in ~3s.
 Runtime uses `USER 65532:65532` and exec-form `ENTRYPOINT`/`HEALTHCHECK` via `/cowabungaai/.venv/bin/python` (no shell in runtime).
 Upstream `ghcr.io/defenseunicorns` base and image namespaces are purged; project images use
 `ghcr.io/awdemos/cowabungaai/...` consistently in Makefile, Zarf manifests, and chart values. Remaining non-Chainguard
-exceptions (CUDA vLLM/k3d, `kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
+exceptions (k3d GPU node image, `kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
 
 The build host runs docker = **podman 6.1.1 shim** over a rootful
 podman machine VM. Everything is non-root via the world-writable socket:
@@ -172,7 +172,7 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
    which also compiles cleanly on Chainguard native Python 3.15.
    Do not downgrade to 0.2.x.
 8. **vLLM image has no GGUF loader** (no gguf entry in
-   `QUANTIZATION_METHODS` at the pinned version) — GGUF models go to
+   `QUANTIZATION_METHODS` at `vllm==0.35.0`): GGUF models go to
    llama-cpp-python, not vLLM.
 
 ## Code Style

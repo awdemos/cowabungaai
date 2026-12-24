@@ -13,8 +13,7 @@ variables:
     tensor_parallel_size: "1"
     enforce_eager: "False"
     gpu_memory_utilization: "0.90"
-    worker_use_ray: "True"
-    engine_use_ray: "True"
+    distributed_executor_backend: "mp"
     quantization: "None"
     load_format: "auto"
     # CowabungaAI SDK runtime configuration (usually influenced by config.yaml in development)

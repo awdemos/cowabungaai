@@ -8,7 +8,7 @@ metadata:
 data:
   models.toml: |
     [[models]]
-        owned_by    = 'Defense Unicorns'
+        owned_by    = 'CowabungaAI'
         backend     = '{{ include "chart.fullname" . }}:50051'
         type        = 'gRPC'
         name        = '{{ .Values.nameOverride }}'

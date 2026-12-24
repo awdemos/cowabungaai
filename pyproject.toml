@@ -17,7 +17,7 @@ dependencies = [ # Dev dependencies needed for all of LeapfrogAI
     "ruff == 0.4.3",
     "python-dotenv == 1.0.1",
 ]
-requires-python = "~=3.11"
+requires-python = ">=3.12,<3.15"
 
 [project.optional-dependencies]
 dev = [
@@ -26,13 +26,13 @@ dev = [
     "requests",
     "requests-toolbelt",
     "pytest",
-    "huggingface_hub[cli,hf_transfer] ==0.25.1",
+    "huggingface_hub == 2.8.0",
     "fastapi == 0.115.0",
 ]
 
 dev-whisper = ["ctranslate2 ==4.4.0", "transformers[torch] == 4.45.1"]
 
-dev-vllm = ["confz == 2.0.1", "huggingface_hub ==0.25.1"]
+dev-vllm = ["confz == 2.1.0", "huggingface_hub == 2.8.0"]
 
 [tool.pip-tools]
 generate-hashes = true

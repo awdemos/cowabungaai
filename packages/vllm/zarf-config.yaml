@@ -5,8 +5,8 @@ package:
       image_version: "0.14.0"
       # x-release-please-end
 
-      model_repo_id: "TheBloke/Synthia-7B-v2.0-GPTQ"
-      model_revision: "gptq-4bit-32g-actorder_True"
+      model_repo_id: "Qwen/Qwen2.5-Coder-7B-Instruct"
+      model_revision: "main"
       model_path: "/data/.model/"
       name_override: "vllm"
   deploy:
@@ -16,8 +16,7 @@ package:
       tensor_parallel_size: "1"
       enforce_eager: "False"
       gpu_memory_utilization: "0.90"
-      worker_use_ray: "True"
-      engine_use_ray: "True"
+      distributed_executor_backend: "mp"
       quantization: "None"
       load_format: "auto"
       # CowabungaAI SDK runtime configuration (usually influenced by config.yaml in development)

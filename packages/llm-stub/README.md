@@ -55,10 +55,11 @@ natively on Chainguard Python 3.15 (`python:latest-dev` builder and
 and `whisper` use Wolfi's `python-3.14` on that same Chainguard base pair
 because `onnxruntime` 1.32.0 (also a dependency of `faster-whisper`) ships
 wheels up to `cp314` only. Once `onnxruntime` publishes `cp315` wheels, both
-can move to native Python 3.15 like `llm-stub`. GPU vLLM (separate pyenv
-3.11 stack) and k3d-gpu use vendor CUDA base images, and Turso/k3s
-sidecars use vendor `libsql-server`, `kiwigrid/k8s-sidecar`, and dev
-`registry:2` as documented exceptions.
+can move to native Python 3.15 like `llm-stub`. GPU vLLM also uses Wolfi's
+`python-3.14` on that Chainguard base pair (`vllm==0.35.0` requires Python
+`<3.15` and installs PyPI CUDA wheels, so no `nvidia/cuda` base image or pyenv
+is used). Vendor base images remain only for the k3d-gpu node image, Turso/k3s
+sidecars (`libsql-server`, `kiwigrid/k8s-sidecar`), and dev `registry:2`.
 
 ## Deploy notes
 

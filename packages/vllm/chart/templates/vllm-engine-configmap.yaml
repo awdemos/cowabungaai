@@ -8,7 +8,6 @@ data:
   VLLM_TENSOR_PARALLEL_SIZE: "{{ .Values.vllmConfig.tensorParallelSize }}"
   VLLM_ENFORCE_EAGER: "{{ .Values.vllmConfig.enforceEager }}"
   VLLM_GPU_MEMORY_UTILIZATION: "{{ .Values.vllmConfig.gpuMemoryUtilization }}"
-  VLLM_WORKER_USE_RAY: "{{ .Values.vllmConfig.workerUseRay }}"
-  VLLM_ENGINE_USE_RAY: "{{ .Values.vllmConfig.engineUseRay }}"
+  VLLM_DISTRIBUTED_EXECUTOR_BACKEND: "{{ .Values.vllmConfig.distributedExecutorBackend }}"
   VLLM_QUANTIZATION: "{{ .Values.vllmConfig.quantization }}"
   VLLM_LOAD_FORMAT: "{{ .Values.vllmConfig.loadFormat }}"
