@@ -523,6 +523,7 @@ cowabungaai/
 ├── legacy/                 # Optional legacy Python gRPC SDK and eval tooling
 ├── bundles/                # Optional UDS bundles
 ├── Makefile                # Native Rust, Forge, and optional Zarf build targets
+├── dagger.json             # Dagger module config (module code in .dagger/)
 └── AGENTS.md               # Verified operational rules for agents and maintainers
 ```
 
@@ -548,6 +549,33 @@ pre-commit run --all-files
 ```
 
 `rust/justfile` also provides `check`, `build`, `test` (nextest), `lint`, `fmt`, `audit`, `dev-api`, and `dev-repeater` recipes.
+
+### Dagger Build and Verification
+
+This repository ships a first-class [Dagger](https://dagger.io) module (`dagger.json` at the repo root, Python SDK module in `.dagger/src/cowabungaai/`) pinned to engine `v0.21.12`. All Rust and Python functions run inside pinned Chainguard containers. Rust checks use the CI-matching Rust `1.85` toolchain (including `rustfmt` and `clippy`), installed once into a content-cached container snapshot layer with retries, with persistent Dagger cache volumes for Cargo registry downloads and per-crate target directories.
+
+Functions (run from the repository root):
+
+- `dagger call lint`: `cargo fmt --all -- --check`, `cargo clippy --locked` for `cowabunga-api`, `cowabunga-ui`, and `cowabunga-db`, and `node --check` syntax validation over repository `.js`/`.mjs` files.
+- `dagger call test-python`: runs `scripts/test_run_eval_gates.py` (including Node parity tests) and the offline fixture eval gate.
+- `dagger call test-rust --package cowabunga-db` (or `--package cowabunga-api`, `cowabunga-ui`, `cowabunga-sdk`, `cowabunga-repeater`): runs `cargo test --locked` for one crate. Omit `--package` (or pass `all`) to run `cowabunga-db`, `cowabunga-api`, and `cowabunga-ui` concurrently.
+- `dagger call build-image --target api`: builds `packages/api/Dockerfile` from repo context (`targets: api`, `ui`, `migrations`, `repeater`, `llm-stub`) and returns the Dagger `Container`. Chain `publish --address <registry/image:tag>` to push to a registry.
+- `dagger call smoke-image --target api`: builds a Dockerfile and health-checks it with Dagger service bindings (`api` `/healthz`, `ui` `/healthz` and `/login`, `repeater` TCP 50051, `migrations` one-shot run).
+- `dagger call ci`: runs `lint`, `test-python`, and `test-rust` concurrently and fails if any component fails.
+
+On rootless Podman hosts (and hosts with systemd-resolved stub DNS), Dagger's default Docker provider can hang on `docker exec` stdio tunnels and default to unreachable container DNS upstreams. Use the included helper, which starts (or reuses) a local engine container with a host-mounted unix socket, working upstream DNS, and Dagger Cloud telemetry disabled:
+
+```bash
+# Option 1: pass dagger arguments directly through the helper
+scripts/dagger-local.sh call lint
+scripts/dagger-local.sh call smoke-image --target api
+
+# Option 2: export the socket environment into your shell, then call dagger normally
+eval "$(scripts/dagger-local.sh)"
+dagger call test-python
+```
+
+Override the container runtime (`docker` vs `podman`), engine name, or socket directory with `COWABUNGA_DAGGER_RUNTIME`, `COWABUNGA_DAGGER_ENGINE_NAME`, or `COWABUNGA_DAGGER_SOCK_DIR`. After editing `.dagger/src/cowabungaai/main.py` signatures, run `scripts/dagger-local.sh develop` (or `dagger develop` with the socket environment) to regenerate the gitignored `.dagger/sdk` runtime bindings. On standard Docker Desktop or Linux Docker Engine hosts, plain `dagger call ...` also works directly.
 
 ## Contributing and Community
 
