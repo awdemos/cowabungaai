@@ -4,23 +4,20 @@ ARG SDK_DEST=src/cowabunga_sdk/build
 
 USER root
 
-RUN P315=$(apk info -q | grep -E "^(python-3\.15|py3\.15)" || true); \
-    apk update -q && { [ -z "$P315" ] || apk del $P315; } && \
-    for _ in 1 2 3 4 5; do \
-      if apk add --no-cache --timeout 30 python-3.11 python-3.11-dev py3.11-pip && \
-          /usr/bin/python3.11 --version; then break; fi; \
-      sleep 3; \
-    done && /usr/bin/python3.11 --version
-
 WORKDIR /cowabungaai
+
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN /usr/bin/python -m venv .venv
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
 COPY ./legacy/cowabunga_sdk /cowabungaai/src/cowabunga_sdk
 
-RUN /usr/bin/python3.11 -m venv .venv
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
-
-RUN rm -f ${SDK_DEST}/*.whl && \
-    python -m pip wheel src/cowabunga_sdk -w ${SDK_DEST}
+RUN python -m pip install --upgrade setuptools==84.2.1 wheel && \
+    rm -f ${SDK_DEST}/*.whl && \
+    python -m pip wheel src/cowabunga_sdk -w ${SDK_DEST} && \
+    python -m pip install --no-index --find-links=${SDK_DEST} cowabunga-sdk && \
+    python -c "import cowabunga_sdk; print('cowabunga_sdk python', __import__('platform').python_version())"
 
 # Add CowabungaAI labels
 LABEL org.opencontainers.image.title="CowabungaAI SDK"

@@ -1,5 +1,6 @@
-# Tiny text-embeddings: ONNX MiniLM + onnxruntime-cpu (no torch).
-# ~350MB image vs ~5.75GB for the torch/InstructorEmbedding variant.
+# Tiny text-embeddings: ONNX MiniLM + onnxruntime (no torch).
+# Uses Python 3.14 (Wolfi python-3.14 on Chainguard Python base) until upstream
+# onnxruntime publishes cp315 wheels; all other Python images use native 3.15.
 ARG LOCAL_VERSION
 ARG SDK_REGISTRY=ghcr.io
 ARG CG_PYTHON_DEV=cgr.dev/chainguard/python:latest-dev@sha256:d810424026be55b9c07a3fa366a0910c3c2d27a90e8c81b4cd1f64c80b8d037d
@@ -12,31 +13,30 @@ ARG SDK_DEST=src/cowabunga_sdk/build
 USER root
 WORKDIR /cowabungaai
 
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
 RUN P315=$(apk info -q | grep -E "^(python-3\.15|py3\.15)" || true); \
     apk update -q && { [ -z "$P315" ] || apk del $P315; } && \
     for _ in 1 2 3 4 5; do \
-      if apk add --no-cache --timeout 30 python-3.11 python-3.11-dev py3.11-pip build-base libgomp && \
-          /usr/bin/python3.11 --version; then break; fi; \
+      if apk add --no-cache --timeout 30 python-3.14 python-3.14-dev py3.14-pip libgomp && \
+          /usr/bin/python3.14 --version; then break; fi; \
       sleep 3; \
-    done && /usr/bin/python3.11 --version
+    done && /usr/bin/python3.14 --version
 
-# create virtual environment for light-weight portability and minimal libraries
-RUN python3.11 -m venv .venv
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
+RUN /usr/bin/python3.14 -m venv .venv
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
-# copy and install all python dependencies
 COPY --from=sdk /cowabungaai/${SDK_DEST} ${SDK_DEST}
 COPY packages/text-embeddings-tiny packages/text-embeddings-tiny
 
 RUN rm -f packages/text-embeddings-tiny/build/*.whl && \
-    python -m pip install --no-cache-dir "onnxruntime==1.18.1" "numpy==1.26.4" "tokenizers==0.19.1" "huggingface_hub==0.25.1" && \
     python -m pip wheel packages/text-embeddings-tiny -w packages/text-embeddings-tiny/build --find-links=${SDK_DEST} && \
     python -m pip install packages/text-embeddings-tiny/build/lfai_text_embeddings_tiny*.whl --no-index --find-links=packages/text-embeddings-tiny/build/
 
 FROM ${CG_PYTHON} AS runtime
 
 USER root
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
 WORKDIR /cowabungaai
 
@@ -51,9 +51,9 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-COPY --from=builder /usr/bin/python3.11 /usr/bin/python3.11
-COPY --from=builder /usr/lib/libpython3.11.so.1.0 /usr/lib/libpython3.11.so.1.0
-COPY --from=builder /usr/lib/python3.11 /usr/lib/python3.11
+COPY --from=builder /usr/bin/python3.14 /usr/bin/python3.14
+COPY --from=builder /usr/lib/libpython3.14.so.1.0 /usr/lib/libpython3.14.so.1.0
+COPY --from=builder /usr/lib/python3.14 /usr/lib/python3.14
 COPY --from=builder /usr/lib/libgomp.so.1 /usr/lib/libgomp.so.1
 COPY --from=builder /usr/lib/libgomp.so.1.0.0 /usr/lib/libgomp.so.1.0.0
 COPY --chown=65532:65532 --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/

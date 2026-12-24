@@ -1,6 +1,6 @@
 ARG LOCAL_VERSION=0bf35225
 
-FROM cgr.dev/chainguard/python:latest-dev@sha256:9e1aef22e92535315e6789dfbb15e74909c8d85e6ed4b3c21d579753fda744c6 AS builder
+FROM cgr.dev/chainguard/python:latest-dev@sha256:d810424026be55b9c07a3fa366a0910c3c2d27a90e8c81b4cd1f64c80b8d037d AS builder
 USER 0:0
 
 ENV PIP_NO_CACHE_DIR=1 \

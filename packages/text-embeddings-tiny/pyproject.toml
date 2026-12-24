@@ -7,16 +7,16 @@ version = "0.14.0"
 # x-release-please-end
 
 dependencies = [
-    "onnxruntime == 1.18.1",
-    "numpy == 1.26.4",
-    "tokenizers == 0.19.1",
+    "onnxruntime == 1.32.0",
+    "numpy == 2.5.5",
+    "tokenizers == 0.23.3",
     "cowabunga-sdk",
 ]
-requires-python = "~=3.11"
+requires-python = ">=3.14,<3.15"
 readme = "README.md"
 
 [project.optional-dependencies]
-dev = ["huggingface_hub ==0.25.1"]
+dev = ["huggingface_hub == 2.8.0"]
 
 [tool.pip-tools]
 generate-hashes = true

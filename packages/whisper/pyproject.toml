@@ -7,19 +7,21 @@ version = "0.14.0"
 # x-release-please-end
 
 dependencies = [
-    "faster-whisper == 1.0.3",
-    # faster_whisper.utils imports requests at module import time; without the
-    # [dev] extra (CPU builds) nothing else pulls it in transitively.
+    "faster-whisper == 1.2.1",
+    "ctranslate2 == 4.9.4",
+    "onnxruntime == 1.32.0",
+    "av == 19.1.0",
+    "tokenizers == 0.23.3",
     "requests",
-    "huggingface_hub",
+    "huggingface_hub == 2.8.0",
     "cowabunga-sdk",
 ]
-requires-python = "~=3.11"
+requires-python = ">=3.14,<3.15"
 readme = "README.md"
 
 [project.optional-dependencies]
 
-dev = ["ctranslate2 ==4.4.0", "transformers[torch] == 4.45.1"]
+dev = ["ctranslate2 == 4.9.4", "transformers[torch] == 5.27.1"]
 
 [tool.pip-tools]
 generate-hashes = true

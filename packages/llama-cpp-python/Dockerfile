@@ -10,17 +10,15 @@ ARG SDK_DEST=src/cowabunga_sdk/build
 USER root
 WORKDIR /cowabungaai
 
-RUN P315=$(apk info -q | grep -E "^(python-3\.15|py3\.15)" || true); \
-    apk update -q && { [ -z "$P315" ] || apk del $P315; } && \
-    for _ in 1 2 3 4 5; do \
-      if apk add --no-cache --timeout 30 python-3.11 python-3.11-dev py3.11-pip build-base cmake libgomp && \
-          /usr/bin/python3.11 --version && test -x /usr/bin/cmake; then break; fi; \
-      sleep 3; \
-    done && /usr/bin/python3.11 --version && test -x /usr/bin/cmake
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# create virtual environment for light-weight portability and minimal libraries
-RUN python3.11 -m venv .venv
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
+RUN for _ in 1 2 3 4 5; do \
+      if apk add --no-cache --timeout 30 build-base cmake libgomp && test -x /usr/bin/cmake; then break; fi; \
+      sleep 3; \
+    done && test -x /usr/bin/cmake
+
+RUN /usr/bin/python -m venv .venv
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
 # copy the llama-cpp-python build dependencies over
 # NOTE: We are copying to this filename because installing 'optional extras' from a wheel requires the absolute path to the wheel file (instead of a wildcard whl)
@@ -38,7 +36,7 @@ RUN mkdir -p /data/.model && touch /data/.model/.keep
 FROM ${CG_PYTHON} AS runtime
 
 USER root
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
 WORKDIR /cowabungaai
 
@@ -53,13 +51,9 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-COPY --from=builder /usr/bin/python3.11 /usr/bin/python3.11
-COPY --from=builder /usr/lib/libpython3.11.so.1.0 /usr/lib/libpython3.11.so.1.0
-COPY --from=builder /usr/lib/python3.11 /usr/lib/python3.11
 COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
 
-# The runtime image is a minimal Wolfi Python image and lacks libgomp, which
-# llama-cpp-python's libllama.so requires.
+# The Chainguard distroless python runtime lacks libgomp, which libllama.so requires.
 COPY --from=builder /usr/lib/libgomp.so.1 /usr/lib/libgomp.so.1
 COPY --from=builder /usr/lib/libgomp.so.1.0.0 /usr/lib/libgomp.so.1.0.0
 

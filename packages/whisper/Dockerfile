@@ -1,3 +1,5 @@
+# Uses Python 3.14 (Wolfi python-3.14 on Chainguard Python base) because
+# faster-whisper pulls onnxruntime, which publishes wheels only up to cp314.
 ARG LOCAL_VERSION
 ARG SDK_REGISTRY=ghcr.io
 ARG CG_PYTHON_DEV=cgr.dev/chainguard/python:latest-dev@sha256:d810424026be55b9c07a3fa366a0910c3c2d27a90e8c81b4cd1f64c80b8d037d
@@ -12,18 +14,19 @@ ARG SDK_DEST=src/cowabunga_sdk/build
 
 WORKDIR /cowabungaai
 
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
 RUN P315=$(apk info -q | grep -E "^(python-3\.15|py3\.15)" || true); \
     apk update -q && { [ -z "$P315" ] || apk del $P315; } && \
     for _ in 1 2 3 4 5; do \
-      if apk add --no-cache --timeout 30 python-3.11 python-3.11-dev py3.11-pip build-base libgomp && \
-          /usr/bin/python3.11 --version; then break; fi; \
+      if apk add --no-cache --timeout 30 python-3.14 python-3.14-dev py3.14-pip libgomp && \
+          /usr/bin/python3.14 --version; then break; fi; \
       sleep 3; \
-    done && /usr/bin/python3.11 --version
+    done && /usr/bin/python3.14 --version
 
-# create virtual environment for light-weight portability and minimal libraries
-RUN python3.11 -m venv .venv
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
-RUN pip install --upgrade "pip<24" "setuptools<71" wheel pybind11 Cython
+RUN /usr/bin/python3.14 -m venv .venv
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
+RUN python -m pip install --upgrade setuptools wheel
 
 COPY --from=sdk /cowabungaai/${SDK_DEST} ${SDK_DEST}
 COPY packages/whisper packages/whisper
@@ -32,14 +35,13 @@ COPY packages/whisper packages/whisper
 # GPU/CI build; pass WHISPER_EXTRAS= (empty) for a CPU image without the torch dev stack.
 ARG WHISPER_EXTRAS="[dev]"
 RUN rm -f packages/whisper/build/*.whl &&\
-    python -m pip wheel "packages/whisper${WHISPER_EXTRAS}" -w packages/whisper/build --find-links=${SDK_DEST} --no-build-isolation &&\
-    pip install packages/whisper/build/lfai_whisper*.whl --no-index --find-links=packages/whisper/build/ &&\
-    python -m pip uninstall -y pip setuptools wheel Cython pybind11
+    python -m pip wheel "packages/whisper${WHISPER_EXTRAS}" -w packages/whisper/build --find-links=${SDK_DEST} &&\
+    python -m pip install packages/whisper/build/lfai_whisper*.whl --no-index --find-links=packages/whisper/build/
 
 FROM ${CG_PYTHON} AS runtime
 
 USER root
-ENV PATH="/cowabungaai/.venv/bin:/usr/bin:$PATH"
+ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
 WORKDIR /cowabungaai
 
@@ -56,17 +58,17 @@ LABEL maintainer="CowabungaAI Team"
 
 # faster-whisper decodes audio through PyAV (bundled in the venv as av.libs);
 # the ffmpeg/ffprobe binaries and codec libraries are not used by main.py.
-COPY --from=builder /usr/bin/python3.11 /usr/bin/python3.11
-COPY --from=builder /usr/lib/libpython3.11.so.1.0 /usr/lib/libpython3.11.so.1.0
-COPY --from=builder /usr/lib/python3.11 /usr/lib/python3.11
+COPY --from=builder /usr/bin/python3.14 /usr/bin/python3.14
+COPY --from=builder /usr/lib/libpython3.14.so.1.0 /usr/lib/libpython3.14.so.1.0
+COPY --from=builder /usr/lib/python3.14 /usr/lib/python3.14
 COPY --from=builder /usr/lib/libgomp.so.1 /usr/lib/libgomp.so.1
 COPY --from=builder /usr/lib/libgomp.so.1.0.0 /usr/lib/libgomp.so.1.0.0
 COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
 
 # set the path to the cuda 11.8 dependencies
 ENV LD_LIBRARY_PATH=\
-/cowabungaai/.venv/lib64/python3.11/site-packages/nvidia/cublas/lib:\
-/cowabungaai/.venv/lib64/python3.11/site-packages/nvidia/cudnn/lib
+/cowabungaai/.venv/lib64/python3.14/site-packages/nvidia/cublas/lib:\
+/cowabungaai/.venv/lib64/python3.14/site-packages/nvidia/cudnn/lib
 
 # --chmod: build contexts with a restrictive umask (e.g. 0077 checkouts) would
 # otherwise preserve 0600 modes and the non-root runtime user couldn't read these.

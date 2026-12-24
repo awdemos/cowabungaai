@@ -76,17 +76,27 @@ into `glibc-dynamic` with `serve_with_shutdown` graceful SIGTERM/SIGINT shutdown
 `python:latest` runtime pinned by digest, installing pinned cp315 wheels (`grpcio==1.86.1`,
 `protobuf==7.37.1`, etc.) and `legacy/cowabunga_sdk` via `--no-deps --no-build-isolation` from
 `/tmp/build/cowabunga_sdk` (context `.`, directory basename `cowabunga_sdk` matters for setuptools `where=["../"]`).
-ML Python gRPC backends (`llama-cpp-python`, `text-embeddings`, `text-embeddings-tiny`, `whisper`) and `cowabunga-sdk`
-also use Chainguard `python:latest-dev` builder and shell-free `python:latest` runtime pinned by digest (both glibc 2.44).
-Builders remove preinstalled `python-3.15*`/`py3.15*` apk packages (they conflict on virtual `python-3`/`python3-dev` and
-`cmd:pip`) and `apk add python-3.11 python-3.11-dev py3.11-pip` (3.11.18 on glibc 2.44 + OpenSSL 4.0.5; do NOT build CPython
-3.11 from source against Wolfi `openssl-4.0-dev`: `_ssl.c` fails on incomplete `ASN1_STRING` types, and `wolfi-base:latest`
-glibc is too old for Wolfi's `python-3.11`). Runtimes copy `/usr/bin/python3.11`, `/usr/lib/libpython3.11.so.1.0`,
-`/usr/lib/python3.11`, `libgomp.so.1` (`libgomp.so.1.0.0`), and `/cowabungaai/.venv` from builder (`python:latest` already
-ships `libffi`, `libexpat`, `libssl.so.4`/`libcrypto.so.4`, `libz`, `libstdc++`, `libgcc_s`, `libsqlite3`, `liblzma`, `libbz2`,
-but NOT `libgomp` or `libpython3.11`). Backend builders pull SDK wheels from
-`${SDK_REGISTRY}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}`. Runtime uses `USER 65532:65532` and exec-form
-`ENTRYPOINT`/`HEALTHCHECK` via `/cowabungaai/.venv/bin/python` (no shell or curl in `python:latest`).
+`cowabunga-sdk` (`requires-python = ">=3.12"`, `grpcio==1.86.1`, `protobuf==7.37.1`, `pydantic==2.14.4`, `confz==2.1.0`)
+and the ML backends run on modern Chainguard Python with NO Python 3.11:
+
+- Python 3.15 native (`python:latest` runtime already contains `/usr/bin/python3.15` and `libpython3.15`, so backends only
+  copy `.venv` and `libgomp`): `llama-cpp-python` (`llama-cpp-python==0.3.38` compiled from sdist, `numpy==2.5.5` via dep),
+  `text-embeddings` (`torch==2.16.0` cp315, `numpy==2.5.5`, `sentence-transformers==5.3.0`, `transformers==5.27.1`,
+  `tokenizers==0.23.3` abi3, `InstructorEmbedding==1.0.1`, `tqdm==4.70.2`). Do NOT bump `sentence-transformers` to 6.x:
+  `InstructorEmbedding` 1.0.1 calls `self._text_length`, which ST 6.x removed (verified via real `encode` test; ST 5.3.0
+  retains it and allows `transformers<6.0.0`).
+- Python 3.14 (`text-embeddings-tiny` and `whisper`) ONLY because upstream `onnxruntime` 1.32.0 publishes wheels up to
+  `cp314` (and `faster-whisper==1.2.1` depends on `onnxruntime`): builders `apk del` `python-3.15*`/`py3.15*` packages
+  (conflict on virtual `python-3`/`python3-dev`) and install `python-3.14 python-3.14-dev py3.14-pip libgomp`; runtimes copy
+  `/usr/bin/python3.14`, `/usr/lib/libpython3.14.so.1.0`, `/usr/lib/python3.14`, `libgomp.so.1` (`libgomp.so.1.0.0`), and
+  `/cowabungaai/.venv` from builder (runtime `python:latest` ships OpenSSL 4 `libssl.so.4`/`libcrypto.so.4` and `libffi`,
+  `libexpat`, `libstdc++`, `libgcc_s`, `libsqlite3`, `liblzma`, `libbz2`, NOT `libgomp` or `libpython3.14`). When `onnxruntime`
+  ships cp315 wheels, these two can switch straight to the native 3.15 pattern (drop apk python + 3 runtime COPY lines).
+Backend builders pull SDK wheels from `${SDK_REGISTRY}/awdemos/cowabungaai/cowabunga-sdk:${LOCAL_VERSION}`; `${SDK_DEST}`
+also holds SDK transitive wheels (pip ignores cross-Python-tag wheels in `--find-links` and fetches matching ones).
+`tokenizers` stays `0.23.3` (abi3) to satisfy both `transformers` (`>=0.23.1,<0.24`) and `faster-whisper` (`<1`).
+CUDA `packages/vllm` is a separate vendor stack (`nvidia/cuda` + pyenv 3.11.9 + `vllm==0.4.3`).
+Runtime uses `USER 65532:65532` and exec-form `ENTRYPOINT`/`HEALTHCHECK` via `/cowabungaai/.venv/bin/python` (no shell in runtime).
 Upstream `ghcr.io/defenseunicorns` base and image namespaces are purged; project images use
 `ghcr.io/awdemos/cowabungaai/...` consistently in Makefile, Zarf manifests, and chart values. Remaining non-Chainguard
 exceptions (CUDA vLLM/k3d, `kiwigrid/k8s-sidecar`, vendor `libsql-server`, dev `registry:2`) are listed in `README.md`.
@@ -158,8 +168,9 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
    normalized to `model.onnx`.
 7. **GGUF architecture support**: `prism-ml/Ternary-Bonsai-1.7B-gguf`
    declares `general.architecture=qwen3` — needs llama-cpp-python
-   >= 0.3.x (qwen3 support, Apr 2025). The repo pinned 0.2.72 and was
-   bumped to 0.3.20 for this reason. Do not downgrade blindly.
+   >= 0.3.x (qwen3 support). `packages/llama-cpp-python` pins `0.3.38`,
+   which also compiles cleanly on Chainguard native Python 3.15.
+   Do not downgrade to 0.2.x.
 8. **vLLM image has no GGUF loader** (no gguf entry in
    `QUANTIZATION_METHODS` at the pinned version) — GGUF models go to
    llama-cpp-python, not vLLM.

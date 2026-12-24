@@ -6,12 +6,12 @@ description = "A LeapfrogAI API-compatible llama-cpp-python wrapper for quantize
 version = "0.14.0"
 # x-release-please-end
 
-dependencies = ["llama-cpp-python == 0.2.72", "cowabunga-sdk"]
-requires-python = "~=3.11"
+dependencies = ["llama-cpp-python == 0.3.38", "cowabunga-sdk"]
+requires-python = ">=3.12"
 readme = "README.md"
 
 [project.optional-dependencies]
-dev = ["huggingface_hub[cli,hf_transfer] ==0.25.1"]
+dev = ["huggingface_hub == 2.8.0"]
 
 [tool.pip-tools]
 generate-hashes = true

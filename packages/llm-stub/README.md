@@ -49,18 +49,14 @@ with context `.` as shown above).
 
 ### Python versions for ML backends
 
-`llm-stub` uses Chainguard Python 3.15 with cp315 `grpcio` wheels.
-ML model images (`llama-cpp-python`, `text-embeddings`,
-`text-embeddings-tiny`, `whisper`) also build on Chainguard Python
-(`python:latest-dev` builder and `python:latest` distroless runtime, both
-pinned by digest). Because `onnxruntime==1.18.1`, `torch==2.2.2`,
-`ctranslate2==4.4.0`, and `numpy==1.26.4` are pinned to CPython 3.11
-(`cp311`) wheels, their builders replace preinstalled Python 3.15 packages
-with Wolfi's prebuilt `python-3.11` apk packages on Chainguard's glibc 2.44 /
-OpenSSL 4 `python:latest-dev` image and build a Python 3.11 venv there.
-Runtimes copy `python3.11`, `libpython3.11.so.1.0`, its stdlib, `libgomp`, and
-the venv into the shell-free Chainguard `python:latest` image.
-GPU vLLM and k3d-gpu use vendor CUDA base images, and Turso/k3s
+`llm-stub`, `cowabunga-sdk`, `llama-cpp-python`, and `text-embeddings` run
+natively on Chainguard Python 3.15 (`python:latest-dev` builder and
+`python:latest` distroless runtime, pinned by digest). `text-embeddings-tiny`
+and `whisper` use Wolfi's `python-3.14` on that same Chainguard base pair
+because `onnxruntime` 1.32.0 (also a dependency of `faster-whisper`) ships
+wheels up to `cp314` only. Once `onnxruntime` publishes `cp315` wheels, both
+can move to native Python 3.15 like `llm-stub`. GPU vLLM (separate pyenv
+3.11 stack) and k3d-gpu use vendor CUDA base images, and Turso/k3s
 sidecars use vendor `libsql-server`, `kiwigrid/k8s-sidecar`, and dev
 `registry:2` as documented exceptions.
 
