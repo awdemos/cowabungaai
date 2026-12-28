@@ -1,0 +1,13 @@
+FROM localhost/cowabungaai/llama-cpp-gpu:podman
+
+COPY deploy/podman/lfm_embed.py /app/lfm_embed.py
+
+ENV LFM_MODEL_PATH=/data/.model/model.gguf \
+    COWABUNGA_N_GPU_LAYERS=-1 \
+    COWABUNGA_LFM_CTX=1024 \
+    COWABUNGA_LFM_BATCH=1024 \
+    COWABUNGA_LFM_UBATCH=1024
+
+EXPOSE 50051
+
+CMD ["python", "-u", "/app/lfm_embed.py"]

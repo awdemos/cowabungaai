@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$SCRIPT_DIR"
+
+NETWORK="cowabungaai-net"
+DATA_DIR="${COWABUNGA_PODMAN_DATA_DIR:-$HOME/.local/share/cowabungaai-podman}"
+ENV_FILE="$SCRIPT_DIR/.env"
+TURSO_IMAGE="ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67"
+
+REBUILD=0
+SKIP_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --rebuild) REBUILD=1 ;;
+    --no-build) SKIP_BUILD=1 ;;
+    *) echo "Unknown arg: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [ ! -f "$ENV_FILE" ]; then
+  python3 - "$ENV_FILE" <<'PY'
+import hashlib, secrets, sys
+unique = secrets.token_hex(32)
+checksum = hashlib.sha256(unique.encode()).hexdigest()[:8]
+lines = {
+    "API_KEY": f"lfai_{unique}_{checksum}",
+}
+with open(sys.argv[1], "w") as f:
+    for k, v in lines.items():
+        f.write(f"{k}={v}\n")
+PY
+  chmod 0600 "$ENV_FILE"
+fi
+set -a
+source "$ENV_FILE"
+set +a
+
+mkdir -p "$SCRIPT_DIR/models/lfm3" "$SCRIPT_DIR/models/lfm-embed"
+if [ ! -f "$SCRIPT_DIR/models/lfm3/model.gguf" ]; then
+  echo ">>> Downloading LiquidAI LFM3-1.7B Q4_K_M GGUF"
+  curl -L --fail --retry 3 -o "$SCRIPT_DIR/models/lfm3/model.gguf" \
+    https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf
+fi
+if [ ! -f "$SCRIPT_DIR/models/lfm-embed/model.gguf" ]; then
+  echo ">>> Downloading LiquidAI LFM2.5-Embedding-350M Q8_0 GGUF"
+  curl -L --fail --retry 3 -o "$SCRIPT_DIR/models/lfm-embed/model.gguf" \
+    https://huggingface.co/LiquidAI/LFM2.5-Embedding-350M-GGUF/resolve/main/LFM2.5-Embedding-350M-Q8_0.gguf
+fi
+
+build_if_needed() {
+  local tag="$1" dockerfile="$2" context="$3"
+  if [ "$SKIP_BUILD" = "1" ]; then
+    return 0
+  fi
+  if [ "$REBUILD" = "1" ] || ! podman image exists "$tag"; then
+    echo ">>> Building $tag"
+    podman build --security-opt label=disable -f "$dockerfile" -t "$tag" "$context"
+  else
+    echo ">>> Using existing image $tag"
+  fi
+}
+
+if ! podman image exists "localhost/cowabungaai/turso:podman"; then
+  podman tag "$TURSO_IMAGE" localhost/cowabungaai/turso:podman
+fi
+
+build_if_needed "localhost/cowabungaai/api:podman" "$SCRIPT_DIR/Dockerfile.api" "$REPO_ROOT"
+build_if_needed "localhost/cowabungaai/repeater:podman" "$SCRIPT_DIR/Dockerfile.repeater" "$REPO_ROOT"
+build_if_needed "localhost/cowabungaai/embeddings-gpu:podman" "$SCRIPT_DIR/Dockerfile.embeddings-lfm" "$REPO_ROOT"
+build_if_needed "localhost/cowabungaai/llama-cpp-gpu:podman" "$SCRIPT_DIR/Dockerfile.llama-cpp-gpu" "$REPO_ROOT"
+
+if [ "$SKIP_BUILD" != "1" ]; then
+  (cd "$REPO_ROOT/rust" && cargo build -p cowabunga-ui --release)
+  cp "$REPO_ROOT/rust/target/release/cowabunga-ui" "$SCRIPT_DIR/cowabunga-ui-bin"
+  podman build --security-opt label=disable -f "$SCRIPT_DIR/Dockerfile.cowabunga-ui" \
+    -t localhost/cowabungaai/cowabunga-ui:podman "$SCRIPT_DIR"
+fi
+
+if [ "$REBUILD" = "1" ] || ! podman image exists "localhost/cowabungaai/rust-repeater:podman"; then
+  if [ "$REBUILD" = "1" ] || [ ! -f "$SCRIPT_DIR/rust-repeater-bin" ]; then
+    (cd "$REPO_ROOT/rust" && cargo build -p cowabunga-repeater --release)
+    cp "$REPO_ROOT/rust/target/release/cowabunga-repeater" "$SCRIPT_DIR/rust-repeater-bin"
+  fi
+  podman build --security-opt label=disable -f "$SCRIPT_DIR/Dockerfile.rust-repeater" \
+    -t localhost/cowabungaai/rust-repeater:podman "$SCRIPT_DIR"
+fi
+
+podman network inspect "$NETWORK" >/dev/null 2>&1 || podman network create "$NETWORK" >/dev/null
+mkdir -p "$DATA_DIR/turso"
+
+start_gpu_container() {
+  local name="$1"
+  shift
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman run -d --name "$name" --pull=never --restart=on-failure:5 \
+    --network "$NETWORK" --network-alias "${name#cowabungaai-}" \
+    --device nvidia.com/gpu=all --security-opt label=disable \
+    "$@" >/dev/null
+}
+
+echo ">>> Starting turso (sqld)"
+start_gpu_container cowabungaai-turso \
+  -p 127.0.0.1:18082:8080 \
+  -e SQLD_DB_PATH=/data -e SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080 \
+  -v "$DATA_DIR/turso:/data" \
+  localhost/cowabungaai/turso:podman
+
+echo ">>> Waiting for turso HTTP pipeline"
+for i in $(seq 1 120); do
+  if python3 - <<'PY' >/dev/null 2>&1
+import json, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:18082/v2/pipeline",
+    data=json.dumps({"requests": [{"type": "execute", "stmt": {"sql": "SELECT 1"}}]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=3) as r:
+    body = json.load(r)
+assert body["results"][0]["type"] == "ok", body
+PY
+  then
+    break
+  fi
+  if [ "$i" = "120" ]; then
+    echo "turso did not become ready" >&2
+    podman logs --tail 40 cowabungaai-turso >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+echo ">>> Applying Turso schema and bootstrap API key"
+python3 - "$SCRIPT_DIR/turso/init.sql" "$API_KEY" <<'PY'
+import hashlib, json, sys, time, urllib.request
+
+sql_text = open(sys.argv[1]).read()
+api_key = sys.argv[2]
+parts = api_key.split("_")
+unique, checksum = parts[1], parts[2]
+
+stmts = [s.strip() for s in sql_text.split(";") if s.strip()]
+now = int(time.time())
+stmts.append(
+    "INSERT INTO api_keys (id, user_id, api_key, key_hash, name, created_at, expires_at, is_active, checksum) "
+    f"VALUES ('seed-podman-key', 'andrew', '{unique}', '{hashlib.sha256(unique.encode()).hexdigest()}', "
+    f"'podman-bootstrap', {now}, {now + 90*86400}, 1, '{checksum}') "
+    "ON CONFLICT(id) DO UPDATE SET api_key=excluded.api_key, checksum=excluded.checksum, expires_at=excluded.expires_at"
+)
+
+for start in range(0, len(stmts), 25):
+    chunk = stmts[start:start + 25]
+    payload = {"requests": [{"type": "execute", "stmt": {"sql": s}} for s in chunk]}
+    req = urllib.request.Request(
+        "http://127.0.0.1:18082/v2/pipeline",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        body = json.load(r)
+    for idx, res in enumerate(body.get("results", [])):
+        if res.get("type") == "error":
+            raise SystemExit(f"SQL failed: {chunk[idx]}\n{res}")
+print(f"Applied {len(stmts)} SQL statements")
+PY
+
+echo ">>> Starting model backend nodes"
+start_gpu_container cowabungaai-llama-cpp \
+  -p 127.0.0.1:50061:50051 \
+  -e COWABUNGA_N_GPU_LAYERS=-1 \
+  -e COWABUNGA_LLAMA_VERBOSE=false \
+  -e COWABUNGA_LLAMA_WARMUP=true \
+  -e COWABUNGA_N_BATCH=128 \
+  -e COWABUNGA_N_UBATCH=128 \
+  -e COWABUNGA_FLASH_ATTN=true \
+  -e COWABUNGA_DEFAULT_TOP_K=50 \
+  -e COWABUNGA_DEFAULT_TOP_P=1.0 \
+  -e COWABUNGA_DEFAULT_REPEAT_PENALTY=1.1 \
+  -e OMP_NUM_THREADS=4 \
+  -v "$SCRIPT_DIR/models/lfm3/model.gguf:/data/.model/model.gguf:ro" \
+  localhost/cowabungaai/llama-cpp-gpu:podman
+
+start_gpu_container cowabungaai-embeddings \
+  -p 127.0.0.1:50062:50051 \
+  -e COWABUNGA_N_GPU_LAYERS=-1 \
+  -v "$SCRIPT_DIR/models/lfm-embed:/data/.model:ro" \
+  localhost/cowabungaai/embeddings-gpu:podman
+
+start_gpu_container cowabungaai-repeater \
+  -p 127.0.0.1:50063:50051 \
+  localhost/cowabungaai/repeater:podman
+
+start_gpu_container cowabungaai-rust-repeater \
+  -p 127.0.0.1:50064:50051 \
+  localhost/cowabungaai/rust-repeater:podman
+
+echo ">>> Starting api"
+start_gpu_container cowabungaai-api \
+  -p 127.0.0.1:18080:8080 \
+  -e TURSO_URL=http://turso:8080 \
+  -e COWABUNGA_CONFIG_PATH=/config \
+  -e "COWABUNGA_CONFIG_FILENAME=*.yaml" \
+  -e DEFAULT_EMBEDDINGS_MODEL=text-embeddings \
+  -e DEV=true \
+  -e COWABUNGA_LOG_LEVEL=INFO \
+  -v "$SCRIPT_DIR/config:/config:ro" \
+  localhost/cowabungaai/api:podman
+
+for i in $(seq 1 90); do
+  if curl -fsS -m 3 http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$i" = "90" ]; then
+    echo "api did not become ready" >&2
+    podman logs --tail 60 cowabungaai-api >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+echo ">>> Starting ui (Rust Leptos cowabunga-ui)"
+start_gpu_container cowabungaai-ui \
+  -p 127.0.0.1:13000:3000 \
+  -e COWABUNGA_API_BASE_URL=http://api:8080 \
+  -e "COWABUNGA_API_KEY=$API_KEY" \
+  -e DEFAULT_MODEL=lfm3 \
+  -e PUBLIC_API_DOCS_URL=http://127.0.0.1:18080/docs \
+  -e LEPTOS_SITE_ADDR=0.0.0.0:3000 \
+  -e LEPTOS_OUTPUT_NAME=cowabunga-ui \
+  localhost/cowabungaai/cowabunga-ui:podman
+
+for i in $(seq 1 60); do
+  if curl -fsS -m 3 http://127.0.0.1:13000/healthz >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$i" = "60" ]; then
+    echo "ui did not become ready" >&2
+    podman logs --tail 40 cowabungaai-ui >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+echo "CowabungaAI Podman stack is up."
+echo "  UI:   http://127.0.0.1:13000"
+echo "  API:  http://127.0.0.1:18080/docs"
+echo "  DB:   http://127.0.0.1:18082"
+echo "  Credentials stored in $ENV_FILE"

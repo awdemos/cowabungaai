@@ -67,12 +67,6 @@ repos:
 
   - repo: local
     hooks:
-      - id: eslint
-        name: ESLint
-        language: system
-        entry: sh -c 'npm --prefix legacy/cowabunga_ui/ run lint'
-        files: \.(js|jsx|ts|tsx|svelte|cjs|mjs)$ # *.js, *.jsx, *.ts, *.tsx, *.svelte, *.cjs, *.mjs
-
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.3.4
     hooks:

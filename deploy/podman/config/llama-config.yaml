@@ -1,0 +1,17 @@
+model:
+  source: "/data/.model/model.gguf"
+max_context_length: 4096
+stop_tokens:
+  - "<|im_end|>"
+  - "</s>"
+prompt_format:
+  chat:
+    system: "<|im_start|>system\n{}\n<|im_end|>\n"
+    assistant: "<|im_start|>assistant\n<think></think>{}"
+    user: "<|im_start|>user\n{}\n<|im_end|>\n"
+defaults:
+  temperature: 0.1
+  top_p: 1.0
+  top_k: 50
+  repetition_penalty: 1.1
+  max_new_tokens: 256
