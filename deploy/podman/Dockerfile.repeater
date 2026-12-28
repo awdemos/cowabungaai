@@ -1,0 +1,14 @@
+FROM docker.io/library/python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+COPY legacy/cowabunga_sdk /build/src/cowabunga_sdk
+RUN pip install --no-cache-dir /build/src/cowabunga_sdk
+
+WORKDIR /app
+COPY packages/repeater/main.py packages/repeater/config.yaml ./
+
+EXPOSE 50051
+
+CMD ["python", "-m", "cowabunga_sdk.cli", "--app-dir=.", "main:Model"]

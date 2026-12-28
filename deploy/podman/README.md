@@ -1,0 +1,125 @@
+# CowabungaAI on Rootless Podman (Off Talos)
+
+This directory runs the full CowabungaAI platform directly on rootless Podman on
+the Fedora host, replacing the previous Talos Linux container cluster and
+Kubernetes/Zarf layer.
+
+## Why rootless Podman instead of Talos
+
+- The Talos docker-provisioner cluster on this host (`talos-default`) no longer had
+  containers or a Podman network; only stale state files remained under `~/.talos/`.
+  Those leftovers are backed up in `~/.talos/retired-20261228/`.
+- Rootless Podman cannot run privileged Talos system containers or k3s cleanly
+  (cgroup v2 and CAP_NET_ADMIN restrictions). The host has no passwordless sudo.
+- GPU passthrough on rootless Podman works via CDI
+  (`~/.config/cdi/nvidia.yaml`, regenerated against driver `620.85.02` with hook
+  `/var/home/a/.local/usr/bin/nvidia-cdi-hook`) plus `--security-opt label=disable`
+  (SELinux is Enforcing). With CDI, `nvidia-smi` and `/dev/nvidia*` are injected into
+  every container node.
+
+## Architecture
+
+One bridge network `cowabungaai-net` with automatic DNS aliases. Every container
+runs with `--device nvidia.com/gpu=all --security-opt label=disable`.
+
+| Container | Alias | Host port (127.0.0.1) | Role | GPU use |
+| --- | --- | --- | --- | --- |
+| `cowabungaai-turso` | `turso` | `18082` | Official libsql-server (sqld) `/v2/pipeline` DB | CDI device node access |
+| `cowabungaai-llama-cpp` | `llama-cpp` | `50061` | `llama-cpp-python` 0.3.38 built with CUDA (sm_89), `LiquidAI/LFM3-1.7B` Q4_K_M GGUF (model id `lfm3`, thinking disabled via `<think></think>` prompt prefix, recommended sampling defaults) | All layers offloaded (`COWABUNGA_N_GPU_LAYERS=-1`) |
+| `cowabungaai-embeddings` | `embeddings` | `50062` | `LiquidAI/LFM2.5-Embedding-350M` (Q8_0 GGUF) on llama.cpp CUDA (`lfm_embed.py`) | All layers on GPU, CLS 1024-dim L2-normalized vectors |
+| `cowabungaai-repeater` | `repeater` | `50063` | Python SDK gRPC echo backend | CDI device node access |
+| `cowabungaai-rust-repeater` | `rust-repeater` | `50064` | Native Rust tonic gRPC echo backend (`rust/crates/repeater`) | CDI device node access |
+| `cowabungaai-api` | `api` | `18080` | Full FastAPI OpenAI-compatible API (`legacy/cowabunga_api`) + Turso + gRPC routing | CDI device node access |
+| `cowabungaai-ui` | `ui` | `13000` | Rust Leptos SSR UI (`cowabunga-ui`, `rust/crates/ui`) with server-side proxy to FastAPI (`/ui/chat`, `/ui/embeddings`) | CDI device node access |
+
+We use `legacy/cowabunga_api` for the FastAPI OpenAI API because `rust/crates/api`
+still hardcodes `StubBackend` responses and `stub-model`. For the UI, the legacy
+SvelteKit project (`legacy/cowabunga_ui`) was removed (backed up outside the repo
+and recoverable from git history) and replaced by the successor Rust Leptos SSR
+UI `cowabunga-ui` (`rust/crates/ui`). `cowabunga-ui` renders a working chat page,
+model selector, GPU status panel, and embeddings test, proxying `/ui/chat`,
+`/ui/embeddings`, and `/ui/models` server-side to FastAPI using
+`COWABUNGA_API_BASE_URL` and `COWABUNGA_API_KEY` so the API key never reaches the
+browser and no Node/npm/wasm bundle is required.
+
+GPU memory budget: Ollama LFM3 (~3 GB) and `regicide-decision` (~9.6 GB) stay
+untouched. The LFM3-1.7B Q4_K_M LLM offloads all layers to CUDA
+VRAM (`COWABUNGA_N_BATCH=128`, `COWABUNGA_N_UBATCH=128`, flash attention, and a
+startup warmup decode that pre-allocates CUDA compute pools). The LFM2.5-Embedding-350M GGUF
+server uses a fixed ~562 MiB VRAM with no ONNX Runtime CUDA memory-arena growth
+(the old MiniLM ORT session cached up to ~2.2 GB after batches). Embeddings output
+1024-dim L2-normalized vectors for 11 languages. Set `COWABUNGA_EMBED_PREFIX` if
+asymmetric prefixes (`query: ` / `document: `) are desired. This leaves headroom on the 16 GB card alongside
+other desktop/GPU processes. Containers use `--restart=on-failure:5`.
+
+## Usage
+
+```bash
+# Build missing images (or rebuild all) and start everything
+./up.sh
+./up.sh --rebuild      # full rebuild from source
+
+# Run the full verification suite (GPU on all nodes, 7x7 TCP mesh, inference, UI, DB)
+./verify.sh
+
+# Stop and remove containers (preserves DB data and .env credentials)
+./down.sh
+```
+
+Local endpoints:
+- UI: http://127.0.0.1:13000 (Rust Leptos SSR `cowabunga-ui`)
+- API docs: http://127.0.0.1:18080/docs (OpenAI-compatible under `/openai/v1`)
+- Turso HTTP pipeline: http://127.0.0.1:18082/v2/pipeline
+
+Credentials (`API_KEY`, `LOCAL_AUTH_USER`, `LOCAL_AUTH_PASSWORD`) are generated on
+first run into `deploy/podman/.env` (mode 0600, gitignored).
+
+## Repo fixes and local overrides made for this deployment
+
+- `packages/llama-cpp-python/main.py`: `COWABUNGA_N_GPU_LAYERS` env var overrides
+  `n_gpu_layers` (default stays `0`, so CPU behavior is unchanged). Optional env
+  knobs `COWABUNGA_N_BATCH`, `COWABUNGA_N_UBATCH`, `COWABUNGA_FLASH_ATTN`,
+  `COWABUNGA_LLAMA_VERBOSE`, `COWABUNGA_LLAMA_WARMUP`, and fallback defaults `COWABUNGA_DEFAULT_TOP_K`, `COWABUNGA_DEFAULT_TOP_P`, `COWABUNGA_DEFAULT_REPEAT_PENALTY` also default to stock values.
+- `packages/text-embeddings-tiny/main_tiny.py`: `COWABUNGA_ORT_PROVIDERS` env var
+  selects ONNX Runtime execution providers (default stays `CPUExecutionProvider`)
+  and logs active providers. Also fixed tokenizer settings: the Qdrant ONNX
+  `tokenizer.json` shipped with fixed 128-token padding and truncation, which
+  silently cut longer chunks to 128 tokens and padded short ones to 128. Now uses
+  `COWABUNGA_MAX_SEQ_LEN` (default 512) with dynamic per-batch padding and
+  L2-normalizes output vectors for cosine similarity.
+- `legacy/cowabunga_api/routers/health.py`: fixed `config.configs` attribute typo to
+  `config.models` so `/health` and `/ready` work.
+- `turso/init.sql`: reconciles `api_keys` columns (`api_key`, `checksum`) with
+  `_InsertAPIKeyRPC` in `turso_client.py` and adds `assistant_objects` (the default
+  table in `CRUDAssistant`).
+
+## Host-specific gotchas solved here
+
+- Linuxbrew `nft` (`~/.linuxbrew/sbin/nft`) shadows Fedora's `/usr/sbin/nft` in PATH
+  and causes `netavark: nftables error: "nft" did not return successfully` on any
+  new bridge network. `up.sh` and `verify.sh` prepend system `/usr/sbin` paths to
+  `PATH` so netavark uses `/usr/sbin/nft`.
+- Buildah `RUN` steps do not have `libcuda.so.1` (driver library) mounted unless
+  CDI is used at runtime. The llama Dockerfiles check shared libraries with `ldd`
+  allowing only `libcuda.so.1` unresolved at build time, and `verify.py` runs the
+  real CUDA import and inference checks against running containers with CDI.
+- ONNX Runtime CUDA provider needs `libcufft.so.11` and `libnvrtc.so.12`
+  from pip `nvidia-cufft-cu12` (`nvidia/cufft/lib`) and `nvidia-cuda-nvrtc-cu12`
+  (`nvidia/cuda_nvrtc/lib`) in `LD_LIBRARY_PATH`. `Dockerfile.embeddings-gpu`
+  verifies `ldd` has zero `not found` entries.
+
+## Verification
+
+`./verify.sh` runs the full check suite (`build/verify.log` and `build/verify-report.json`).
+Latest run: 45/45 passed.
+
+## Known upstream repo quirks (not introduced here)
+
+- `TursoQueryBuilder` in `turso_client.py` only sends the sqld Bearer token, so
+  `x-custom-api-key` set in `database_session.py` is not forwarded with SQL
+  queries. API key validation checks `SELECT * FROM api_keys` is non-empty and
+  validates key format `lfai_<64hex>_<8hex>`.
+- sqld runs without `SQLD_AUTH_JWT_KEY_FILE` inside the private Podman network;
+  published DB port is bound to `127.0.0.1` only.
+- `user podman-restart.service` is masked on this host, so containers do not
+  auto-start after a host reboot. Re-run `./up.sh` after reboot.

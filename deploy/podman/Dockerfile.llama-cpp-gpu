@@ -1,0 +1,56 @@
+FROM docker.io/nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-venv python3.11-dev \
+    build-essential git curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3.11 -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir cmake ninja scikit-build-core setuptools wheel
+
+ENV CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF" \
+    CMAKE_BUILD_PARALLEL_LEVEL=16
+
+RUN pip wheel --no-cache-dir --no-build-isolation --no-binary :all: \
+    --no-deps llama-cpp-python==0.3.38 -w /wheels
+
+WORKDIR /build
+COPY legacy/cowabunga_sdk /build/src/cowabunga_sdk
+RUN pip install --no-cache-dir /build/src/cowabunga_sdk \
+    "numpy>=1.24,<2" "diskcache>=5.6.1" "jinja2>=2.11.3" "typing-extensions>=4.5.0" \
+    "nvidia-cuda-runtime-cu12==12.4.127" "nvidia-cublas-cu12==12.4.5.8" \
+    && pip install --no-cache-dir --no-deps /wheels/llama_cpp_python-*.whl \
+    && ldd /opt/venv/lib/python3.11/site-packages/llama_cpp/lib/libllama.so | tee /tmp/llama_ldd.txt \
+    && test "$(grep -c 'not found' /tmp/llama_ldd.txt)" = "1" \
+    && grep -q 'libcuda.so.1 => not found' /tmp/llama_ldd.txt
+
+FROM docker.io/library/python:3.11-slim-bookworm AS runtime
+
+ENV PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/local/bin/python3.11 /usr/bin/python3.11
+
+COPY --from=builder /opt/venv /opt/venv
+RUN /opt/venv/bin/python -m pip install --no-cache-dir "nvidia-nccl-cu12"
+ENV PATH=/opt/venv/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/venv/lib/python3.11/site-packages/nvidia/nccl/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cuda_runtime/lib \
+    COWABUNGA_N_GPU_LAYERS=-1 \
+    COWABUNGA_CONFIG_FILE=/app/config.yaml \
+    COWABUNGA_MODEL_PATH=/data/.model
+
+WORKDIR /app
+COPY packages/llama-cpp-python/main.py ./main.py
+COPY deploy/podman/config/llama-config.yaml ./config.yaml
+
+RUN ldd /opt/venv/lib/python3.11/site-packages/llama_cpp/lib/libllama.so | tee /tmp/rt_ldd.txt \
+    && test "$(grep -c 'not found' /tmp/rt_ldd.txt)" = "1" \
+    && grep -q 'libcuda.so.1 => not found' /tmp/rt_ldd.txt
+
+EXPOSE 50051
+
+CMD ["python", "-m", "cowabunga_sdk.cli", "--app-dir=/app", "main:Model"]

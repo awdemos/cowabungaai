@@ -52,7 +52,7 @@ async def init_database_client(
         client.options.auto_refresh_token = False
         client.options.headers.update({"x-custom-api-key": api_key.unique_key})
 
-        if not await _validate_api_authorization(client):
+        if not await _validate_api_authorization(client, api_key.unique_key):
             raise HTTPException(
                 detail="API Key has expired or is not valid. Generate a new token",
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -71,23 +71,39 @@ async def init_database_client(
 Session = Annotated[DatabaseClient, Depends(init_database_client)]
 
 
-async def _validate_api_authorization(session: DatabaseClient) -> bool:
+async def _validate_api_authorization(session: DatabaseClient, unique_key: str) -> bool:
     """
-    Check if the provided API key is valid
+    Check that the provided API key exists in api_keys and has not expired.
 
     Parameters:
         session (DatabaseClient): a session with x-custom-api-key header
+        unique_key (str): the 64-hex-char secret portion of the API key
 
     Returns:
         bool: True if the API key is valid, False otherwise
     """
+    import time
 
-    response = await session.table("api_keys").select("*").execute()
+    response = (
+        await session.table("api_keys")
+        .select("id, expires_at, is_active")
+        .eq("api_key", unique_key)
+        .execute()
+    )
 
-    if not response or not response.data:
+    if not response or not response.data or response.error:
         return False
 
-    return True
+    now = int(time.time())
+    for row in response.data:
+        if str(row.get("is_active", "1")) in ("0", "False", "false"):
+            continue
+        exp = row.get("expires_at")
+        if exp is not None and str(exp).strip().isdigit() and int(exp) < now:
+            continue
+        return True
+
+    return False
 
 
 async def _validate_jwt_authorization(session: DatabaseClient, authorization: str) -> bool:

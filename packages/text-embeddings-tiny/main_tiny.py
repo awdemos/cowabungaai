@@ -35,35 +35,46 @@ tokenizer = Tokenizer.from_file(tokenizer_path)
 
 session_options = ort.SessionOptions()
 session_options.intra_op_num_threads = int(os.environ.get("COWABUNGA_ORT_THREADS", "2"))
+providers = os.environ.get(
+    "COWABUNGA_ORT_PROVIDERS", "CPUExecutionProvider"
+).split(",")
 session = ort.InferenceSession(
-    model_path, sess_options=session_options, providers=["CPUExecutionProvider"]
+    model_path, sess_options=session_options, providers=providers
 )
+logger.info(f"ONNX Runtime active providers: {session.get_providers()}")
 input_names = {x.name for x in session.get_inputs()}
-max_len = int(os.environ.get("COWABUNGA_MAX_SEQ_LEN", "256"))
-
-KV_CACHE: Dict[str, Any] = {}
+max_len = int(os.environ.get("COWABUNGA_MAX_SEQ_LEN", "512"))
+tokenizer.no_padding()
+tokenizer.enable_truncation(max_length=max_len)
+pad_id = tokenizer.token_to_id("[PAD]")
+if pad_id is None:
+    pad_id = 0
 
 
 def _encode_batch(texts):
     encodings = tokenizer.encode_batch(texts)
-    input_ids = np.array([e.ids[:max_len] for e in encodings], dtype=np.int64)
-    attention = np.array([e.attention_mask[:max_len] for e in encodings], dtype=np.int64)
+    max_batch_len = max(1, max(len(e.ids) for e in encodings))
+    input_ids = np.full((len(encodings), max_batch_len), pad_id, dtype=np.int64)
+    attention = np.zeros((len(encodings), max_batch_len), dtype=np.int64)
+    for row, enc in enumerate(encodings):
+        seq_len = len(enc.ids)
+        input_ids[row, :seq_len] = enc.ids
+        attention[row, :seq_len] = enc.attention_mask
+
     feed: Dict[str, np.ndarray] = {"input_ids": input_ids, "attention_mask": attention}
     if "token_type_ids" in input_names:
         feed["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
 
     output = session.run(None, feed)[0]
 
-    # Mean-pool token embeddings into sentence embeddings (matches
-    # sentence-transformers MiniLM pooling). If the export already pooled
-    # (output ndim == 2 with last_hidden_state squeezed), this is a no-op
-    # normalization.
     if output.ndim == 3:
         mask = attention[:, :, None].astype(np.float32)
         summed = (output * mask).sum(axis=1)
         counts = np.clip(mask.sum(axis=1), 1e-9, None)
         output = summed / counts
-    return output
+
+    norms = np.linalg.norm(output, axis=1, keepdims=True)
+    return output / np.clip(norms, 1e-12, None)
 
 
 class TinyEmbedding:

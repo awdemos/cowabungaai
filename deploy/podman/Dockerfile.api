@@ -1,0 +1,21 @@
+FROM docker.io/library/python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential libmagic1 libglib2.0-0 libgl1 curl ca-certificates \
+    libxml2 libxslt1.1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY legacy/cowabunga_sdk /build/src/cowabunga_sdk
+COPY legacy/cowabunga_api /build/src/cowabunga_api
+
+RUN pip install --no-cache-dir /build/src/cowabunga_sdk \
+    && pip wheel --no-cache-dir --no-deps /build/src/cowabunga_api -w /tmp/apiwheel \
+    && pip install --no-cache-dir /tmp/apiwheel/cowabunga_api-*.whl \
+    && python -c "import cowabunga_api.main; print('cowabunga_api.main import OK')"
+
+EXPOSE 8080
+
+CMD ["uvicorn", "cowabunga_api.main:app", "--host", "0.0.0.0", "--port", "8080"]

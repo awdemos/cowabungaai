@@ -1,0 +1,9 @@
+models:
+  - name: lfm3
+    backend: llama-cpp:50051
+  - name: repeater
+    backend: repeater:50051
+  - name: rust-repeater
+    backend: rust-repeater:50051
+  - name: text-embeddings
+    backend: embeddings:50051

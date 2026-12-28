@@ -73,6 +73,24 @@ zarf package deploy /tmp/<pkg>.tar.zst --confirm
 k3d entrypoint fix; cluster created, then `zarf init` + package deploys
 for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 
+## Rootless Podman Direct Deployment (No Talos, No Kubernetes)
+
+For running CowabungaAI directly on the Fedora host's rootless Podman with GPU
+access (off Talos), see `deploy/podman/README.md`:
+- `./deploy/podman/up.sh` builds images (first build includes ~19 min CUDA compile
+  of llama-cpp-python 0.3.38 for sm_89 (supports LFM3 and LFM2.5 embedder)) and starts 7 containers on network
+  `cowabungaai-net` (Turso sqld, GPU llama-cpp, GPU ONNX embeddings, Python and
+  Rust repeaters, full FastAPI API from `legacy/cowabunga_api`, Rust Leptos SSR UI
+  `cowabunga-ui` from `rust/crates/ui`). The legacy SvelteKit UI
+  (`legacy/cowabunga_ui`) was removed from the repo.
+- `./deploy/podman/verify.sh` verifies CDI GPU access on every container, full
+  7x7 TCP mesh, real GPU LLM and ONNX inference, Turso persistence, and UI auth.
+- Endpoints: UI `http://127.0.0.1:13000`, API `http://127.0.0.1:18080`, Turso
+  `http://127.0.0.1:18082`. Credentials are generated in `deploy/podman/.env`.
+- Uses user CDI `~/.config/cdi/nvidia.yaml` (hook at
+  `/var/home/a/.local/usr/bin/nvidia-cdi-hook`) and `--security-opt label=disable`.
+  Keep `/usr/sbin` ahead of Linuxbrew `sbin` in PATH for netavark/nftables.
+
 ## Gotchas (verified the hard way — keep these)
 
 1. **Zarf variables must have defaults.** An unset `ZARF_VAR_*` renders

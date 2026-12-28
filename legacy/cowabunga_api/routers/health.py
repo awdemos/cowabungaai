@@ -38,7 +38,7 @@ async def health_check():
 
     # Get model configuration
     config = get_model_config()
-    models_loaded = len(config.configs) if config.configs else 0
+    models_loaded = len(config.models) if config.models else 0
 
     return HealthResponse(
         status="healthy",
@@ -69,7 +69,7 @@ async def readiness_check():
     models_healthy = False
     try:
         config = get_model_config()
-        models_healthy = len(config.configs) > 0
+        models_healthy = len(config.models) > 0
     except Exception:
         models_healthy = False
 

@@ -1,0 +1,10 @@
+FROM docker.io/library/fedora:44
+
+COPY rust-repeater-bin /usr/local/bin/cowabunga-repeater
+RUN chmod 0755 /usr/local/bin/cowabunga-repeater
+
+ENV REPEATER_BIND=0.0.0.0:50051
+
+EXPOSE 50051
+
+CMD ["cowabunga-repeater"]

@@ -1,0 +1,10 @@
+FROM docker.io/library/fedora:44
+
+COPY cowabunga-ui-bin /usr/local/bin/cowabunga-ui
+RUN chmod 0755 /usr/local/bin/cowabunga-ui
+
+ENV LEPTOS_SITE_ADDR=0.0.0.0:3000 LEPTOS_OUTPUT_NAME=cowabunga-ui
+
+EXPOSE 3000
+
+CMD ["cowabunga-ui"]
