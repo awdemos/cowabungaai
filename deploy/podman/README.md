@@ -65,7 +65,7 @@ Leptos SSR on Axum (`server-side API key`, no Node/wasm build needed):
   suggestion starter cards, and Markdown export.
 - Threads sidebar: persistent multi-thread conversations stored in Turso tables
   `ui_threads` and `ui_messages` via sqld `/v2/pipeline`, with search, rename,
-  delete, and auto-derived titles.
+  delete, and automatic LFM3-generated short titles after the first reply (manual renames are never overwritten).
 - System prompt studio (`Prompts` tab): 8 built-in presets plus user prompt CRUD,
   duplicate, default selection, `{{input}}` template variables, and an active
   prompt preview bar on chat. Saved in Turso `ui_prompts` (builtins protected).
@@ -143,7 +143,7 @@ first run into `deploy/podman/.env` (mode 0600, gitignored).
 ## Verification
 
 `./verify.sh` runs the full check suite (`build/verify.log` and `build/verify-report.json`).
-Latest run: 56/56 passed (including Studio chatbot feature checks).
+Latest run: 59/59 passed (including Studio chatbot and LFM3 auto-title checks).
 
 ## Known upstream repo quirks (not introduced here)
 
