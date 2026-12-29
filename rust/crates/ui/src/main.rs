@@ -67,6 +67,7 @@ async fn main() {
         .route("/ui/keys/{id}", delete(api_routes::revoke_key_route))
         .route("/ui/keys/test", post(api_routes::test_key_route))
         .route("/ui/keys/test-chat", post(api_routes::test_chat_route))
+        .route("/ui/threads/{id}/autotitle", post(api_routes::autotitle_thread_route))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
