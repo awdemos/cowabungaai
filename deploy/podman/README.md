@@ -52,6 +52,38 @@ server uses a fixed ~562 MiB VRAM with no ONNX Runtime CUDA memory-arena growth
 asymmetric prefixes (`query: ` / `document: `) are desired. This leaves headroom on the 16 GB card alongside
 other desktop/GPU processes. Containers use `--restart=on-failure:5`.
 
+## CowabungaAI Studio (Leptos + SSR Chatbot UX)
+
+`rust/crates/ui` is now a full OpenWebUI-inspired chatbot workspace served by Rust
+Leptos SSR on Axum (`server-side API key`, no Node/wasm build needed):
+
+- Chat: SSE token streaming through `/ui/chat/stream`, stop/cancel button, safe
+  server-side Markdown rendering (`pulldown-cmark`) with code copy buttons and
+  raw HTML escaping, collapsible Thinking accordions for `<think>` blocks (also
+  stripped from follow-up context, copy, and speech), message actions (copy, edit
+  and resend, retry, delete, speak TTS, like/dislike), text/code file attachments,
+  suggestion starter cards, and Markdown export.
+- Threads sidebar: persistent multi-thread conversations stored in Turso tables
+  `ui_threads` and `ui_messages` via sqld `/v2/pipeline`, with search, rename,
+  delete, and auto-derived titles.
+- System prompt studio (`Prompts` tab): 8 built-in presets plus user prompt CRUD,
+  duplicate, default selection, `{{input}}` template variables, and an active
+  prompt preview bar on chat. Saved in Turso `ui_prompts` (builtins protected).
+- User preferences (`Settings` button): dark/light theme, default model,
+  temperature, top_p, max tokens, font size, compact density, Enter-to-send
+  preference, Markdown toggle, stats toggle, default prompt selector, inline
+  default system prompt, and live GPU stats refresh. Stored in Turso `ui_prefs`.
+- Zen mode: `Zen` button, `Ctrl+Shift+Z` toggle, `Esc` exit. Hides chrome and
+  centers a distraction-free reading column.
+- API generator (`API & Keys` tab): generate real `lfai_...` keys via the FastAPI
+  `/cowabunga/v1/auth/api-keys` endpoints (using a local session JWT), view masked
+  existing keys, revoke keys, copy once, test key authentication, and a
+  multi-language client code generator (Python, cURL, JavaScript, LangChain) with
+  a server-side Run Live Test that uses the pasted key without CORS issues.
+- Keyboard shortcuts: `Ctrl+B` sidebar, `Ctrl+K` chat search, `Alt+N` new chat,
+  `Ctrl+Shift+Z` Zen mode, `Esc` exit Zen / close modal, `Enter` / `Ctrl+Enter`
+  send per preference.
+
 ## Usage
 
 ```bash
@@ -111,7 +143,7 @@ first run into `deploy/podman/.env` (mode 0600, gitignored).
 ## Verification
 
 `./verify.sh` runs the full check suite (`build/verify.log` and `build/verify-report.json`).
-Latest run: 45/45 passed.
+Latest run: 56/56 passed (including Studio chatbot feature checks).
 
 ## Known upstream repo quirks (not introduced here)
 
