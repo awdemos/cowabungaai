@@ -225,9 +225,10 @@ echo ">>> Starting ui (Rust Leptos cowabunga-ui)"
 start_gpu_container cowabungaai-ui \
   -p 127.0.0.1:13000:3000 \
   -e COWABUNGA_API_BASE_URL=http://api:8080 \
+  -e TURSO_URL=http://turso:8080 \
   -e "COWABUNGA_API_KEY=$API_KEY" \
   -e DEFAULT_MODEL=lfm3 \
-  -e PUBLIC_API_DOCS_URL=http://127.0.0.1:18080/docs \
+  -e PUBLIC_API_DOCS_BASE=http://127.0.0.1:18080 \
   -e LEPTOS_SITE_ADDR=0.0.0.0:3000 \
   -e LEPTOS_OUTPUT_NAME=cowabunga-ui \
   localhost/cowabungaai/cowabunga-ui:podman

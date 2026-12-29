@@ -371,8 +371,8 @@ def main():
     print("\n=== 6. Rust Leptos UI (cowabunga-ui) checks ===", flush=True)
     st, _, raw = http("GET", f"{UI}/")
     html = raw.decode(errors="replace")
-    record("Rust Leptos UI root returns HTTP 200 and renders Leptos app",
-           st == 200 and "CowabungaAI" in html and "Rust Leptos SSR" in html and "Rust rewrite in progress" not in html,
+    record("Rust Leptos Studio root returns HTTP 200 and renders Studio app",
+           st == 200 and 'id="app"' in html and "nav-prompts" in html and "nav-api" in html and "prefs-modal" in html,
            f"status={st} bytes={len(raw)}")
     st_h, _, raw_h = http("GET", f"{UI}/healthz")
     try:
@@ -400,6 +400,123 @@ def main():
                f"status={st_e} dims={len(v)}")
     except Exception:
         record("Rust UI server-side proxy /ui/embeddings returns 1024-dim vector", False, f"status={st_e} body={raw_e[:200]!r}")
+
+    print("\n=== 6b. Studio chatbot feature checks ===", flush=True)
+    st_js, _, raw_js = http("GET", f"{UI}/static/app.js")
+    record("Static /static/app.js served", st_js == 200 and len(raw_js) > 30000, f"bytes={len(raw_js)}")
+    st_css, _, raw_css = http("GET", f"{UI}/static/app.css")
+    record("Static /static/app.css served with zen + light theme rules",
+           st_css == 200 and b"body.zen" in raw_css and b"data-theme" in raw_css, f"bytes={len(raw_css)}")
+
+    st_md, _, raw_md = http("POST", f"{UI}/ui/markdown", {"text": "# Title\n\n**bold**\n\n```python\nprint(1)\n```\n\n<script>alert(1)</script>"})
+    md_html = json.loads(raw_md).get("html", "") if st_md == 200 else ""
+    record("Markdown endpoint renders code block wrapper and escapes raw script tags",
+           st_md == 200 and "code-block" in md_html and "copy-code-btn" in md_html and "language-python" in md_html and "<script>" not in md_html,
+           md_html[:140])
+
+    st_p0, _, raw_p0 = http("GET", f"{UI}/ui/prefs")
+    orig_prefs = json.loads(raw_p0) if st_p0 == 200 else {}
+    test_prefs = dict(orig_prefs)
+    test_prefs.update({"theme": "light", "font_size": 17, "temperature": 0.35, "send_on_enter": False})
+    st_pu, _, _ = http("PUT", f"{UI}/ui/prefs", test_prefs)
+    _, _, raw_pg = http("GET", f"{UI}/ui/prefs")
+    got_prefs = json.loads(raw_pg) if raw_pg else {}
+    record("User preferences PUT persists to Turso and GET reads back",
+           st_pu == 200 and got_prefs.get("theme") == "light" and got_prefs.get("font_size") == 17 and got_prefs.get("send_on_enter") is False,
+           f"theme={got_prefs.get('theme')} font_size={got_prefs.get('font_size')}")
+    http("PUT", f"{UI}/ui/prefs", orig_prefs)
+
+    st_pr, _, raw_pr = http("GET", f"{UI}/ui/prompts")
+    prompts_list = json.loads(raw_pr) if st_pr == 200 else []
+    builtins = [x for x in prompts_list if x.get("is_builtin")]
+    record("System prompt library returns built-in presets", len(builtins) >= 8 and len(prompts_list) >= 8,
+           f"builtins={len(builtins)} total={len(prompts_list)}")
+
+    custom_p = {"id": f"verify-prompt-{int(time.time())}", "name": "Verify Prompt", "content": "Answer briefly about {{input}}", "description": "test", "is_builtin": False, "created_at": 0, "updated_at": 0}
+    st_pc, _, _ = http("POST", f"{UI}/ui/prompts", custom_p)
+    _, _, raw_pl2 = http("GET", f"{UI}/ui/prompts")
+    pl2 = json.loads(raw_pl2) if raw_pl2 else []
+    in_list = any(x.get("id") == custom_p["id"] for x in pl2)
+    b_id = builtins[0]["id"] if builtins else "builtin-general"
+    st_bup, _, _ = http("POST", f"{UI}/ui/prompts", {"id": b_id, "name": "hack", "content": "x", "is_builtin": False})
+    st_del, _, _ = http("DELETE", f"{UI}/ui/prompts/{custom_p['id']}")
+    _, _, raw_pl3 = http("GET", f"{UI}/ui/prompts")
+    pl3 = json.loads(raw_pl3) if raw_pl3 else []
+    gone = not any(x.get("id") == custom_p["id"] for x in pl3)
+    record("Custom system prompt create/protect-builtin/delete lifecycle",
+           st_pc == 200 and in_list and st_bup != 200 and st_del == 200 and gone,
+           f"save={st_pc} in_list={in_list} builtin_overwrite={st_bup} delete={st_del} gone={gone}")
+
+    tid = f"verify-ui-thread-{int(time.time())}"
+    now_sec = int(time.time())
+    thread_body = {
+        "meta": {"id": tid, "title": "Verify UI Thread", "model": "lfm3", "updated_at": now_sec},
+        "messages": [
+            {"role": "user", "content": "hello ui persistence", "model": "lfm3"},
+            {"role": "assistant", "content": "hi from lfm3", "model": "lfm3"},
+        ],
+    }
+    st_ts, _, _ = http("POST", f"{UI}/ui/threads", thread_body)
+    st_tg, _, raw_tg = http("GET", f"{UI}/ui/threads/{tid}")
+    tg = json.loads(raw_tg) if st_tg == 200 else {}
+    t_msgs = tg.get("messages", [])
+    db_msg_cnt = sqld_scalar(f"SELECT count(*) FROM ui_messages WHERE thread_id = '{tid}'")
+    http("DELETE", f"{UI}/ui/threads/{tid}")
+    db_msg_after = sqld_scalar(f"SELECT count(*) FROM ui_messages WHERE thread_id = '{tid}'")
+    record("Chat threads/messages persist in Turso ui_threads/ui_messages and delete cleanly",
+           st_ts == 200 and len(t_msgs) == 2 and int(db_msg_cnt) == 2 and int(db_msg_after) == 0,
+           f"save={st_ts} read_msgs={len(t_msgs)} db_rows={db_msg_cnt} after_del={db_msg_after}")
+
+    st_sse, _, raw_sse = http("POST", f"{UI}/ui/chat/stream", {
+        "model": "lfm3",
+        "messages": [{"role": "user", "content": "Reply with the single word: STREAMOK"}],
+        "max_tokens": 32,
+        "temperature": 0.1,
+    }, timeout=120)
+    sse_txt = raw_sse.decode(errors="replace")
+    sse_parts = []
+    for block in sse_txt.split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                try:
+                    ev = json.loads(line[5:].strip())
+                    delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+                    c = delta.get("content")
+                    if isinstance(c, str):
+                        sse_parts.append(c)
+                except Exception:
+                    pass
+    sse_full = "".join(sse_parts)
+    record("UI /ui/chat/stream SSE relays live LFM3 tokens and [DONE]",
+           st_sse == 200 and "[DONE]" in sse_txt and len(sse_full.strip()) > 0,
+           f"chunks={len(sse_parts)} text={sse_full.strip()[:100]!r}")
+
+    st_kc, _, raw_kc = http("POST", f"{UI}/ui/keys", {"name": f"studio-verify-{int(time.time())}", "expires_days": 1})
+    kc = json.loads(raw_kc) if st_kc == 200 else {}
+    gen_key = kc.get("api_key", "")
+    key_id = kc.get("id", "")
+    record("API generator creates real lfai_ API key via /ui/keys",
+           st_kc == 200 and gen_key.startswith("lfai_") and len(gen_key.split("_")) == 3,
+           f"status={st_kc} key_len={len(gen_key)}")
+
+    if gen_key:
+        st_kt, _, raw_kt = http("POST", f"{UI}/ui/keys/test", {"key": gen_key})
+        kt_ok = json.loads(raw_kt).get("ok") if raw_kt else False
+        st_kch, _, raw_kch = http("POST", f"{UI}/ui/keys/test-chat", {"key": gen_key, "model": "lfm3", "prompt": "Reply with OK"}, timeout=90)
+        kch_ok = json.loads(raw_kch).get("ok") if raw_kch else False
+        record("Generated key authenticates on /ui/keys/test and runs live LFM3 inference via /ui/keys/test-chat",
+               kt_ok is True and kch_ok is True, f"test_ok={kt_ok} test_chat_ok={kch_ok}")
+
+        st_kl, _, raw_kl = http("GET", f"{UI}/ui/keys")
+        kl = json.loads(raw_kl) if st_kl == 200 else []
+        kl_list = kl if isinstance(kl, list) else kl.get("data", [])
+        listed = any(x.get("id") == key_id for x in kl_list)
+        st_kr, _, _ = http("DELETE", f"{UI}/ui/keys/{key_id}")
+        _, _, raw_kt2 = http("POST", f"{UI}/ui/keys/test", {"key": gen_key})
+        kt_ok2 = json.loads(raw_kt2).get("ok") if raw_kt2 else None
+        record("Key listed then revoked via /ui/keys/{id}, and revoked key is rejected by API",
+               listed and st_kr in (200, 204) and kt_ok2 is False,
+               f"listed={listed} revoke_status={st_kr} post_revoke_test_ok={kt_ok2}")
 
     print("\n=== 7. GPU memory summary after load ===", flush=True)
     _, host_mem_final, _ = run(["nvidia-smi", "--query-gpu=memory.used,memory.free,utilization.gpu", "--format=csv,noheader"])
