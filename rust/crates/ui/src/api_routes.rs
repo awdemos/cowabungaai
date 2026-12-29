@@ -360,3 +360,94 @@ pub async fn test_chat_route(
         Err(e) => Json(json!({"ok": false, "detail": e.to_string()})),
     }
 }
+
+fn clean_generated_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(idx) = s.rfind("</think>") {
+        s = s[idx + "</think>".len()..].trim();
+    }
+    for line in s.lines() {
+        let candidate = line.trim();
+        if !candidate.is_empty() {
+            s = candidate;
+            break;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("title:") {
+        let _ = rest;
+        s = s[6..].trim();
+    }
+    s = s.trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '*');
+    s = s.trim_end_matches(|c| c == '.' || c == '!' || c == '。' || c == '!');
+    let words: Vec<&str> = s.split_whitespace().take(8).collect();
+    let joined = words.join(" ");
+    let capped: String = joined.chars().take(64).collect();
+    capped.trim().to_string()
+}
+
+pub async fn autotitle_thread_route(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let (mut meta, messages) = match st.store.get_thread(&id).await {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user" && !m.content.trim().is_empty())
+        .map(|m| m.content.clone());
+    let Some(first_user) = first_user else {
+        return Json(json!({"title": meta.title, "auto": false})).into_response();
+    };
+
+    let derived: String = first_user.trim().chars().take(56).collect();
+    let is_default = meta.title.trim().is_empty()
+        || meta.title == "New Chat"
+        || meta.title == "Untitled chat"
+        || meta.title == derived
+        || (meta.title.chars().count() >= 50 && derived.starts_with(&meta.title));
+    if !is_default {
+        return Json(json!({"title": meta.title, "auto": false, "reason": "custom title preserved"}))
+            .into_response();
+    }
+
+    let snippet: String = first_user.chars().take(400).collect();
+    let body = json!({
+        "model": st.default_model,
+        "messages": [
+            {"role": "system", "content": "Write a 3 to 6 word title summarizing this user request. Output ONLY the title words on one line. No quotes, no markdown, no trailing punctuation, no explanations."},
+            {"role": "user", "content": snippet}
+        ],
+        "max_tokens": 40,
+        "temperature": 0.1,
+        "top_p": 1.0,
+        "stream": false
+    });
+
+    match st.up.chat_nonstream(body).await {
+        Ok((200, text)) => {
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let raw_title = parsed["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("");
+            let mut cleaned = clean_generated_title(raw_title);
+            if parsed["choices"][0]["finish_reason"].as_str() == Some("length") {
+                let parts: Vec<&str> = cleaned.split_whitespace().collect();
+                if parts.len() > 2 {
+                    cleaned = parts[..parts.len() - 1].join(" ");
+                }
+            }
+            if !cleaned.is_empty() {
+                meta.title = cleaned.clone();
+                if let Err(e) = st.store.save_thread(&meta, &messages).await {
+                    return Json(json!({"title": meta.title, "auto": false, "detail": e})).into_response();
+                }
+                return Json(json!({"title": cleaned, "auto": true})).into_response();
+            }
+            Json(json!({"title": meta.title, "auto": false})).into_response()
+        }
+        _ => Json(json!({"title": meta.title, "auto": false})).into_response(),
+    }
+}

@@ -518,6 +518,42 @@ def main():
                listed and st_kr in (200, 204) and kt_ok2 is False,
                f"listed={listed} revoke_status={st_kr} post_revoke_test_ok={kt_ok2}")
 
+    atid = f"verify-autotitle-{int(time.time())}"
+    uq = "How do I optimize PostgreSQL index bloat on partitioned tables?"
+    derived56 = uq[:56]
+    now_s = int(time.time())
+    http("POST", f"{UI}/ui/threads", {
+        "meta": {"id": atid, "title": derived56, "model": "lfm3", "updated_at": now_s},
+        "messages": [
+            {"role": "user", "content": uq, "model": "lfm3"},
+            {"role": "assistant", "content": "Use REINDEX CONCURRENTLY and tune autovacuum.", "model": "lfm3"},
+        ],
+    })
+    st_at1, _, raw_at1 = http("POST", f"{UI}/ui/threads/{atid}/autotitle")
+    at1 = json.loads(raw_at1) if st_at1 == 200 else {}
+    new_title = at1.get("title", "")
+    _, _, raw_t_after = http("GET", f"{UI}/ui/threads/{atid}")
+    t_after = json.loads(raw_t_after).get("meta", {}).get("title", "")
+    record("LFM3 generates short auto-title for new thread and persists to Turso",
+           st_at1 == 200 and at1.get("auto") is True and 0 < len(new_title) <= 64 and new_title == t_after and "<" not in new_title,
+           f"generated_title={new_title!r}")
+
+    st_at2, _, raw_at2 = http("POST", f"{UI}/ui/threads/{atid}/autotitle")
+    at2 = json.loads(raw_at2) if st_at2 == 200 else {}
+    record("Auto-title is idempotent on already-titled thread",
+           st_at2 == 200 and at2.get("auto") is False and at2.get("title") == new_title, f"second_auto={at2.get('auto')}")
+
+    http("POST", f"{UI}/ui/threads", {
+        "meta": {"id": atid, "title": "My Manual Title", "model": "lfm3", "updated_at": now_s},
+        "messages": [{"role": "user", "content": uq, "model": "lfm3"}],
+    })
+    st_at3, _, raw_at3 = http("POST", f"{UI}/ui/threads/{atid}/autotitle")
+    at3 = json.loads(raw_at3) if st_at3 == 200 else {}
+    record("Manual user title never overwritten by auto-title",
+           st_at3 == 200 and at3.get("auto") is False and at3.get("title") == "My Manual Title",
+           f"title={at3.get('title')!r}")
+    http("DELETE", f"{UI}/ui/threads/{atid}")
+
     print("\n=== 7. GPU memory summary after load ===", flush=True)
     _, host_mem_final, _ = run(["nvidia-smi", "--query-gpu=memory.used,memory.free,utilization.gpu", "--format=csv,noheader"])
     _, procs, _ = run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"])

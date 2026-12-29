@@ -84,7 +84,7 @@ access (off Talos), see `deploy/podman/README.md`:
   `cowabunga-ui` from `rust/crates/ui`). The legacy SvelteKit UI
   (`legacy/cowabunga_ui`) was removed from the repo.
 - `./deploy/podman/verify.sh` verifies CDI GPU access on every container, full
-  7x7 TCP mesh, LFM3 and LFM embedding inference, Turso persistence, and 56 Studio
+  7x7 TCP mesh, LFM3 and LFM embedding inference, Turso persistence, and 59 Studio
   checks (streaming chat, prompt CRUD, preferences, threads, API key lifecycle).
 - Endpoints: UI `http://127.0.0.1:13000`, API `http://127.0.0.1:18080`, Turso
   `http://127.0.0.1:18082`. Credentials are generated in `deploy/podman/.env`.

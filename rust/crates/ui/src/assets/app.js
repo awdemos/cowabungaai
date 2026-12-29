@@ -394,9 +394,53 @@
     try {
       await api('/ui/threads', { body: body });
       await reloadThreads();
+      renderThreadList();
+      maybeAutoTitle(body.meta.id);
     } catch (e) {
       toast('Chat autosave failed: ' + e.message);
     }
+  }
+
+  function maybeAutoTitle(threadId) {
+    if (!threadId || !state.messages || !state.messages.length) return;
+    var userCount = 0;
+    var firstUser = '';
+    for (var i = 0; i < state.messages.length; i++) {
+      if (state.messages[i].role === 'user') {
+        userCount++;
+        if (!firstUser) firstUser = String(state.messages[i].content || '').trim();
+      }
+    }
+    if (userCount !== 1) return;
+    var derived = firstUser.slice(0, 56);
+    var currentTitle = state.threadTitle || 'New Chat';
+    var looksAuto = currentTitle === 'New Chat' || currentTitle === 'Untitled chat' ||
+      currentTitle === derived || (currentTitle.length >= 50 && derived.indexOf(currentTitle) === 0);
+    if (!looksAuto) return;
+    state.autoTitlePending = state.autoTitlePending || {};
+    if (state.autoTitlePending[threadId]) return;
+    state.autoTitlePending[threadId] = true;
+
+    api('/ui/threads/' + encodeURIComponent(threadId) + '/autotitle', { method: 'POST', body: {} })
+      .then(async function (j) {
+        if (j && j.title && state.threadCache[threadId]) {
+          state.threadCache[threadId].meta.title = j.title;
+        }
+        if (state.activeThreadId === threadId && j && j.title) {
+          var stillAuto = state.threadTitle === currentTitle || state.threadTitle === 'New Chat' ||
+            state.threadTitle === derived;
+          if (stillAuto) {
+            state.threadTitle = j.title;
+            setVal('chat-title-display', j.title);
+          }
+        }
+        await reloadThreads();
+        renderThreadList();
+      })
+      .catch(function () { /* keep fallback title silently */ })
+      .finally(function () {
+        if (state.autoTitlePending) delete state.autoTitlePending[threadId];
+      });
   }
 
   async function deleteThread(id, ev) {
