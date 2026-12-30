@@ -21,10 +21,49 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn read_secret_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_secret(
+    env_val: Option<String>,
+    file_env_val: Option<String>,
+    default_file: &str,
+    default: &str,
+) -> String {
+    if let Some(v) = env_val
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return v;
+    }
+    if let Some(path) = file_env_val {
+        if let Some(v) = read_secret_file(&path) {
+            return v;
+        }
+    }
+    if let Some(v) = read_secret_file(default_file) {
+        return v;
+    }
+    default.to_string()
+}
+
+fn secret_from_env_or_file(key: &str, default_file: &str, default: &str) -> String {
+    resolve_secret(
+        std::env::var(key).ok(),
+        std::env::var(format!("{key}_FILE")).ok(),
+        default_file,
+        default,
+    )
+}
+
 impl UpstreamClient {
     pub fn from_env() -> Self {
         let api_base = trim_trailing_slash(&env_or("COWABUNGA_API_BASE_URL", "http://api:8080"));
-        let api_key = env_or("COWABUNGA_API_KEY", "");
+        let api_key = secret_from_env_or_file("COWABUNGA_API_KEY", "/run/secrets/api_key", "");
         let turso_url = trim_trailing_slash(&env_or("TURSO_URL", "http://turso:8080"));
         let user_id = env_or("COWABUNGA_UI_USER_ID", "andrew");
 
@@ -291,5 +330,65 @@ impl UpstreamClient {
             .and_then(|r| r.get("result"))
             .cloned()
             .ok_or_else(|| "sqld response missing results[0].response.result".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("cowabunga-ui-secret-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn resolve_secret_prefers_env_value() {
+        let val = resolve_secret(
+            Some("  from-env  ".to_string()),
+            Some(temp_path("unused").to_string_lossy().to_string()),
+            "/nonexistent",
+            "fallback",
+        );
+        assert_eq!(val, "from-env");
+    }
+
+    #[test]
+    fn resolve_secret_reads_env_file_then_default_file() {
+        let env_file = temp_path("env-file");
+        std::fs::write(&env_file, "from-env-file\n").unwrap();
+        let default_file = temp_path("default-file");
+        std::fs::write(&default_file, "from-default-file\n").unwrap();
+
+        let a = resolve_secret(
+            Some("".to_string()),
+            Some(env_file.to_string_lossy().to_string()),
+            &default_file.to_string_lossy(),
+            "fallback",
+        );
+        assert_eq!(a, "from-env-file");
+
+        std::fs::remove_file(&env_file).unwrap();
+        let b = resolve_secret(
+            None,
+            Some(env_file.to_string_lossy().to_string()),
+            &default_file.to_string_lossy(),
+            "fallback",
+        );
+        assert_eq!(b, "from-default-file");
+        std::fs::remove_file(&default_file).unwrap();
+    }
+
+    #[test]
+    fn resolve_secret_falls_back_to_default_string() {
+        let missing = temp_path("missing");
+        let val = resolve_secret(
+            None,
+            Some(missing.to_string_lossy().to_string()),
+            "/nonexistent/secret",
+            "fallback-value",
+        );
+        assert_eq!(val, "fallback-value");
+        assert_eq!(read_secret_file(&missing.to_string_lossy()), None);
     }
 }

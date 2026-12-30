@@ -87,7 +87,14 @@ access (off Talos), see `deploy/podman/README.md`:
   7x7 TCP mesh, LFM3 and LFM embedding inference, Turso persistence, and 59 Studio
   checks (streaming chat, prompt CRUD, preferences, threads, API key lifecycle).
 - Endpoints: UI `http://127.0.0.1:13000`, API `http://127.0.0.1:18080`, Turso
-  `http://127.0.0.1:18082`. Credentials are generated in `deploy/podman/.env`.
+  `http://127.0.0.1:18082`. By default credentials are stored in
+  `deploy/podman/.env`. Optional TPM 2.0-sealed secrets: run `make tpm2-setup`
+  (or `sudo deploy/podman/setup-tpm-access.sh`) once, then `make podman-up TPM2=1`
+  (or `./up.sh --tpm-secrets`; `make podman-verify`, `make podman-down` also exist)
+  (uses `tpm_secrets.py` with `tpm2-tools` on `/dev/tpmrm0`; blobs in
+  gitignored `deploy/podman/secrets/`, `API_KEY` mounted into UI via tmpfs at
+  `/run/secrets/api_key` instead of `-e` env). Details in `deploy/podman/README.md`.
+- Dagger CI: `make dagger-ci`, `make dagger-ci TPM2=1` (adds TPM2 secret-store gate), and `make dagger-tpm2-test` (TPM2 gate only via `ci/dagger/ci.py --tpm2-only` against a `swtpm` emulator in a test-only Fedora container, no host TPM needed). `ci/dagger/` scripts also provide `make dagger-build`, `make dagger-build-gpu`, and `make dagger-venv`.
 - Uses user CDI `~/.config/cdi/nvidia.yaml` (hook at
   `/var/home/a/.local/usr/bin/nvidia-cdi-hook`) and `--security-opt label=disable`.
   Keep `/usr/sbin` ahead of Linuxbrew `sbin` in PATH for netavark/nftables.

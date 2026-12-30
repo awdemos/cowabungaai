@@ -13,16 +13,53 @@ TURSO_IMAGE="ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4
 
 REBUILD=0
 SKIP_BUILD=0
+TPM_SECRETS="${COWABUNGA_TPM_SECRETS:-auto}"
 for arg in "$@"; do
   case "$arg" in
     --rebuild) REBUILD=1 ;;
     --no-build) SKIP_BUILD=1 ;;
+    --tpm-secrets) TPM_SECRETS=1 ;;
+    --no-tpm-secrets) TPM_SECRETS=0 ;;
     *) echo "Unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
 
-if [ ! -f "$ENV_FILE" ]; then
-  python3 - "$ENV_FILE" <<'PY'
+SECRETS_DIR="${COWABUNGA_SECRETS_DIR:-$SCRIPT_DIR/secrets}"
+if [ "$TPM_SECRETS" = "auto" ] && [ -f "$SECRETS_DIR/API_KEY.priv" ]; then
+  TPM_SECRETS=1
+fi
+
+if [ "$TPM_SECRETS" = "1" ]; then
+  if ! python3 "$SCRIPT_DIR/tpm_secrets.py" status >/dev/null 2>&1; then
+    echo "TPM 2.0 is not accessible on ${COWABUNGA_TPM_TCTI:-device:/dev/tpmrm0} for user $(id -un)." >&2
+    echo "Run once with sudo: sudo $SCRIPT_DIR/setup-tpm-access.sh" >&2
+    echo "Or pass --no-tpm-secrets to use a plaintext .env file." >&2
+    exit 1
+  fi
+  python3 "$SCRIPT_DIR/tpm_secrets.py" import-env --env-file "$ENV_FILE" >/dev/null
+  if [ ! -f "$SECRETS_DIR/API_KEY.priv" ]; then
+    python3 - <<'PY' | python3 "$SCRIPT_DIR/tpm_secrets.py" set API_KEY >/dev/null
+import hashlib, secrets
+unique = secrets.token_hex(32)
+checksum = hashlib.sha256(unique.encode()).hexdigest()[:8]
+print(f"lfai_{unique}_{checksum}", end="")
+PY
+  fi
+  if [ -f "$ENV_FILE" ]; then
+    set -a
+    source "$ENV_FILE"
+    set +a
+  fi
+  API_KEY="$(python3 "$SCRIPT_DIR/tpm_secrets.py" get API_KEY)"
+  export API_KEY
+  if [ -z "$API_KEY" ]; then
+    echo "TPM unseal of API_KEY returned an empty value" >&2
+    exit 1
+  fi
+  echo ">>> Secrets loaded from TPM 2.0 store ($SECRETS_DIR)"
+else
+  if [ ! -f "$ENV_FILE" ]; then
+    python3 - "$ENV_FILE" <<'PY'
 import hashlib, secrets, sys
 unique = secrets.token_hex(32)
 checksum = hashlib.sha256(unique.encode()).hexdigest()[:8]
@@ -33,11 +70,24 @@ with open(sys.argv[1], "w") as f:
     for k, v in lines.items():
         f.write(f"{k}={v}\n")
 PY
-  chmod 0600 "$ENV_FILE"
+    chmod 0600 "$ENV_FILE"
+  fi
+  set -a
+  source "$ENV_FILE"
+  set +a
+  if [ -z "${API_KEY:-}" ]; then
+    API_KEY="$(python3 - <<'PY'
+import hashlib, secrets
+unique = secrets.token_hex(32)
+checksum = hashlib.sha256(unique.encode()).hexdigest()[:8]
+print(f"lfai_{unique}_{checksum}")
+PY
+)"
+    export API_KEY
+    printf 'API_KEY=%s\n' "$API_KEY" >> "$ENV_FILE"
+    chmod 0600 "$ENV_FILE"
+  fi
 fi
-set -a
-source "$ENV_FILE"
-set +a
 
 mkdir -p "$SCRIPT_DIR/models/lfm3" "$SCRIPT_DIR/models/lfm-embed"
 if [ ! -f "$SCRIPT_DIR/models/lfm3/model.gguf" ]; then
@@ -221,12 +271,26 @@ for i in $(seq 1 90); do
   sleep 2
 done
 
+UI_SECRET_ARGS=(-e "COWABUNGA_API_KEY=$API_KEY")
+if [ "$TPM_SECRETS" = "1" ]; then
+  RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [ ! -d "$RUNTIME_BASE" ] || [ ! -w "$RUNTIME_BASE" ]; then
+    RUNTIME_BASE="/dev/shm"
+  fi
+  TMPFS_SECRETS_DIR="$RUNTIME_BASE/cowabungaai-secrets"
+  mkdir -p "$TMPFS_SECRETS_DIR"
+  chmod 0700 "$TMPFS_SECRETS_DIR"
+  printf '%s' "$API_KEY" > "$TMPFS_SECRETS_DIR/api_key"
+  chmod 0644 "$TMPFS_SECRETS_DIR/api_key"
+  UI_SECRET_ARGS=(-v "$TMPFS_SECRETS_DIR/api_key:/run/secrets/api_key:ro")
+fi
+
 echo ">>> Starting ui (Rust Leptos cowabunga-ui)"
 start_gpu_container cowabungaai-ui \
   -p 127.0.0.1:13000:3000 \
   -e COWABUNGA_API_BASE_URL=http://api:8080 \
   -e TURSO_URL=http://turso:8080 \
-  -e "COWABUNGA_API_KEY=$API_KEY" \
+  "${UI_SECRET_ARGS[@]}" \
   -e DEFAULT_MODEL=lfm3 \
   -e PUBLIC_API_DOCS_BASE=http://127.0.0.1:18080 \
   -e LEPTOS_SITE_ADDR=0.0.0.0:3000 \
@@ -249,4 +313,8 @@ echo "CowabungaAI Podman stack is up."
 echo "  UI:   http://127.0.0.1:13000"
 echo "  API:  http://127.0.0.1:18080/docs"
 echo "  DB:   http://127.0.0.1:18082"
-echo "  Credentials stored in $ENV_FILE"
+if [ "$TPM_SECRETS" = "1" ]; then
+  echo "  Secrets sealed with TPM 2.0 in $SECRETS_DIR"
+else
+  echo "  Credentials stored in $ENV_FILE"
+fi

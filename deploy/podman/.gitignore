@@ -1,5 +1,7 @@
 .env
 build/
 models/
+secrets/
+__pycache__/
 rust-repeater-bin
 cowabunga-ui-bin
