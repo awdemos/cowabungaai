@@ -1,0 +1,70 @@
+# Litho (deepwiki-rs) configuration for CowabungaAI doc generation
+# Regenerate with: deepwiki-rs -p . -o ./litho.docs --max-parallels 6 --verbose
+
+project_name = "CowabungaAI"
+target_language = "en"
+
+# Focus the analysis on the active product code (see AGENTS.md):
+# rust/ workspace, packages/ model backends + zarf packaging, website/ UI.
+# legacy/ is the old SDK wheel source; tests/build/CI dirs add noise.
+excluded_dirs = [
+    ".litho",
+    "litho.docs",
+    "target",
+    "node_modules",
+    ".git",
+    "build",
+    "dist",
+    "venv",
+    ".vs",
+    "bin",
+    "obj",
+    "Debug",
+    "Release",
+    "*Tests",
+    ".svelte-kit",
+    "__pycache__",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "legacy",
+    "tests",
+    ".github",
+    ".specify"
+]
+
+excluded_files = [
+    "litho.toml",
+    "*.litho",
+    "*.log",
+    "*.tmp",
+    "*.cache",
+    "bun.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    ".gitignore",
+    "*.tpl",
+    "*.md",
+    "*.txt",
+    ".env"
+]
+
+[llm]
+# OpenAI-compatible endpoint of the local Ollama instance (:11511).
+# Uses the cowabunga-doc model (qwen3.5:latest + num_ctx 65536).
+# NOTE: provider must be "openai", not "ollama": rig-core hardcodes
+# num_ctx=4096 on its native ollama path, which rejects large prompts.
+provider = "openai"
+api_base_url = "http://localhost:11511/v1"
+api_key = "ollama"
+model_efficient = "cowabunga-doc"
+model_powerful = "cowabunga-doc"
+max_tokens = 12288
+temperature = 0.1
+retry_attempts = 5
+retry_delay_ms = 5000
+timeout_seconds = 300
+disable_preset_tools = false
+max_parallels = 6
