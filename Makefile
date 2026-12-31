@@ -46,6 +46,45 @@ local-registry: ## Start up a local container registry. Errors in this target ar
 	-@docker run -d -p ${REG_PORT}:5000 --restart=always --name ${REG_NAME} registry:2
 	@echo "Local registry created at localhost:${REG_PORT}"
 
+DAGGER_PYTHON ?= .venv/bin/python
+
+# Set TPM2=1 to seal rootless Podman deployment secrets on the host TPM 2.0 chip
+# (make podman-up TPM2=1) or to include the TPM2 secret-store gate in Dagger CI
+# (make dagger-ci TPM2=1). Dagger TPM2 tests use a swtpm emulator, no host TPM needed.
+TPM2 ?= 0
+PODMAN_UP_FLAGS ?=
+CI_FLAGS ?=
+PYTHON ?= python3
+
+.PHONY: dagger-venv dagger-ci dagger-tpm2-test dagger-build dagger-build-gpu podman-up podman-down podman-verify tpm2-setup
+dagger-venv: ## Create the Python venv with the pinned Dagger SDK (matches dagger CLI 0.21.x)
+	uv venv .venv --python 3.12
+	VIRTUAL_ENV=.venv uv pip install -r ci/dagger/requirements.txt
+
+dagger-ci: ## Run parallel Dagger-only CI gates (TPM2=1 adds the TPM2 secret-store gate)
+	PYTHONPATH= $(DAGGER_PYTHON) ci/dagger/ci.py $(if $(filter 1,$(TPM2)),--tpm2,) $(CI_FLAGS)
+
+dagger-tpm2-test: ## Run only the Dagger TPM2 secret-store tests (swtpm emulator, no host TPM needed)
+	PYTHONPATH= $(DAGGER_PYTHON) ci/dagger/ci.py --tpm2-only $(CI_FLAGS)
+
+dagger-build: ## Build non-GPU Chainguard images in parallel with Dagger into local Podman
+	PYTHONPATH= $(DAGGER_PYTHON) ci/dagger/build.py
+
+dagger-build-gpu: ## Build Chainguard images via Dagger plus parallel GPU podman stages into Podman
+	PYTHONPATH= $(DAGGER_PYTHON) ci/dagger/build.py --include-gpu
+
+podman-up: ## Start rootless Podman stack (TPM2=1 seals secrets on host TPM 2.0, auto-detected after first run)
+	./deploy/podman/up.sh $(if $(filter 1,$(TPM2)),--tpm-secrets,) $(PODMAN_UP_FLAGS)
+
+podman-down: ## Stop and remove rootless Podman containers (preserves DB data and sealed TPM store)
+	./deploy/podman/down.sh
+
+podman-verify: ## Run end-to-end verification of the rootless Podman stack (unseals from TPM if sealed)
+	$(PYTHON) ./deploy/podman/verify.py
+
+tpm2-setup: ## One-time host TPM 2.0 user permission setup (prompts for sudo)
+	sudo ./deploy/podman/setup-tpm-access.sh
+
 
 # Clean up: Stop and remove the local registry
 clean-registry:

@@ -103,8 +103,109 @@ Local endpoints:
 - API docs: http://127.0.0.1:18080/docs (OpenAI-compatible under `/openai/v1`)
 - Turso HTTP pipeline: http://127.0.0.1:18082/v2/pipeline
 
-Credentials (`API_KEY`, `LOCAL_AUTH_USER`, `LOCAL_AUTH_PASSWORD`) are generated on
-first run into `deploy/podman/.env` (mode 0600, gitignored).
+By default, credentials (`API_KEY`, `LOCAL_AUTH_USER`, `LOCAL_AUTH_PASSWORD`) are
+stored in `deploy/podman/.env` (mode 0600, gitignored). Alternatively they can be
+sealed against the host's TPM 2.0 chip so plaintext is never written to `.env`.
+
+## TPM 2.0-backed secrets
+
+`tpm_secrets.py` seals secrets under the TPM's Storage Root Key using `tpm2-tools`
+against `/dev/tpmrm0` (the kernel TPM resource manager, which avoids polkit
+prompts). Only sealed TPM blobs (`secrets/<KEY>.pub`, `secrets/<KEY>.priv`) and
+non-secret policy metadata (`secrets/<KEY>.json`) are kept on disk. All are mode
+`0600` inside a `0700` directory and gitignored.
+
+One-time setup to let your unprivileged user talk to `/dev/tpmrm0`:
+
+```bash
+sudo ./setup-tpm-access.sh
+```
+
+This installs a udev rule that sets a POSIX ACL for your user on `/dev/tpmrm0`
+(persists across reboots and device re-creation) and applies the ACL immediately
+so it works in the current session without logging out. It also runs
+`usermod -aG tss` as a supplementary group grant. Verify with:
+
+```bash
+./tpm_secrets.py status
+```
+
+Seal existing `.env` secrets and start the stack:
+
+```bash
+./up.sh --tpm-secrets
+```
+
+On first run this imports `API_KEY` (and any of `TURSO_AUTH_TOKEN`,
+`LOCAL_AUTH_USER`, `LOCAL_AUTH_PASSWORD` present) from `.env` into `secrets/`,
+strips those keys from `.env`, and unseals `API_KEY` for the Turso bootstrap.
+Once `secrets/API_KEY.priv` exists, later `./up.sh` runs use TPM secrets
+automatically (override with `--tpm-secrets` or `--no-tpm-secrets`, or
+`COWABUNGA_TPM_SECRETS=1|0`). `verify.py` also unseals `API_KEY` from the TPM store
+when `.env` has no plaintext key.
+
+Manual secret management:
+
+```bash
+printf '%s' 'my-new-secret' | ./tpm_secrets.py set MY_SECRET_KEY
+./tpm_secrets.py list
+./tpm_secrets.py get MY_SECRET_KEY
+./tpm_secrets.py delete MY_SECRET_KEY
+```
+
+Optional PCR binding: pass `COWABUNGA_TPM_PCRS=7` (or `0,7`) at seal/import time to
+bind unsealing to specific TPM Platform Configuration Register values. If those
+PCRs change later (for example after a firmware or Secure Boot key change),
+unsealing fails until you reseal with current values. Without PCR binding,
+secrets unseal on any boot state of this machine's TPM chip.
+
+Runtime secret delivery: `up.sh` unseals `API_KEY` into a tmpfs file under
+`$XDG_RUNTIME_DIR/cowabungaai-secrets` (RAM-backed, never written to persistent
+disk) and bind-mounts it read-only at `/run/secrets/api_key` in `cowabungaai-ui`.
+The secret is therefore absent from `podman inspect` environment listings, and
+`down.sh` removes the tmpfs directory. `cowabunga-ui` resolves its API key in
+order: `COWABUNGA_API_KEY` env var, `COWABUNGA_API_KEY_FILE`, then
+`/run/secrets/api_key`.
+
+Threat model: this protects secrets against offline disk theft, `.env` leaks into
+git/backups, and `podman inspect` exposure. Like any OS-level key unsealing on a
+live host, a process or root attacker already running on the unlocked machine
+can request unsealing or read process memory.
+
+Unit tests (use `swtpm` TPM 2.0 emulator, do not touch the hardware TPM):
+
+```bash
+python3 deploy/podman/test_tpm_secrets.py -v
+```
+
+### Makefile and Dagger CI integration
+
+Equivalent Makefile targets and optional `TPM2` flag:
+
+```bash
+make tpm2-setup            # one-time sudo setup (same as setup-tpm-access.sh)
+make podman-up TPM2=1      # passes --tpm-secrets to up.sh (later runs auto-detect TPM store)
+make podman-verify         # runs verify.py (unseals from TPM when .env has no key)
+make podman-down           # down.sh, also removes tmpfs secret files
+make podman-up TPM2=1 PODMAN_UP_FLAGS="--no-build"   # extra up.sh flags via PODMAN_UP_FLAGS
+```
+
+Dagger CI (Dagger-only CI, no GitHub Actions):
+
+```bash
+make dagger-tpm2-test      # runs only the TPM2 secret-store gate in Dagger (fast, no host TPM needed)
+make dagger-ci TPM2=1      # runs full Dagger CI plus the TPM2 secret-store gate in parallel
+```
+
+The Dagger gate (`ci/dagger/ci.py --tpm2` or `--tpm2-only`, function
+`tpm2_secret_gate`) runs `test_tpm_secrets.py` against `swtpm` inside a
+`docker.io/library/fedora:43` test container with `tpm2-tools`, `swtpm`, and
+`python3` installed via `dnf`. Chainguard Wolfi's public repo has `tpm2-tss`
+libraries but not `tpm2-tools` or `swtpm`, so Fedora is used for this test-only
+container; shipped runtime images stay on Chainguard. It mounts only
+`tpm_secrets.py` and `test_tpm_secrets.py`, never host `.env` or sealed
+`secrets/` (`deploy/podman/secrets` is also in `ci/dagger/common.py` `EXCLUDES`).
+`dnf` install is cached by Dagger between runs.
 
 ## Repo fixes and local overrides made for this deployment
 

@@ -54,12 +54,23 @@ def run(cmd, timeout=60):
 
 def load_env():
     env = {}
-    with open(os.path.join(HERE, ".env")) as f:
-        for line in f:
-            line = line.strip()
-            if line and "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                env[k] = v
+    env_path = os.path.join(HERE, ".env")
+    if os.path.exists(env_path):
+        with open(env_path) as f:
+            for line in f:
+                line = line.strip()
+                if line and "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    env[k] = v
+    secrets_dir = os.environ.get("COWABUNGA_SECRETS_DIR", os.path.join(HERE, "secrets"))
+    if "API_KEY" not in env and os.path.exists(os.path.join(secrets_dir, "API_KEY.priv")):
+        rc, out, err = run(
+            [sys.executable, os.path.join(HERE, "tpm_secrets.py"), "get", "API_KEY"],
+            timeout=60,
+        )
+        if rc != 0 or not out:
+            raise RuntimeError(f"TPM unseal of API_KEY failed: {err}")
+        env["API_KEY"] = out
     return env
 
 
