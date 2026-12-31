@@ -13,11 +13,15 @@ TURSO_IMAGE="ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4
 
 REBUILD=0
 SKIP_BUILD=0
+BUILD_BACKEND="${BUILD_BACKEND:-dagger}"
 TPM_SECRETS="${COWABUNGA_TPM_SECRETS:-auto}"
 for arg in "$@"; do
   case "$arg" in
     --rebuild) REBUILD=1 ;;
     --no-build) SKIP_BUILD=1 ;;
+    --dagger) BUILD_BACKEND="dagger" ;;
+    --podman-build) BUILD_BACKEND="podman" ;;
+    --build-backend=*) BUILD_BACKEND="${arg#--build-backend=}" ;;
     --tpm-secrets) TPM_SECRETS=1 ;;
     --no-tpm-secrets) TPM_SECRETS=0 ;;
     *) echo "Unknown arg: $arg" >&2; exit 2 ;;
@@ -101,42 +105,105 @@ if [ ! -f "$SCRIPT_DIR/models/lfm-embed/model.gguf" ]; then
     https://huggingface.co/LiquidAI/LFM2.5-Embedding-350M-GGUF/resolve/main/LFM2.5-Embedding-350M-Q8_0.gguf
 fi
 
-build_if_needed() {
-  local tag="$1" dockerfile="$2" context="$3"
+if [ "$BUILD_BACKEND" != "dagger" ] && [ "$BUILD_BACKEND" != "podman" ]; then
+  echo "Invalid BUILD_BACKEND: $BUILD_BACKEND (expected dagger or podman)" >&2
+  exit 2
+fi
+
+if [ "$BUILD_BACKEND" = "dagger" ] && [ "$SKIP_BUILD" != "1" ]; then
+  export DOCKER_HOST="${DOCKER_HOST:-unix:///run/user/$(id -u)/podman/podman.sock}"
+  DAGGER_PY="$REPO_ROOT/.venv/bin/python"
+  if ! "$DAGGER_PY" -c "import dagger" >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1; then
+      echo ">>> Setting up Dagger Python venv (.venv)"
+      uv venv "$REPO_ROOT/.venv" --python 3.12 >/dev/null && \
+        VIRTUAL_ENV="$REPO_ROOT/.venv" uv pip install -r "$REPO_ROOT/ci/dagger/requirements.txt"
+    fi
+  fi
+  if ! "$DAGGER_PY" -c "import dagger" >/dev/null 2>&1; then
+    echo ">>> Dagger SDK unavailable; falling back to parallel podman builds"
+    BUILD_BACKEND="podman"
+  fi
+fi
+
+NEEDED_DAGGER=()
+NEEDED_PODMAN=()
+
+queue_build() {
+  local key="$1" tag="$2" dockerfile="$3"
   if [ "$SKIP_BUILD" = "1" ]; then
     return 0
   fi
-  if [ "$REBUILD" = "1" ] || ! podman image exists "$tag"; then
-    echo ">>> Building $tag"
-    podman build --security-opt label=disable -f "$dockerfile" -t "$tag" "$context"
+  # Rust UI and rust-repeater share one cached Dagger cargo build and are kept
+  # up to date on every run so source edits never reuse stale images.
+  local always=0
+  if [ "$key" = "ui" ] || [ "$key" = "rust-repeater" ]; then
+    always=1
+  fi
+  if [ "$always" = "1" ] || [ "$REBUILD" = "1" ] || ! podman image exists "$tag"; then
+    NEEDED_DAGGER+=("$key")
+    NEEDED_PODMAN+=("$tag|$dockerfile")
   else
     echo ">>> Using existing image $tag"
   fi
 }
 
+queue_build "api" "localhost/cowabungaai/api:podman" "$SCRIPT_DIR/Dockerfile.api"
+queue_build "repeater" "localhost/cowabungaai/repeater:podman" "$SCRIPT_DIR/Dockerfile.repeater"
+queue_build "embeddings-lfm" "localhost/cowabungaai/embeddings-gpu:podman" "$SCRIPT_DIR/Dockerfile.embeddings-lfm"
+queue_build "llama-cpp-gpu" "localhost/cowabungaai/llama-cpp-gpu:podman" "$SCRIPT_DIR/Dockerfile.llama-cpp-gpu"
+queue_build "ui" "localhost/cowabungaai/cowabunga-ui:podman" "$SCRIPT_DIR/Dockerfile.cowabunga-ui"
+queue_build "rust-repeater" "localhost/cowabungaai/rust-repeater:podman" "$SCRIPT_DIR/Dockerfile.rust-repeater"
+
+if [ "${#NEEDED_DAGGER[@]}" -gt 0 ]; then
+  if [ "$BUILD_BACKEND" = "dagger" ]; then
+    IFS=,
+    DAGGER_ONLY="${NEEDED_DAGGER[*]}"
+    unset IFS
+    echo ">>> Building via Dagger (parallel, cached): $DAGGER_ONLY"
+    (cd "$REPO_ROOT" && PYTHONPATH= "$DAGGER_PY" ci/dagger/build.py --only "$DAGGER_ONLY")
+  else
+    mkdir -p "$SCRIPT_DIR/build"
+    if [ "$REBUILD" = "1" ] || [ ! -f "$SCRIPT_DIR/cowabunga-ui-bin" ] || \
+       printf '%s\n' "${NEEDED_DAGGER[@]}" | grep -qx ui; then
+      (cd "$REPO_ROOT/rust" && cargo build -p cowabunga-ui -p cowabunga-repeater --release)
+      cp "$REPO_ROOT/rust/target/release/cowabunga-ui" "$SCRIPT_DIR/cowabunga-ui-bin"
+      cp "$REPO_ROOT/rust/target/release/cowabunga-repeater" "$SCRIPT_DIR/rust-repeater-bin"
+    fi
+    echo ">>> Running parallel podman builds"
+    PIDS=()
+    SHORTS=()
+    for entry in "${NEEDED_PODMAN[@]}"; do
+      tag="${entry%%|*}"
+      dockerfile="${entry#*|}"
+      short="${tag##*/}"
+      short="${short%%:*}"
+      context="$REPO_ROOT"
+      if [ "$short" = "cowabunga-ui" ] || [ "$short" = "rust-repeater" ]; then
+        context="$SCRIPT_DIR"
+      fi
+      echo "    podman build $tag (log: $SCRIPT_DIR/build/podman-$short.log)"
+      podman build --security-opt label=disable -f "$dockerfile" -t "$tag" "$context" \
+        >"$SCRIPT_DIR/build/podman-$short.log" 2>&1 &
+      PIDS+=("$!")
+      SHORTS+=("$short")
+    done
+    FAILED=0
+    for i in "${!PIDS[@]}"; do
+      if ! wait "${PIDS[$i]}"; then
+        echo "Build failed for ${SHORTS[$i]}:" >&2
+        tail -n 40 "$SCRIPT_DIR/build/podman-${SHORTS[$i]}.log" >&2 || true
+        FAILED=1
+      fi
+    done
+    if [ "$FAILED" != "0" ]; then
+      exit 1
+    fi
+  fi
+fi
+
 if ! podman image exists "localhost/cowabungaai/turso:podman"; then
   podman tag "$TURSO_IMAGE" localhost/cowabungaai/turso:podman
-fi
-
-build_if_needed "localhost/cowabungaai/api:podman" "$SCRIPT_DIR/Dockerfile.api" "$REPO_ROOT"
-build_if_needed "localhost/cowabungaai/repeater:podman" "$SCRIPT_DIR/Dockerfile.repeater" "$REPO_ROOT"
-build_if_needed "localhost/cowabungaai/embeddings-gpu:podman" "$SCRIPT_DIR/Dockerfile.embeddings-lfm" "$REPO_ROOT"
-build_if_needed "localhost/cowabungaai/llama-cpp-gpu:podman" "$SCRIPT_DIR/Dockerfile.llama-cpp-gpu" "$REPO_ROOT"
-
-if [ "$SKIP_BUILD" != "1" ]; then
-  (cd "$REPO_ROOT/rust" && cargo build -p cowabunga-ui --release)
-  cp "$REPO_ROOT/rust/target/release/cowabunga-ui" "$SCRIPT_DIR/cowabunga-ui-bin"
-  podman build --security-opt label=disable -f "$SCRIPT_DIR/Dockerfile.cowabunga-ui" \
-    -t localhost/cowabungaai/cowabunga-ui:podman "$SCRIPT_DIR"
-fi
-
-if [ "$REBUILD" = "1" ] || ! podman image exists "localhost/cowabungaai/rust-repeater:podman"; then
-  if [ "$REBUILD" = "1" ] || [ ! -f "$SCRIPT_DIR/rust-repeater-bin" ]; then
-    (cd "$REPO_ROOT/rust" && cargo build -p cowabunga-repeater --release)
-    cp "$REPO_ROOT/rust/target/release/cowabunga-repeater" "$SCRIPT_DIR/rust-repeater-bin"
-  fi
-  podman build --security-opt label=disable -f "$SCRIPT_DIR/Dockerfile.rust-repeater" \
-    -t localhost/cowabungaai/rust-repeater:podman "$SCRIPT_DIR"
 fi
 
 podman network inspect "$NETWORK" >/dev/null 2>&1 || podman network create "$NETWORK" >/dev/null

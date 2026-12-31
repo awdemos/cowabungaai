@@ -48,7 +48,7 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> Json<HealthResponse>
 
 pub async fn ready(State(state): State<Arc<AppState>>) -> Json<ReadinessResponse> {
     let database = state.storage.health_check().await.is_ok();
-    let models = state.model_registry.len() > 0;
+    let models = !state.model_registry.is_empty();
     let ready = database && models;
 
     Json(ReadinessResponse {

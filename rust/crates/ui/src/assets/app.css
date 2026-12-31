@@ -224,6 +224,25 @@ button {
   overflow: hidden;
 }
 
+/* ---------- Copyright footer ---------- */
+
+.app-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--muted);
+  background: var(--bg-elev);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  user-select: none;
+}
+
 /* ---------- Sidebar ---------- */
 
 .sidebar {
@@ -1738,7 +1757,7 @@ body.zen #welcome {
 body.zen #layout,
 body.zen .layout {
   display: block;
-  height: calc(100vh - 0px);
+  height: calc(100dvh - 28px);
 }
 
 body.zen #view-chat.view.active {

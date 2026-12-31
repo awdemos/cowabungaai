@@ -1,14 +1,37 @@
-FROM docker.io/library/python:3.11-slim-bookworm
+# syntax=docker/dockerfile:1
+FROM cgr.dev/chainguard/python:latest-dev AS builder
 
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+USER root
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/root/.cache/uv \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN uv python install 3.11 >/dev/null && \
+    uv venv --python 3.11 /opt/venv >/dev/null
+
+ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /build
 COPY legacy/cowabunga_sdk /build/src/cowabunga_sdk
-RUN pip install --no-cache-dir /build/src/cowabunga_sdk
+
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv pip install --python /opt/venv/bin/python /build/src/cowabunga_sdk
+
+FROM cgr.dev/chainguard/python:latest
+
+USER root
+COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=65532:65532 --chmod=644 packages/repeater/main.py packages/repeater/config.yaml /app/
+USER 65532:65532
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
-COPY packages/repeater/main.py packages/repeater/config.yaml ./
 
 EXPOSE 50051
 
-CMD ["python", "-m", "cowabunga_sdk.cli", "--app-dir=.", "main:Model"]
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "cowabunga_sdk.cli", "--app-dir=/app", "main:Model"]

@@ -1,10 +1,11 @@
-FROM docker.io/library/fedora:44
+FROM cgr.dev/chainguard/glibc-dynamic:latest
 
-COPY rust-repeater-bin /usr/local/bin/cowabunga-repeater
-RUN chmod 0755 /usr/local/bin/cowabunga-repeater
+COPY --chmod=0755 rust-repeater-bin /usr/local/bin/cowabunga-repeater
+
+USER 65532:65532
 
 ENV REPEATER_BIND=0.0.0.0:50051
 
 EXPOSE 50051
 
-CMD ["cowabunga-repeater"]
+ENTRYPOINT ["/usr/local/bin/cowabunga-repeater"]

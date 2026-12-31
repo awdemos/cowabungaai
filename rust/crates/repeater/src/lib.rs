@@ -5,6 +5,8 @@
 //! prompt back character by character, mirroring `packages/repeater/main.py`,
 //! and proves the Rust SDK's generated server side works end to end.
 
+#![allow(clippy::result_large_err)]
+
 use std::pin::Pin;
 
 use async_trait::async_trait;

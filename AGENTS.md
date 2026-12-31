@@ -77,15 +77,36 @@ for turso, tiny-embeddings, api, ui (and llama-cpp-python / vllm).
 
 For running CowabungaAI directly on the Fedora host's rootless Podman with GPU
 access (off Talos), see `deploy/podman/README.md`:
-- `./deploy/podman/up.sh` builds images (first build includes ~19 min CUDA compile
-  of llama-cpp-python 0.3.38 for sm_89 (supports LFM3 and LFM2.5 embedder)) and starts 7 containers on network
-  `cowabungaai-net` (Turso sqld, GPU llama-cpp, GPU ONNX embeddings, Python and
-  Rust repeaters, full FastAPI API from `legacy/cowabunga_api`, Rust Leptos SSR UI
-  `cowabunga-ui` from `rust/crates/ui`). The legacy SvelteKit UI
-  (`legacy/cowabunga_ui`) was removed from the repo.
+- `./deploy/podman/up.sh` builds images via Dagger (`ci/dagger/build.py`, Chainguard
+  Wolfi bases, parallel branches with cargo/uv cache volumes, exported straight
+  into Podman) and starts 7 containers on network `cowabungaai-net` (Turso sqld,
+  GPU llama-cpp, GPU LFM embeddings, Python and Rust repeaters, full FastAPI API
+  from `legacy/cowabunga_api`, Rust Leptos SSR UI `cowabunga-ui` from
+  `rust/crates/ui`). The legacy SvelteKit UI (`legacy/cowabunga_ui`) was removed
+  from the repo. Flags: `--podman-build` uses parallel Podman builds instead of
+  Dagger, `--rebuild` forces rebuild of missing-build targets, `--no-build`
+  skips builds. GPU image targets in `build.py` run via parallel `podman build`
+  concurrently with native Dagger branches (Dagger's internal Docker Hub pull of
+  `nvidia/cuda` stalled on this host; host Podman caches the CUDA base). First cold
+  GPU build compiles llama-cpp-python 0.3.38 CUDA for sm_89; the CUDA 12.4 `nvcc`
+  builder stage stays on `nvidia/cuda` (nvcc 12.4 rejects Wolfi's gcc 16) while its
+  runtime is Chainguard `python:latest`.
+- All Dockerfiles and Dagger images use Chainguard Wolfi bases (`cgr.dev/chainguard/...`),
+  running Python 3.11 via `uv` (`UV_PYTHON_INSTALL_DIR=/opt/uv-python`). Free Chainguard
+  `python` tags are only `latest`/`latest-dev` (Python 3.15 today), so uv supplies
+  3.11 for pinned wheel compatibility. `deploy/podman` images that mount 0700/0600
+  host files run as container `0:0` (maps to host uid 1000 on rootless Podman).
+- Dagger CI (standing rule: never use GitHub Actions): `make dagger-venv`,
+  `make dagger-ci` (`ci/dagger/ci.py` runs parallel clippy, UI unit tests, and
+  Chainguard runtime import checks), `make dagger-ci TPM2=1` (adds TPM2
+  secret-store gate), `make dagger-tpm2-test` (TPM2 gate only via `ci.py --tpm2-only`,
+  uses `swtpm` in a test-only `docker.io/library/fedora:43` container because Wolfi
+  public APK lacks `tpm2-tools`/`swtpm`), `make dagger-build`, `make dagger-build-gpu`.
+  See `docs/notes/BUILD_SPEED_REVIEW.md` for build-time findings.
 - `./deploy/podman/verify.sh` verifies CDI GPU access on every container, full
-  7x7 TCP mesh, LFM3 and LFM embedding inference, Turso persistence, and 59 Studio
-  checks (streaming chat, prompt CRUD, preferences, threads, API key lifecycle).
+  7x7 TCP mesh, LFM3 and LFM embedding inference, Turso persistence, and Studio
+  checks (streaming chat, prompt CRUD, preferences, threads, API key lifecycle,
+  footer copyright notice).
 - Endpoints: UI `http://127.0.0.1:13000`, API `http://127.0.0.1:18080`, Turso
   `http://127.0.0.1:18082`. By default credentials are stored in
   `deploy/podman/.env`. Optional TPM 2.0-sealed secrets: run `make tpm2-setup`
@@ -94,7 +115,6 @@ access (off Talos), see `deploy/podman/README.md`:
   (uses `tpm_secrets.py` with `tpm2-tools` on `/dev/tpmrm0`; blobs in
   gitignored `deploy/podman/secrets/`, `API_KEY` mounted into UI via tmpfs at
   `/run/secrets/api_key` instead of `-e` env). Details in `deploy/podman/README.md`.
-- Dagger CI: `make dagger-ci`, `make dagger-ci TPM2=1` (adds TPM2 secret-store gate), and `make dagger-tpm2-test` (TPM2 gate only via `ci/dagger/ci.py --tpm2-only` against a `swtpm` emulator in a test-only Fedora container, no host TPM needed). `ci/dagger/` scripts also provide `make dagger-build`, `make dagger-build-gpu`, and `make dagger-venv`.
 - Uses user CDI `~/.config/cdi/nvidia.yaml` (hook at
   `/var/home/a/.local/usr/bin/nvidia-cdi-hook`) and `--security-opt label=disable`.
   Keep `/usr/sbin` ahead of Linuxbrew `sbin` in PATH for netavark/nftables.

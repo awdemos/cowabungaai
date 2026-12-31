@@ -1,31 +1,41 @@
+# syntax=docker/dockerfile:1
 ARG LOCAL_VERSION
 ARG SDK_REGISTRY=ghcr.io
 FROM ${SDK_REGISTRY}/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} AS sdk
 
-# hardened and slim python w/ developer tools image
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11-dev AS builder
+FROM cgr.dev/chainguard/python:latest-dev AS builder
 
 ARG SDK_DEST=src/cowabunga_sdk/build
 
 USER root
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/root/.cache/uv \
+    PIP_CACHE_DIR=/root/.cache/pip
 
 WORKDIR /cowabungaai
 
 COPY --from=sdk /cowabungaai/${SDK_DEST} ${SDK_DEST}
 COPY packages/repeater packages/repeater
 
-# create virtual environment for light-weight portability and minimal libraries
-RUN python -m venv .venv
+RUN uv python install 3.11 >/dev/null && \
+    uv venv --seed --python 3.11 /cowabungaai/.venv >/dev/null
+
 ENV PATH="/cowabungaai/.venv/bin:$PATH"
 
-RUN rm -f packages/repeater/build/*.whl && \
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    rm -f packages/repeater/build/*.whl && \
     python -m pip wheel packages/repeater -w packages/repeater/build --find-links=${SDK_DEST} && \
     pip install packages/repeater/build/lfai_repeater*.whl --no-index --find-links=packages/repeater/build/
 
-# hardened and slim python image
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11 AS runtime
+FROM cgr.dev/chainguard/python:latest AS runtime
 
-ENV PATH="/cowabungaai/.venv/bin:$PATH"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    PATH="/cowabungaai/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1
+
+USER root
+COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
 
 WORKDIR /cowabungaai
 
@@ -40,17 +50,17 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
 # --chmod: build contexts with a restrictive umask (e.g. 0077 checkouts) would
 # otherwise preserve 0600 modes and the non-root runtime user couldn't read these.
-COPY --chmod=644 packages/repeater/main.py .
-COPY --chmod=644 packages/repeater/config.yaml .
+COPY --chmod=644 --chown=65532:65532 packages/repeater/main.py .
+COPY --chmod=644 --chown=65532:65532 packages/repeater/config.yaml .
 
-# Publish port
+USER 65532:65532
+
 EXPOSE 50051
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:50051/health || exit 1
+    CMD ["/cowabungaai/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:50051/health', timeout=5)"]
 
 # Run the repeater model
-ENTRYPOINT ["python", "-m", "cowabunga_sdk.cli", "--app-dir=.", "main:Model"]
+ENTRYPOINT ["/cowabungaai/.venv/bin/python", "-m", "cowabunga_sdk.cli", "--app-dir=.", "main:Model"]

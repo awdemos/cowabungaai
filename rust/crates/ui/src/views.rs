@@ -7,7 +7,7 @@
 //   attach-chips, composer, composer-footer, studio-grid,
 //   prompt-list-panel, prompt-editor-panel, api-grid, snippet-tabs,
 //   modal, modal-card, modal-head, modal-body, modal-footer, field,
-//   key-reveal, zen-exit-btn, toast-container, hidden
+//   key-reveal, zen-exit-btn, toast-container, hidden, app-footer
 // Shared contract classes used: btn-primary, btn-secondary, btn-send,
 //   btn-stop, mini-btn, icon-btn, input, select, panel, panel-head,
 //   btn-row, code-view, result-view, checkbox-row, muted, badge,
@@ -335,6 +335,37 @@ pub fn IndexPage(
 
             <div id="toast-container" class="toast-container"></div>
             <button id="btn-exit-zen" type="button" class="zen-exit-btn hidden">"Exit Zen (Esc)"</button>
+
+            // Copyright footer
+            <footer id="copyright-footer" class="app-footer">
+                <span>"© 2026 CowabungaAI. All rights reserved."</span>
+            </footer>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_renders_copyright_notice() {
+        let html = view! {
+            <IndexPage
+                models=vec!["lfm3".to_string()]
+                default_model="lfm3".to_string()
+                gpu_info="GPU ok".to_string()
+                api_base_public="http://127.0.0.1:18080".to_string()
+            />
+        }
+        .to_html();
+        assert!(
+            html.contains("id=\"copyright-footer\""),
+            "footer missing: {html}"
+        );
+        assert!(
+            html.contains("© 2026 CowabungaAI. All rights reserved."),
+            "copyright notice missing: {html}"
+        );
     }
 }

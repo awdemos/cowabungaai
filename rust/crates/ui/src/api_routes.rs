@@ -379,7 +379,7 @@ fn clean_generated_title(raw: &str) -> String {
         s = s[6..].trim();
     }
     s = s.trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '*');
-    s = s.trim_end_matches(|c| c == '.' || c == '!' || c == '。' || c == '!');
+    s = s.trim_end_matches(['.', '!', '。']);
     let words: Vec<&str> = s.split_whitespace().take(8).collect();
     let joined = words.join(" ");
     let capped: String = joined.chars().take(64).collect();

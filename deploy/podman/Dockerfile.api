@@ -1,21 +1,48 @@
-FROM docker.io/library/python:3.11-slim-bookworm
+# syntax=docker/dockerfile:1
+FROM cgr.dev/chainguard/python:latest-dev AS builder
 
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+USER root
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/root/.cache/uv \
+    PIP_CACHE_DIR=/root/.cache/pip \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential libmagic1 libglib2.0-0 libgl1 curl ca-certificates \
-    libxml2 libxslt1.1 \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache libmagic glib libxml2 libxslt ca-certificates >/dev/null && \
+    mkdir -p /runtime-root && \
+    apk add --root /runtime-root --initdb --no-cache \
+      --keys-dir /etc/apk/keys \
+      --repositories-file /etc/apk/repositories \
+      libmagic glib libxml2 libxslt ca-certificates >/dev/null && \
+    uv python install 3.11 >/dev/null && \
+    uv venv --python 3.11 /opt/venv >/dev/null
+
+ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /build
 COPY legacy/cowabunga_sdk /build/src/cowabunga_sdk
 COPY legacy/cowabunga_api /build/src/cowabunga_api
 
-RUN pip install --no-cache-dir /build/src/cowabunga_sdk \
-    && pip wheel --no-cache-dir --no-deps /build/src/cowabunga_api -w /tmp/apiwheel \
-    && pip install --no-cache-dir /tmp/apiwheel/cowabunga_api-*.whl \
-    && python -c "import cowabunga_api.main; print('cowabunga_api.main import OK')"
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv pip install --python /opt/venv/bin/python \
+      /build/src/cowabunga_sdk /build/src/cowabunga_api && \
+    /opt/venv/bin/python -c "import cowabunga_api.main; print('cowabunga_api.main import OK')"
+
+FROM cgr.dev/chainguard/python:latest
+
+USER root
+COPY --from=builder /runtime-root /
+COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /opt/venv /opt/venv
+# Container root maps to the host user on rootless Podman and can read the
+# 0700/0600 bind-mounted config directory. Non-mount zarf images use 65532.
+USER 0:0
+
+ENV PATH="/opt/venv/bin:/usr/bin:/bin" \
+    LD_LIBRARY_PATH=/usr/lib \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 EXPOSE 8080
 
-CMD ["uvicorn", "cowabunga_api.main:app", "--host", "0.0.0.0", "--port", "8080"]
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "uvicorn", "cowabunga_api.main:app", "--host", "0.0.0.0", "--port", "8080"]

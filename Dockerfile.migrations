@@ -1,7 +1,11 @@
-FROM rust:1.85 AS builder
+# syntax=docker/dockerfile:1
+FROM cgr.dev/chainguard/rust:latest-dev AS builder
 
-RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
+USER root
+RUN apk add --no-cache protoc protobuf-dev >/dev/null
 
+ENV CARGO_HOME=/usr/local/cargo \
+    CARGO_TARGET_DIR=/target
 WORKDIR /cowabungaai
 
 COPY rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml ./
@@ -11,7 +15,11 @@ COPY rust/migrations ./migrations
 COPY rust/.cargo ./.cargo
 COPY rust/deny.toml ./
 
-RUN cargo build -p cowabunga-api --release --bin migrate
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/target,sharing=locked \
+    cargo build -p cowabunga-api --release --bin migrate && \
+    cp /target/release/migrate /cowabunga-migrate
 
 FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
 
@@ -26,7 +34,7 @@ LABEL org.opencontainers.image.licenses="BSL-1.1"
 LABEL org.opencontainers.image.version="0.14.0"
 LABEL maintainer="CowabungaAI Team"
 
-COPY --from=builder /cowabungaai/target/release/migrate /usr/local/bin/migrate
+COPY --chmod=0755 --from=builder /cowabunga-migrate /usr/local/bin/migrate
 
 # 65532 is the UID of the `nonroot` user in chainguard/glibc-dynamic.
 USER 65532:65532
