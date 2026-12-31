@@ -1,51 +1,34 @@
+# syntax=docker/dockerfile:1
 # Turso/libSQL Server for CowabungaAI
-# Simplified version using SQLite with HTTP API
+# Simplified version using SQLite with HTTP API on Chainguard Wolfi.
 
-FROM python:3.11-slim
+FROM cgr.dev/chainguard/python:latest-dev
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    sqlite3 \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+USER root
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/root/.cache/uv \
+    PATH="/opt/venv/bin:$PATH"
 
-# Install Python dependencies
-RUN pip install --no-cache-dir \
-    aiosqlite \
-    fastapi \
-    uvicorn
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    apk add --no-cache sqlite curl >/dev/null && \
+    uv python install 3.11 >/dev/null && \
+    uv venv --python 3.11 /opt/venv >/dev/null && \
+    uv pip install --python /opt/venv/bin/python aiosqlite fastapi uvicorn
 
-# Create non-root user
-RUN useradd -r -s /bin/false turso
-
-# Create directories
 RUN mkdir -p /data /migrations /scripts
 
-# Copy migrations
 COPY migrations/ /migrations/
+COPY --chmod=755 scripts/init-db.sh /scripts/init-db.sh
+COPY --chmod=644 api.py /app.py
 
-# Copy initialization script
-COPY scripts/init-db.sh /scripts/init-db.sh
-RUN chmod +x /scripts/init-db.sh
+RUN chown -R 65532:65532 /data /migrations /scripts /app.py /opt/venv /opt/uv-python
 
-# Copy API server
-COPY api.py /app.py
+USER 65532:65532
 
-RUN chown -R turso:turso /data /migrations /scripts /app.py && \
-    chmod 755 /scripts/init-db.sh && \
-    chmod 644 /migrations/*.sql && \
-    chmod 644 /app.py
-
-# Switch to non-root user
-USER turso
-
-# Set environment variables
 ENV TURSO_DATABASE_PATH=/data/cowabunga.db \
     TURSO_LISTEN_ADDR=0.0.0.0:8080 \
     TURSO_AUTH_ENABLED=true
 
-# Expose port
 EXPOSE 8080
 
-# Initialize database on startup
-CMD ["/bin/bash", "-c", "/scripts/init-db.sh && python /app.py"]
+ENTRYPOINT ["/bin/bash", "-c", "/scripts/init-db.sh && exec /opt/venv/bin/python /app.py"]

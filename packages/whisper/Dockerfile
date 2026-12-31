@@ -1,18 +1,22 @@
+# syntax=docker/dockerfile:1
 ARG LOCAL_VERSION
 ARG SDK_REGISTRY=ghcr.io
 FROM ${SDK_REGISTRY}/defenseunicorns/cowabungaai/cowabunga-sdk:${LOCAL_VERSION} AS sdk
 
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11-dev AS builder
+FROM cgr.dev/chainguard/python:latest-dev AS builder
 
 USER root
 ARG SDK_DEST=src/cowabunga_sdk/build
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/root/.cache/uv \
+    PIP_CACHE_DIR=/root/.cache/pip
 
 WORKDIR /cowabungaai
 
-# create virtual environment for light-weight portability and minimal libraries
-RUN python3.11 -m venv .venv
+RUN uv python install 3.11 >/dev/null && \
+    uv venv --seed --python 3.11 /cowabungaai/.venv >/dev/null
+
 ENV PATH="/cowabungaai/.venv/bin:$PATH"
-RUN pip install --upgrade "pip<24" "setuptools<71" wheel pybind11 Cython
 
 COPY --from=sdk /cowabungaai/${SDK_DEST} ${SDK_DEST}
 COPY packages/whisper packages/whisper
@@ -20,15 +24,25 @@ COPY packages/whisper packages/whisper
 # WHISPER_EXTRAS: wheel extras to build with. Default [dev] preserves the original
 # GPU/CI build; pass WHISPER_EXTRAS= (empty) for a CPU image without the torch dev stack.
 ARG WHISPER_EXTRAS="[dev]"
-RUN rm -f packages/whisper/build/*.whl &&\
-    python -m pip wheel "packages/whisper${WHISPER_EXTRAS}" -w packages/whisper/build --find-links=${SDK_DEST} --no-build-isolation &&\
-    pip install packages/whisper/build/lfai_whisper*.whl --no-index --find-links=packages/whisper/build/ &&\
-    python -m pip uninstall -y pip setuptools wheel Cython pybind11
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    mkdir -p /runtime-root && \
+    apk add --root /runtime-root --initdb --no-cache \
+      --keys-dir /etc/apk/keys --repositories-file /etc/apk/repositories \
+      libstdc++ libgomp ca-certificates >/dev/null && \
+    pip install --upgrade "pip<24" "setuptools<71" wheel pybind11 Cython && \
+    rm -f packages/whisper/build/*.whl && \
+    python -m pip wheel "packages/whisper${WHISPER_EXTRAS}" -w packages/whisper/build --find-links=${SDK_DEST} --no-build-isolation && \
+    pip install packages/whisper/build/lfai_whisper*.whl --no-index --find-links=packages/whisper/build/
 
-# hardened and slim python image
-FROM ghcr.io/defenseunicorns/leapfrogai/python:3.11 AS runtime
+FROM cgr.dev/chainguard/python:latest AS runtime
 
-ENV PATH="/cowabungaai/.venv/bin:$PATH"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    PATH="/cowabungaai/.venv/bin:$PATH"
+
+USER root
+COPY --from=builder /runtime-root /
+COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
 
 WORKDIR /cowabungaai
 
@@ -45,20 +59,19 @@ LABEL maintainer="CowabungaAI Team"
 
 # faster-whisper decodes audio through PyAV (bundled in the venv as av.libs);
 # the ffmpeg/ffprobe binaries and codec libraries are not used by main.py.
-COPY --from=builder /cowabungaai/.venv/ /cowabungaai/.venv/
-
-# set the path to the cuda 11.8 dependencies
-ENV LD_LIBRARY_PATH=\
+ENV LD_LIBRARY_PATH=/usr/lib:\
+/cowabungaai/.venv/lib/python3.11/site-packages/nvidia/cublas/lib:\
+/cowabungaai/.venv/lib/python3.11/site-packages/nvidia/cudnn/lib:\
 /cowabungaai/.venv/lib64/python3.11/site-packages/nvidia/cublas/lib:\
 /cowabungaai/.venv/lib64/python3.11/site-packages/nvidia/cudnn/lib
 
-# --chmod: build contexts with a restrictive umask (e.g. 0077 checkouts) would
-# otherwise preserve 0600 modes and the non-root runtime user couldn't read these.
-COPY --chmod=644 packages/whisper/main.py .
+COPY --chmod=644 --chown=65532:65532 packages/whisper/main.py .
+
+USER 65532:65532
 
 EXPOSE 50051
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:50051/health || exit 1
+    CMD ["/cowabungaai/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:50051/health', timeout=5)"]
 
-ENTRYPOINT ["python", "-u", "main.py"]
+ENTRYPOINT ["/cowabungaai/.venv/bin/python", "-u", "main.py"]

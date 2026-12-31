@@ -385,6 +385,9 @@ def main():
     record("Rust Leptos Studio root returns HTTP 200 and renders Studio app",
            st == 200 and 'id="app"' in html and "nav-prompts" in html and "nav-api" in html and "prefs-modal" in html,
            f"status={st} bytes={len(raw)}")
+    record("Studio footer renders copyright notice",
+           st == 200 and 'id="copyright-footer"' in html and "© 2026 CowabungaAI. All rights reserved." in html,
+           f"status={st} footer_present={'copyright-footer' in html}")
     st_h, _, raw_h = http("GET", f"{UI}/healthz")
     try:
         ui_name = json.loads(raw_h).get("ui")

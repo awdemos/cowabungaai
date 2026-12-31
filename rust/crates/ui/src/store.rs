@@ -295,7 +295,7 @@ impl Store {
         self.up
             .sqld_exec(
                 "DELETE FROM ui_messages WHERE thread_id = ?",
-                &[meta.id.clone()],
+                std::slice::from_ref(&meta.id),
             )
             .await?;
 

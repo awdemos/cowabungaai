@@ -87,9 +87,16 @@ Leptos SSR on Axum (`server-side API key`, no Node/wasm build needed):
 ## Usage
 
 ```bash
-# Build missing images (or rebuild all) and start everything
+# Build missing images via parallel Dagger builds on Chainguard bases and start everything
 ./up.sh
-./up.sh --rebuild      # full rebuild from source
+./up.sh --rebuild          # rebuild all buildable images (Dagger layer/cache hits keep warm runs fast)
+./up.sh --podman-build     # skip Dagger, use parallel podman build fallback
+
+# Direct Dagger entrypoints (images exported straight into Podman via DOCKER_HOST)
+make dagger-venv           # once: .venv with dagger-io matching the local Dagger CLI
+make dagger-build          # non-GPU images in parallel
+make dagger-build-gpu      # include llama-cpp-gpu and embeddings-gpu
+make dagger-ci             # parallel clippy, UI tests, and runtime import checks
 
 # Run the full verification suite (GPU on all nodes, 7x7 TCP mesh, inference, UI, DB)
 ./verify.sh
@@ -97,6 +104,18 @@ Leptos SSR on Axum (`server-side API key`, no Node/wasm build needed):
 # Stop and remove containers (preserves DB data and .env credentials)
 ./down.sh
 ```
+
+All service images build from and run on Chainguard Wolfi images
+(`cgr.dev/chainguard/rust:latest-dev`, `python:latest-dev` / `python:latest`, and
+`glibc-dynamic:latest`). Rust binaries are built in a single shared cargo command
+with persistent cargo registry/git/target cache volumes; Python 3.11 comes from
+`uv` on Chainguard with persistent uv/pip cache volumes. When GPU image targets need
+building, `ci/dagger/build.py` also runs their `podman build` steps concurrently with
+the native Dagger branches (reusing the host's cached CUDA base layers and BuildKit
+pip/uv cache mounts). The only non-Chainguard build stage is the CUDA 12.4 `nvcc`
+compiler stage for llama.cpp (nvcc 12.4 rejects Wolfi's gcc 16), and its runtime is
+still Chainguard. See `docs/notes/BUILD_SPEED_REVIEW.md` for the build-time review
+and measurements.
 
 Local endpoints:
 - UI: http://127.0.0.1:13000 (Rust Leptos SSR `cowabunga-ui`)
